@@ -381,7 +381,7 @@ export default function InstitucionesPanel({ active, items, loaded, loading, err
   };
   if (!active) return null;
   return <div className="space-y-5" data-no-route-state="true">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div><h1 className="text-xl font-semibold text-slate-900">Instituciones</h1><p className="mt-1 text-sm text-slate-500">Planes preventivos, vencimientos y revisiones de sus clientes.</p></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-xl font-semibold text-slate-900">Instituciones</h2><p className="mt-1 text-sm text-slate-500">Planes preventivos, vencimientos y revisiones de sus clientes.</p></div>
       {canManage && <button className={PRIMARY} onClick={() => setFormMode("add")} disabled={loading || !loaded || busy}><Plus size={17} />Agregar institución</button>}</div>
     <ErrorNotice message={error} onRetry={onReload} />
     {notice && <div role="status" className="rounded-md bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</div>}

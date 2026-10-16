@@ -2883,9 +2883,9 @@ export default function Equipos() {
 
   return (
     <div className="card">
-      {activeTab !== "instituciones" && (<div className="flex items-center justify-between mb-3">
+      <div className="flex items-center justify-between mb-3">
         <div>
-          <div className="h1">Equipos</div>
+          <h1 className="h1">Equipos</h1>
           <p className="text-sm text-gray-600">
             Gestión de equipos, mantenimientos preventivos e instituciones.
           </p>
@@ -2902,7 +2902,7 @@ export default function Equipos() {
             Agregar equipo
           </button>
         )}
-      </div>)}
+      </div>
 
       <Tabs value={activeTab} onChange={setActiveTab} items={TAB_ITEMS} />
 
