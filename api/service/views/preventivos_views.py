@@ -1936,10 +1936,15 @@ class PreventivoClientesListView(APIView):
             wh.append(
                 "("
                 "LOWER(COALESCE(c.razon_social,'')) LIKE LOWER(%s) OR "
-                "LOWER(COALESCE(c.cod_empresa,'')) LIKE LOWER(%s)"
+                "LOWER(COALESCE(c.cod_empresa,'')) LIKE LOWER(%s) OR "
+                "LOWER(COALESCE(c.alias_interno,'')) LIKE LOWER(%s) OR "
+                "LOWER(COALESCE(c.cuit,'')) LIKE LOWER(%s) OR "
+                "REGEXP_REPLACE(COALESCE(c.cuit,''), '[^0-9]', '', 'g') LIKE %s"
                 ")"
             )
-            params.extend([like, like])
+            cuit_digits = "".join(char for char in q_text if char.isdigit())
+            is_document_query = cuit_digits and all(char.isdigit() or char in " .-/" for char in q_text)
+            params.extend([like, like, like, like, f"%{cuit_digits}%" if is_document_query else like])
         where_sql = " WHERE " + " AND ".join(wh)
         rows = q(
             f"""
@@ -1947,6 +1952,8 @@ class PreventivoClientesListView(APIView):
               c.id AS customer_id,
               COALESCE(c.razon_social,'') AS razon_social,
               COALESCE(c.cod_empresa,'') AS cod_empresa,
+              COALESCE(c.alias_interno,'') AS alias_interno,
+              COALESCE(c.cuit,'') AS cuit,
               COALESCE(c.telefono,'') AS telefono,
               COALESCE(c.telefono_2,'') AS telefono_2,
               COALESCE(c.email,'') AS email,
