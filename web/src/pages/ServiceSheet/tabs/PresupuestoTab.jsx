@@ -23,6 +23,9 @@ const DEFAULT_PLAZO_ENTREGA_TXT = "< 5 D\u00cdAS H\u00c1BILES";
 const DEFAULT_GARANTIA_TXT = "90 D\u00cdAS";
 const DEFAULT_MANT_OFERTA_TXT = "7 D\u00cdAS";
 
+// Estados con el trabajo terminado: al aprobar el presupuesto ya se puede liberar.
+const RELEASE_AFTER_APPROVAL_STATES = new Set(["reparado", "controlado_sin_defecto"]);
+
 function normalizeQuoteEstado(estado) {
   const value = String(estado || "").trim();
   return value === "emitido" ? "presupuestado" : value;
@@ -667,7 +670,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       setSelectedQuoteId(null);
       setQuote(r);
       if (typeof refreshIngreso === "function") await refreshIngreso();
-      if ((data?.estado || "").toLowerCase() === "reparado") {
+      if (RELEASE_AFTER_APPROVAL_STATES.has((data?.estado || "").toLowerCase())) {
         onOpenReleaseModal?.({ ...data, presupuesto_estado: "aprobado" });
       }
     } catch (e) {
