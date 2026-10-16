@@ -3,6 +3,7 @@ import json
 import tempfile
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import Mock, patch
 
@@ -13,6 +14,8 @@ from rest_framework.test import APIClient
 
 from service.auth import issue_token
 from service import bejerman_catalog_cache
+from service import bejerman_delivery
+from service import delivery_orders
 from service.bejerman_companies import list_ingress_companies, require_company
 from service.bejerman_documents import (
     REGISTERED_REMITO_NO_PDF_CODE,
@@ -26,9 +29,11 @@ from service.bejerman_documents import (
 from service.bejerman_delivery import (
     BillingError,
     _assert_partidas_ready,
+    _assert_remito_payload_print_limits,
     _bejerman_sql_database_for_company,
     _bridge_order,
     _collapse_recovery_candidate_rows,
+    _delivery_article_descriptions,
     _delivery_article_sales_vat_map,
     _diagnose_bejerman_error,
     _ensure_blocking_stock_sync_jobs_resolved,
@@ -39,11 +44,17 @@ from service.bejerman_delivery import (
     _order_print_line_count,
     _partition_remito_orders_for_printing,
     _profile_for_order,
+    _recovery_record_group_stamps,
     _recovery_record_matches_delivery_request,
+    _recovery_stamp_belongs_to_group,
     _recover_delivery_partida_rejection,
+    _sdk_error,
     _remito_requires_billing,
     _remito_print_item_chunks,
+    _remito_print_line_limit,
+    _split_remito_orders_for_printing,
     _validate_remito_orders,
+    check_delivery_remito_stock_sync,
     get_delivery_order_invoice_pdf,
     get_delivery_order_remito_pdf,
     get_facturacion_pdf,
@@ -54,6 +65,7 @@ from service.bejerman_delivery import (
     list_bejerman_depositos,
     list_facturacion_from_bejerman,
     list_remitos_from_bejerman,
+    resolve_bejerman_remito_review,
     resolve_delivery_order_invoice_document,
     resolve_delivery_order_remito_document,
 )
@@ -79,14 +91,21 @@ from service.delivery_orders import (
 )
 from service.bejerman_particular_customers import has_other_open_ingresos
 from service.models import User
-from service.views.delivery_orders_views import CobranzasRemitoPdfView, CobranzasRemitoPrintView, _remito_print_wait_page
+from service.views.delivery_orders_views import (
+    CobranzasRemitoPdfView,
+    CobranzasRemitoPrintView,
+    DeliveryOrderBejermanArticleStockView,
+    _remito_print_wait_page,
+)
 from service.bejerman_ris import _apply_registered_document, _build_payload
 from service.bejerman_sdk import (
     BejermanSDKClient,
     BejermanPdfPendingError,
     BejermanPdfReference,
     BejermanSdkResponseError,
+    BejermanSdkTransportUnavailable,
     BejermanSdkUnavailable,
+    build_article_description_map,
     build_article_filters,
     build_article_stock_lots,
     build_delivery_remito_comprobante,
@@ -97,6 +116,7 @@ from service.bejerman_sdk import (
     build_sales_filters,
     build_service_ingress_comprobante,
     build_stock_rows,
+    decode_document_id,
     _comprobante_pdf_filename_candidates,
     delivery_remito_config,
     extract_pdf_bytes,
@@ -292,12 +312,12 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
         self.assertEqual([len(chunk) for chunk in chunks], [7, 7, 7, 7, 7, 7, 6])
         self.assertTrue(all(len(chunk) <= 7 for chunk in chunks))
 
-    @override_settings(BEJERMAN_SALE_MAX_ARTICLE_LINES=10, BEJERMAN_SALE_MAX_PRINT_LINES=22)
-    def test_venta_print_split_respeta_diez_lineas_de_articulo(self):
+    @override_settings(BEJERMAN_SALE_MAX_PRINT_LINES=22)
+    def test_venta_print_split_admite_veintidos_articulos_de_un_renglon(self):
         for item_count, expected_chunk_sizes in (
-            (10, [10]),
-            (11, [10, 1]),
-            (25, [10, 10, 5]),
+            (22, [22]),
+            (23, [22, 1]),
+            (45, [22, 22, 1]),
         ):
             with self.subTest(item_count=item_count):
                 order = {
@@ -320,7 +340,7 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
                     expected_chunk_sizes,
                 )
 
-    @override_settings(BEJERMAN_SALE_MAX_ARTICLE_LINES=10, BEJERMAN_SALE_MAX_PRINT_LINES=22)
+    @override_settings(BEJERMAN_SALE_MAX_PRINT_LINES=22)
     def test_venta_print_split_fragmenta_un_item_con_trece_partidas(self):
         item = {
             "id": "item-partidas",
@@ -348,9 +368,9 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
         fragments = [fragment for chunk in chunks for fragment in chunk]
         self.assertEqual(
             [sum(len(item["partidas"]) for item in chunk) for chunk in chunks],
-            [10, 3],
+            [11, 2],
         )
-        self.assertEqual([fragment["quantity"] for fragment in fragments], [10, 3])
+        self.assertEqual([fragment["quantity"] for fragment in fragments], [11, 2])
         self.assertEqual(sum(fragment["quantity"] for fragment in fragments), 13)
         self.assertEqual(
             [partida["partida"] for fragment in fragments for partida in fragment["partidas"]],
@@ -365,7 +385,7 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
         self.assertEqual(item["quantity"], 13)
         self.assertEqual(len(item["partidas"]), 13)
 
-    @override_settings(BEJERMAN_SALE_MAX_ARTICLE_LINES=10, BEJERMAN_SALE_MAX_PRINT_LINES=22)
+    @override_settings(BEJERMAN_SALE_MAX_PRINT_LINES=22)
     def test_venta_print_split_fragmenta_veintiseis_partidas_sin_perder_cantidades(self):
         order = {
             "deliveryType": "sale",
@@ -385,35 +405,42 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
 
         self.assertEqual(
             [sum(len(item["partidas"]) for item in chunk) for chunk in chunks],
-            [10, 10, 6],
+            [22, 4],
         )
         self.assertEqual(
             sum(item["quantity"] for chunk in chunks for item in chunk),
             26,
         )
 
-    @override_settings(BEJERMAN_SALE_MAX_ARTICLE_LINES=10, BEJERMAN_SALE_MAX_PRINT_LINES=22)
-    def test_venta_print_split_admite_diez_articulos_con_descuento_en_veintidos_renglones(self):
-        order = {
-            "deliveryType": "sale",
-            "items": [
-                {
-                    "id": f"item-{index}",
-                    "quantity": 1,
-                    "discountPercent": 10,
-                    "partidas": [{"partida": f"P-{index:03d}", "quantity": 1}],
+    @override_settings(BEJERMAN_SALE_MAX_PRINT_LINES=22)
+    def test_venta_print_split_cuenta_dos_renglones_por_articulo_con_descuento(self):
+        for item_count, expected_chunk_sizes, expected_line_count in (
+            (11, [11], 22),
+            (12, [11, 1], 24),
+        ):
+            with self.subTest(item_count=item_count):
+                order = {
+                    "deliveryType": "sale",
+                    "items": [
+                        {
+                            "id": f"item-{index}",
+                            "quantity": 1,
+                            "discountPercent": 10,
+                            "partidas": [{"partida": f"P-{index:03d}", "quantity": 1}],
+                        }
+                        for index in range(item_count)
+                    ],
                 }
-                for index in range(10)
-            ],
-        }
 
-        chunks = _remito_print_item_chunks(order)
+                chunks = _remito_print_item_chunks(order)
 
-        self.assertEqual([len(chunk) for chunk in chunks], [10])
-        self.assertEqual(_order_print_line_count(order), 22)
+                self.assertEqual([len(chunk) for chunk in chunks], expected_chunk_sizes)
+                # El RT no consume un renglón con la referencia de orden: queda
+                # en el mensaje. Cada descuento agrega una segunda línea real.
+                self.assertEqual(_order_print_line_count(order), expected_line_count)
 
-    @override_settings(BEJERMAN_SALE_MAX_ARTICLE_LINES=10, BEJERMAN_SALE_MAX_PRINT_LINES=22)
-    def test_venta_print_split_agrupa_ordenes_por_limite_de_articulos(self):
+    @override_settings(BEJERMAN_SALE_MAX_PRINT_LINES=22)
+    def test_venta_print_split_agrupa_ordenes_por_renglones_reales(self):
         def build_order(order_index, item_count, discount_percent=0):
             return {
                 "id": f"order-{order_index}",
@@ -429,28 +456,30 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
                 ],
             }
 
-        orders_5_plus_5 = [build_order(1, 5), build_order(2, 5)]
-        orders_6_plus_6 = [build_order(1, 6), build_order(2, 6)]
+        orders_11_plus_11 = [build_order(1, 11), build_order(2, 11)]
+        orders_12_plus_12 = [build_order(1, 12), build_order(2, 12)]
         orders_5_plus_5_with_discount = [build_order(1, 5, 10), build_order(2, 5, 10)]
 
         self.assertEqual(
-            [[order["id"] for order in batch] for batch in _partition_remito_orders_for_printing(orders_5_plus_5)],
+            [[order["id"] for order in batch] for batch in _partition_remito_orders_for_printing(orders_11_plus_11)],
             [["order-1", "order-2"]],
         )
         self.assertEqual(
-            [[order["id"] for order in batch] for batch in _partition_remito_orders_for_printing(orders_6_plus_6)],
+            [[order["id"] for order in batch] for batch in _partition_remito_orders_for_printing(orders_12_plus_12)],
             [["order-1"], ["order-2"]],
         )
+        # Dos órdenes de 5 artículos con descuento ocupan 10 renglones cada una
+        # y entran en el formulario sin leyendas de orden intermedias.
         self.assertEqual(
             [
                 [order["id"] for order in batch]
                 for batch in _partition_remito_orders_for_printing(orders_5_plus_5_with_discount)
             ],
-            [["order-1"], ["order-2"]],
+            [["order-1", "order-2"]],
         )
 
-    @override_settings(BEJERMAN_SALE_MAX_ARTICLE_LINES=10, BEJERMAN_SALE_MAX_PRINT_LINES=22)
-    def test_reintento_por_partida_bloquea_rt_con_once_articulos_sin_llamar_al_sdk(self):
+    @override_settings(BEJERMAN_SALE_MAX_PRINT_LINES=22)
+    def test_reintento_por_partida_bloquea_rt_con_veintitres_articulos_sin_llamar_al_sdk(self):
         client = Mock()
         comprobante = {
             "Comprobante_Items": [
@@ -462,7 +491,7 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
                     "Item_CantidadUM1": -1,
                     "Item_CantidadUM2": -1,
                 }
-                for index in range(11)
+                for index in range(23)
             ],
         }
 
@@ -483,15 +512,304 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
         client.ingresar_comprobante_ventas_json.assert_not_called()
         self.assertEqual(client.mock_calls, [])
 
+    def _comprobante_con_partida(self):
+        # Una devolución: es donde la recuperación con ENT sigue siendo la correcta. Un
+        # renglón de salida con la partida fuera de su depósito ya no se recupera (ver
+        # test_salida_con_partida_fuera_del_deposito_no_se_emite).
+        return {
+            "Comprobante_Tipo": "RDA",
+            "Comprobante_Items": [
+                {
+                    "Item_Tipo": "A",
+                    "Item_CodigoArticulo": "1115007",
+                    "Item_Partida": "5167684",
+                    "Item_Deposito": "STR",
+                    "Item_CantidadUM1": -1,
+                    "Item_CantidadUM2": -1,
+                }
+            ],
+        }
+
+    @override_settings(BEJERMAN_RECOVERY_KEEPS_STOCK_MOVEMENT=True)
+    def test_reintento_por_partida_deja_la_partida_en_cero_y_manda_el_remito_con_stock(self):
+        # El ENT sólo tiene que hacer existir la partida. Si la unidad que suma se
+        # compensa, el remito puede hacer su propio movimiento y queda atado al
+        # cliente: es lo que lo vuelve visible en los reportes de alquiler.
+        client = Mock()
+        client.obtener_stock_partida.return_value = {"DatosJSON": []}
+        client.ingresar_lista_comprobantes_stock_json.return_value = {"Resultado": "OK"}
+        client.ingresar_comprobante_ventas_json.return_value = {"Resultado": "OK"}
+        comprobante = self._comprobante_con_partida()
+
+        with (
+            patch(
+                "service.bejerman_delivery._delivery_stock_partida_present",
+                side_effect=[False, True, True],
+            ),
+            patch("service.bejerman_delivery.observacion_partida_de_serie", return_value="MG 2245") as observacion,
+        ):
+            enviado, _respuesta = _recover_delivery_partida_rejection(
+                client,
+                comprobante,
+                delivery_type="rental",
+                numera_flex="N",
+                emite_reg="E",
+                circuito="VENTAS",
+                operacion="RTA",
+            )
+
+        movimientos = [
+            (entry["Comprobante_Tipo"], entry["Comprobante_CantidadUM1"])
+            for call in client.ingresar_lista_comprobantes_stock_json.call_args_list
+            for entry in call.args[0]
+        ]
+        # La SAL tiene que ir en NEGATIVO: el importador guarda la cantidad tal como
+        # se la mandan y no la deduce del tipo. Con 1 en vez de -1 la partida queda
+        # en 3 en lugar de 1 (visto en el simulacro del 13/08/2026).
+        self.assertEqual(movimientos, [("ENT", 1), ("SAL", -1)])
+        # La partida nueva lleva en la observación el MG de esa serie, no "NEXORA <número>".
+        observacion.assert_called_once_with("5167684")
+        alta = client.ingresar_lista_comprobantes_stock_json.call_args_list[0].args[0]
+        self.assertEqual([entry["Partida_Observaciones"] for entry in alta], ["MG 2245"])
+        # El comprobante sale tal cual: con su signo y sin ActualizaStock=N.
+        self.assertIs(enviado, comprobante)
+        self.assertNotIn("Comprobante_ActualizaStock", enviado)
+        self.assertEqual(enviado["Comprobante_Items"][0]["Item_CantidadUM1"], -1)
+
+    @override_settings(BEJERMAN_RECOVERY_KEEPS_STOCK_MOVEMENT=True)
+    def test_si_el_remito_con_stock_falla_repone_el_ent_y_usa_el_camino_viejo(self):
+        # Nunca hay que quedarse sin la unidad: si el reintento con movimiento no
+        # sale, se repone el ENT y se emite como antes, con ActualizaStock=N.
+        client = Mock()
+        client.ingresar_lista_comprobantes_stock_json.return_value = {"Resultado": "OK"}
+        client.ingresar_comprobante_ventas_json.side_effect = [
+            BejermanSdkResponseError("Partida inexistente y/o no informada"),
+            {"Resultado": "OK"},
+        ]
+        comprobante = self._comprobante_con_partida()
+
+        with (
+            patch(
+                "service.bejerman_delivery._delivery_stock_partida_present",
+                side_effect=[False, True, True],
+            ),
+            patch("service.bejerman_delivery._delivery_entries_moved_by_comprobante", return_value=False),
+            patch("service.bejerman_delivery.observacion_partida_de_serie", return_value=""),
+        ):
+            enviado, _respuesta = _recover_delivery_partida_rejection(
+                client,
+                comprobante,
+                delivery_type="rental",
+                numera_flex="N",
+                emite_reg="E",
+                circuito="VENTAS",
+                operacion="RTA",
+            )
+
+        movimientos = [
+            (entry["Comprobante_Tipo"], entry["Comprobante_CantidadUM1"])
+            for call in client.ingresar_lista_comprobantes_stock_json.call_args_list
+            for entry in call.args[0]
+        ]
+        # La reposicion vuelve a sumar lo que saco la compensacion.
+        self.assertEqual(movimientos, [("ENT", 1), ("SAL", -1), ("ENT", 1)])
+        self.assertEqual(enviado["Comprobante_ActualizaStock"], "N")
+        self.assertEqual(enviado["Comprobante_Items"][0]["Item_CantidadUM1"], 1)
+
+    @override_settings(BEJERMAN_RECOVERY_KEEPS_STOCK_MOVEMENT=True)
+    def test_remito_que_entra_con_error_no_repone_el_ent(self):
+        client = Mock()
+        client.ingresar_lista_comprobantes_stock_json.return_value = {"Resultado": "OK"}
+        client.ingresar_comprobante_ventas_json.side_effect = [RuntimeError("timeout"), {"Resultado": "OK"}]
+
+        with (
+            patch("service.bejerman_delivery._delivery_stock_partida_present", side_effect=[False, True, True]),
+            patch("service.bejerman_delivery._delivery_entries_moved_by_comprobante", return_value=True),
+            patch("service.bejerman_delivery.observacion_partida_de_serie", return_value=""),
+        ):
+            with self.assertRaises(BejermanSdkUnavailable):
+                _recover_delivery_partida_rejection(
+                    client,
+                    self._comprobante_con_partida(),
+                    delivery_type="rental",
+                    numera_flex="N",
+                    emite_reg="E",
+                    circuito="VENTAS",
+                    operacion="RTA",
+                )
+
+        movimientos = [
+            entry["Comprobante_Tipo"]
+            for call in client.ingresar_lista_comprobantes_stock_json.call_args_list
+            for entry in call.args[0]
+        ]
+        self.assertEqual(movimientos, ["ENT", "SAL"])
+        self.assertEqual(client.ingresar_comprobante_ventas_json.call_count, 1)
+
+    @override_settings(BEJERMAN_RECOVERY_KEEPS_STOCK_MOVEMENT=False)
+    def test_con_la_compensacion_apagada_se_comporta_como_antes(self):
+        client = Mock()
+        client.ingresar_lista_comprobantes_stock_json.return_value = {"Resultado": "OK"}
+        client.ingresar_comprobante_ventas_json.return_value = {"Resultado": "OK"}
+
+        with (
+            patch(
+                "service.bejerman_delivery._delivery_stock_partida_present",
+                side_effect=[False, True],
+            ),
+            patch("service.bejerman_delivery.observacion_partida_de_serie", return_value=""),
+        ):
+            enviado, _respuesta = _recover_delivery_partida_rejection(
+                client,
+                self._comprobante_con_partida(),
+                delivery_type="rental",
+                numera_flex="N",
+                emite_reg="E",
+                circuito="VENTAS",
+                operacion="RTA",
+            )
+
+        tipos = [
+            entry["Comprobante_Tipo"]
+            for call in client.ingresar_lista_comprobantes_stock_json.call_args_list
+            for entry in call.args[0]
+        ]
+        self.assertEqual(tipos, ["ENT"])
+        self.assertEqual(enviado["Comprobante_ActualizaStock"], "N")
+
+    def test_salida_con_partida_fuera_del_deposito_no_se_emite(self):
+        # RSS 00004-00005366 (29/09/2026): un renglón sacaba de VAL un equipo que no
+        # estaba ahí; la recuperación terminó emitiendo el remito entero con
+        # ActualizaStock=N y los otros cinco equipos quedaron figurando en STC.
+        client = Mock()
+        comprobante = {
+            "Comprobante_Tipo": "RSS",
+            "Comprobante_Items": [
+                {"Item_Tipo": "A", "Item_CodigoArticulo": "1115003", "Item_Partida": "MZJ5S121621",
+                 "Item_Deposito": "STC", "Item_CantidadUM1": 1, "Item_CantidadUM2": 0},
+                {"Item_Tipo": "A", "Item_CodigoArticulo": "1115006", "Item_Partida": "N5125573",
+                 "Item_Deposito": "VAL", "Item_CantidadUM1": 1, "Item_CantidadUM2": 0},
+            ],
+        }
+
+        with patch(
+            "service.bejerman_delivery._delivery_stock_partida_present",
+            side_effect=lambda _client, partida, _deposit: partida != "N5125573",
+        ):
+            with self.assertRaises(BejermanSdkResponseError) as ctx:
+                _recover_delivery_partida_rejection(
+                    client,
+                    comprobante,
+                    delivery_type="service_release",
+                    numera_flex="N",
+                    emite_reg="E",
+                    circuito="VENTAS",
+                    operacion="RSS",
+                )
+
+        mensaje = str(ctx.exception)
+        self.assertIn("no se importó", mensaje)
+        self.assertIn("N5125573 en VAL", mensaje)
+        self.assertNotIn("MZJ5S121621", mensaje)
+        # Es un rechazo definitivo: la orden queda lista para reintentar.
+        self.assertTrue(bejerman_delivery._is_definitive_delivery_rejection(ctx.exception))
+        # No se crea la partida ni se emite nada.
+        client.ingresar_lista_comprobantes_stock_json.assert_not_called()
+        client.ingresar_comprobante_ventas_json.assert_not_called()
+
+    def test_falta_de_stock_no_es_un_rechazo_de_partida(self):
+        # RT 00004-00005453 (13/10/2026): Bejerman lo rechazó por falta de stock (la UM2
+        # en cajas pedía 0,111 de un lote con 0,106). El mensaje nombra la partida y dice
+        # "no se importó", y se tomaba como rechazo de partida: la recuperación lo
+        # emitía entero con ActualizaStock=N y se salteaba el control de stock.
+        falta_de_stock = (
+            "El comprobante no se importó. No hay stock suficiente en la partida D2504233F "
+            "para el artículo 1201012 ."
+        )
+        self.assertFalse(bejerman_delivery._is_delivery_partida_rejection_message(falta_de_stock))
+        # Queda como rechazo definitivo, con el texto de Bejerman tal cual.
+        self.assertTrue(
+            bejerman_delivery._is_definitive_delivery_rejection(BejermanSdkResponseError(falta_de_stock))
+        )
+        # El rechazo de partida de verdad sigue entrando a la recuperación.
+        self.assertTrue(
+            bejerman_delivery._is_delivery_partida_rejection_message("Partida inexistente y/o no informada")
+        )
+
+    def test_salida_rechazada_por_partida_existente_lleva_la_respuesta_de_bejerman(self):
+        # Si todas las partidas están en su depósito, el bloqueo no puede señalar un
+        # renglón: la respuesta de Bejerman es la que dice cuál es.
+        client = Mock()
+        comprobante = {
+            "Comprobante_Tipo": "RT",
+            "Comprobante_Items": [
+                {"Item_Tipo": "A", "Item_CodigoArticulo": "1216002", "Item_Partida": None,
+                 "Item_Deposito": "VAL", "Item_CantidadUM1": 200, "Item_CantidadUM2": 0},
+            ],
+        }
+
+        with self.assertRaises(BejermanSdkResponseError) as ctx:
+            _recover_delivery_partida_rejection(
+                client,
+                comprobante,
+                delivery_type="sale",
+                numera_flex="N",
+                emite_reg="E",
+                circuito="VENTAS",
+                operacion="RT",
+                rejection_message="Partida no informada para el artículo 1216002",
+            )
+
+        mensaje = str(ctx.exception)
+        self.assertIn("no se importó", mensaje)
+        self.assertIn("Partida no informada para el artículo 1216002", mensaje)
+        client.ingresar_lista_comprobantes_stock_json.assert_not_called()
+        client.ingresar_comprobante_ventas_json.assert_not_called()
+
+    @override_settings(BEJERMAN_RIS_STOCK_VERIFY_ATTEMPTS=3)
+    @patch("service.bejerman_delivery.time.sleep")
+    def test_alcanza_con_que_una_partida_se_haya_movido(self, _sleep):
+        # El remito entra entero o no entra: si una sola partida compensada dejó de
+        # estar en cero, el reintento se procesó. Exigir todas hacía reponer el ENT.
+        entries = [
+            {"Comprobante_ArtPartida": "A", "Comprobante_ArtDeposito": "STR"},
+            {"Comprobante_ArtPartida": "B", "Comprobante_ArtDeposito": "STR"},
+        ]
+        client = Mock()
+        client.obtener_stock_partida.side_effect = lambda partida: partida
+        lecturas = iter([0, 0, 0, 1])  # A y B en cero en la primera vuelta; en la segunda B ya se movió
+
+        with (
+            patch(
+                "service.bejerman_delivery._records_for_partida_any_quantity",
+                side_effect=lambda _response, _partida, _deposit: [{"q": next(lecturas)}],
+            ),
+            patch("service.bejerman_delivery._quantity_from_record", side_effect=lambda record: record["q"]),
+        ):
+            self.assertTrue(bejerman_delivery._delivery_entries_moved_by_comprobante(client, entries))
+
+    @override_settings(BEJERMAN_RIS_STOCK_VERIFY_ATTEMPTS=2)
+    @patch("service.bejerman_delivery.time.sleep")
+    def test_si_ninguna_partida_se_movio_el_remito_no_entro(self, _sleep):
+        entries = [{"Comprobante_ArtPartida": "A", "Comprobante_ArtDeposito": "STR"}]
+        client = Mock()
+        with (
+            patch("service.bejerman_delivery._records_for_partida_any_quantity", return_value=[{"q": 0}]),
+            patch("service.bejerman_delivery._quantity_from_record", side_effect=lambda record: record["q"]),
+        ):
+            self.assertFalse(bejerman_delivery._delivery_entries_moved_by_comprobante(client, entries))
+        self.assertEqual(client.obtener_stock_partida.call_count, 2)
+
     @override_settings(
-        BEJERMAN_SALE_MAX_ARTICLE_LINES=10,
         BEJERMAN_SALE_MAX_PRINT_LINES=22,
         BEJERMAN_REMITO_MAX_PRINT_LINES=21,
     )
     def test_rta_y_rtn_print_split_conservan_el_limite_general(self):
-        # Alquileres (RTA) y demos imprimen igual que las ventas: 1 línea por
-        # NS/partida más 2 líneas de encabezado por orden.
-        for delivery_type in ("rental", "demo"):
+        # Alquileres (RTA) llevan 2 renglones de encabezado por orden (orden y leyenda general
+        # "Se entrega en alquiler"). Cada equipo ocupa un solo renglón (no repite la leyenda por equipo).
+        # En una orden de 25 equipos entran 19 en el primer remito y 6 en el segundo.
+        # Demos (RTN) llevan 1 renglón de encabezado por orden (- Orden -): entran 20 en el primero y 5 en el segundo.
+        for delivery_type, expected_chunk_sizes in (("rental", [19, 6]), ("demo", [20, 5])):
             with self.subTest(delivery_type=delivery_type):
                 order = {
                     "deliveryType": delivery_type,
@@ -507,7 +825,235 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
 
                 chunks = _remito_print_item_chunks(order)
 
-                self.assertEqual([len(chunk) for chunk in chunks], [19, 6])
+                self.assertEqual([len(chunk) for chunk in chunks], expected_chunk_sizes)
+
+    @override_settings(BEJERMAN_REMITO_MAX_PRINT_LINES=21)
+    def test_rta_y_rtn_reparten_un_renglon_con_varios_ns(self):
+        # La pantalla de alquiler carga todos los NS de un artículo en el mismo renglón.
+        # El chunker lo reparte respetando las capacidades físicas del remito.
+        for delivery_type, expected_ns in (("rental", [19, 6]), ("demo", [20, 5])):
+            with self.subTest(delivery_type=delivery_type):
+                item = {
+                    "id": "item-ns",
+                    "articleCode": "1115003",
+                    "quantity": 25,
+                    "partidas": [
+                        {"id": f"doip-{index}", "partida": f"NS-{index:03d}", "assignedQuantity": 1}
+                        for index in range(25)
+                    ],
+                }
+
+                chunks = _remito_print_item_chunks({"deliveryType": delivery_type, "items": [item]})
+
+                self.assertEqual([len(chunk) for chunk in chunks], [1] * len(expected_ns))
+                self.assertEqual([len(chunk[0]["partidas"]) for chunk in chunks], expected_ns)
+                self.assertEqual([chunk[0]["quantity"] for chunk in chunks], expected_ns)
+                self.assertEqual(
+                    [partida["partida"] for chunk in chunks for partida in chunk[0]["partidas"]],
+                    [f"NS-{index:03d}" for index in range(25)],
+                )
+                # Cada fragmento conserva el id del renglón: con él se asigna cada
+                # partida al remito que la lleva.
+                self.assertTrue(all(chunk[0]["id"] == "item-ns" for chunk in chunks))
+                self.assertEqual(len(item["partidas"]), 25)
+
+    @override_settings(BEJERMAN_REMITO_MAX_PRINT_LINES=21)
+    def test_rta_split_repite_leyenda_de_accesorios_y_no_la_deja_huerfana(self):
+        # Cuando un grupo de artículos con accesorios se divide entre remitos:
+        # Remito 1: Encabezado (2) + Leyenda accesorios (1) + 18 equipos = 21 líneas.
+        # Remito 2: Encabezado (2) + Leyenda accesorios repetida (1) + 2 equipos restantes = 5 líneas.
+        order = {
+            "orderNumber": "OE-00999",
+            "deliveryType": "rental",
+            "remitoGeneralLegend": "Se entrega en alquiler",
+            "items": [
+                {
+                    "id": "humidificadores",
+                    "articleCode": "HUM01",
+                    "description": "Humidificador térmico",
+                    "remitoArticleLegend": "Vaso",
+                    "quantity": 20,
+                    "partidas": [
+                        {"id": f"part-{i}", "partida": f"HUM-NS-{i:02d}", "assignedQuantity": 1}
+                        for i in range(20)
+                    ],
+                }
+            ],
+        }
+        chunks = _remito_print_item_chunks(order)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(len(chunks[0][0]["partidas"]), 18)
+        self.assertEqual(len(chunks[1][0]["partidas"]), 2)
+
+        # Si además se agrega otro grupo de equipos al límite:
+        # no debe quedar la leyenda de accesorios huérfana al final del remito 1 sin su equipo.
+        order_two_groups = {
+            "orderNumber": "OE-00999",
+            "deliveryType": "rental",
+            "remitoGeneralLegend": "Se entrega en alquiler",
+            "items": [
+                {
+                    "id": "humidificadores",
+                    "articleCode": "HUM01",
+                    "description": "Humidificador térmico",
+                    "remitoArticleLegend": "Vaso",
+                    "quantity": 18,
+                    "partidas": [
+                        {"id": f"part-{i}", "partida": f"HUM-NS-{i:02d}", "assignedQuantity": 1}
+                        for i in range(18)
+                    ],
+                },
+                {
+                    "id": "cpap",
+                    "articleCode": "CPAP01",
+                    "description": "Equipo CPAP",
+                    "remitoArticleLegend": "Máscara",
+                    "quantity": 2,
+                    "partidas": [
+                        {"id": f"part-c-{i}", "partida": f"CPAP-NS-{i:02d}", "assignedQuantity": 1}
+                        for i in range(2)
+                    ],
+                },
+            ],
+        }
+        # En remito 1 entran: 2 líneas encabezado + 1 leyenda HUM + 18 HUM = 21 líneas.
+        # CPAP no entra en remito 1 porque su leyenda (1) + equipo (1) = 2 líneas requeridas superan el límite (21).
+        # Por ende, la leyenda de CPAP NO queda huérfana al pie de remito 1: se traslada a remito 2 junto al equipo.
+        chunks2 = _remito_print_item_chunks(order_two_groups)
+        self.assertEqual(len(chunks2), 2)
+        # Remito 1 contiene solo humidificadores
+        self.assertEqual(len(chunks2[0]), 1)
+        self.assertEqual(chunks2[0][0]["articleCode"], "HUM01")
+        self.assertEqual(len(chunks2[0][0]["partidas"]), 18)
+        # Remito 2 contiene los CPAP
+        self.assertEqual(len(chunks2[1]), 1)
+        self.assertEqual(chunks2[1][0]["articleCode"], "CPAP01")
+        self.assertEqual(len(chunks2[1][0]["partidas"]), 2)
+
+    @override_settings(
+        BEJERMAN_SALE_MAX_PRINT_LINES=22,
+        BEJERMAN_REMITO_MAX_PRINT_LINES=21,
+        BEJERMAN_RSS_MAX_PRINT_LINES=22,
+        BEJERMAN_RSS_PRINT_LINES_PER_ITEM=3,
+    )
+    def test_cada_remito_partido_entra_en_su_formulario(self):
+        # La cuenta del split y el comprobante viven en lugares distintos y nada los ata:
+        # el 08/09/2026 una leyenda nueva del RTA duplicó sus renglones sin que fallara
+        # ningún test del chunker. Este arma el comprobante real de cada remito.
+        profiles = {
+            "sale": {"type": "RT", "operation": "MC", "deposit": "VAL"},
+            "rental": {"type": "RTA", "operation": "ALQ", "deposit": "STL"},
+            "demo": {"type": "RTN", "operation": "DEMO", "deposit": "VAL"},
+            "service_release": {"type": "RSS", "operation": "REP", "deposit": "STC"},
+        }
+        partida_shapes = (
+            ("un renglón con 40 NS", [[40]], 0),
+            ("25 renglones de un NS", [[1] * 25], 0),
+            ("renglones mezclados con descuento", [[7, 1, 12], [3]], 10),
+            ("tres órdenes de 8 NS", [[8], [8], [8]], 0),
+        )
+        # RSS lleva un equipo por renglón y no reparte renglones: sólo se prueba así.
+        service_release_shapes = (
+            ("25 equipos", [[1] * 25], 0),
+            ("tres órdenes de 5 equipos", [[1] * 5] * 3, 0),
+        )
+
+        def build_order(delivery_type, order_index, ns_per_item, discount_percent):
+            deposit = profiles[delivery_type]["deposit"]
+            return {
+                "id": f"do-{delivery_type}-{order_index}",
+                "orderNumber": f"OE-{order_index:05d}",
+                "deliveryType": delivery_type,
+                "items": [
+                    {
+                        "id": f"doi-{order_index}-{item_index}",
+                        "articleCode": f"11150{item_index:02d}",
+                        "articleName": "Concentrador de oxígeno",
+                        "articleRequiresPartida": True,
+                        "quantity": ns_count,
+                        "unitPrice": 100 if discount_percent else 0,
+                        "discountPercent": discount_percent,
+                        "stockDepositCode": deposit,
+                        "partidas": [
+                            {
+                                "id": f"doip-{order_index}-{item_index}-{ns_index}",
+                                "partida": f"NS-{order_index}-{item_index}-{ns_index:03d}",
+                                "assignedQuantity": 1,
+                                "stockDepositCode": deposit,
+                            }
+                            for ns_index in range(ns_count)
+                        ],
+                    }
+                    for item_index, ns_count in enumerate(ns_per_item)
+                ],
+            }
+
+        for delivery_type, profile in profiles.items():
+            shapes = service_release_shapes if delivery_type == "service_release" else partida_shapes
+            config = delivery_remito_config(profile)
+            limit = _remito_print_line_limit(delivery_type)
+            for label, orders_shape, discount_percent in shapes:
+                orders = [
+                    build_order(delivery_type, order_index, ns_per_item, discount_percent)
+                    for order_index, ns_per_item in enumerate(orders_shape, start=1)
+                ]
+                batches = _partition_remito_orders_for_printing(_split_remito_orders_for_printing(orders, None))
+                emitted_ns = []
+                for batch_index, batch in enumerate(batches, start=1):
+                    comprobante = build_delivery_remito_comprobante(
+                        {
+                            "groupId": "brg-contrato-renglones",
+                            "issueDate": "2026-09-10",
+                            "customerCode": "ACU",
+                            "customerName": "ACUMAR",
+                            "sellerCode": "ADM",
+                            "paymentTermCode": "30",
+                            "orders": [_bridge_order(order) for order in batch],
+                        },
+                        config,
+                    )["comprobante"]
+                    items = comprobante["Comprobante_Items"]
+                    counted = sum(_order_print_line_count(order) for order in batch)
+                    with self.subTest(delivery_type=delivery_type, shape=label, remito=batch_index):
+                        self.assertLessEqual(len(items), limit)
+                        if delivery_type == "service_release":
+                            # RSS reserva a propósito un renglón de margen por equipo.
+                            self.assertLessEqual(len(items), counted)
+                        else:
+                            self.assertEqual(len(items), counted)
+                        _assert_remito_payload_print_limits(delivery_type, comprobante)
+                    emitted_ns.extend(item["Item_Partida"] for item in items if item["Item_Tipo"] == "A")
+                with self.subTest(delivery_type=delivery_type, shape=label):
+                    self.assertEqual(
+                        emitted_ns,
+                        [partida["partida"] for order in orders for item in order["items"] for partida in item["partidas"]],
+                    )
+
+    @override_settings(
+        BEJERMAN_SALE_MAX_PRINT_LINES=22,
+        BEJERMAN_REMITO_MAX_PRINT_LINES=21,
+        BEJERMAN_RSS_MAX_PRINT_LINES=22,
+    )
+    def test_ningun_remito_sale_con_mas_renglones_que_su_formulario(self):
+        def comprobante(tipo, renglones):
+            return {
+                "Comprobante_Tipo": tipo,
+                "Comprobante_Items": [
+                    {"Item_Tipo": "A" if index % 2 == 0 else "L", "Item_NumeroRenglon": index}
+                    for index in range(1, renglones + 1)
+                ],
+            }
+
+        for delivery_type, tipo, limit in (("rental", "RTA", 21), ("demo", "RTN", 21), ("service_release", "RSS", 22)):
+            with self.subTest(delivery_type=delivery_type):
+                _assert_remito_payload_print_limits(delivery_type, comprobante(tipo, limit))
+                with self.assertRaises(DeliveryOrderError) as ctx:
+                    _assert_remito_payload_print_limits(delivery_type, comprobante(tipo, limit + 1))
+                self.assertEqual(ctx.exception.code, "BEJERMAN_REMITO_PRINT_LIMIT_EXCEEDED")
+        # La venta conserva su código de siempre.
+        with self.assertRaises(DeliveryOrderError) as ctx:
+            _assert_remito_payload_print_limits("sale", comprobante("RT", 23))
+        self.assertEqual(ctx.exception.code, "BEJERMAN_RT_PRINT_LIMIT_EXCEEDED")
 
 
 class FakeSDKClient:
@@ -1004,7 +1550,7 @@ class BejermanPdfHelperTests(SimpleTestCase):
                 )
 
             self.assertEqual(list(Path(sepid_tmp).iterdir()), [])
-            self.assertTrue((Path(mgbio_tmp) / "RTR00007-00000042-OXIHC.pdf").exists())
+            self.assertTrue((Path(mgbio_tmp) / "RTR00007-00000042- OXIHC.pdf").exists())
 
     def test_windows_pdf_output_path_se_traduce_al_mount_configurado(self):
         with tempfile.TemporaryDirectory() as mount_tmp:
@@ -1020,7 +1566,11 @@ class BejermanPdfHelperTests(SimpleTestCase):
         self.assertEqual(resolved, r"samtronic:C:\2. SEPID\PDF\REMITOS")
 
     def test_windows_pdf_output_path_sin_mount_falla(self):
-        with override_settings(BEJERMAN_PDF_WINDOWS_PATH_MOUNTS=""):
+        with (
+            override_settings(BEJERMAN_PDF_WINDOWS_PATH_MOUNTS=""),
+            patch("service.bejerman_pdf_settings.os", name="posix") as operating_system,
+        ):
+            operating_system.name = "posix"
             with self.assertRaises(BejermanPdfOutputSettingsError):
                 validate_pdf_output_dir(r"Z:\MG BIO\Remitos BEJERMAN")
 
@@ -1063,7 +1613,7 @@ class BejermanPdfHelperTests(SimpleTestCase):
 
         write_remote_pdf.assert_called_once()
         self.assertEqual(write_remote_pdf.call_args.args[0], r"samtronic:C:\2. SEPID\PDF\REMITOS")
-        self.assertEqual(write_remote_pdf.call_args.args[1], "RTR00004-00004707-RES.pdf")
+        self.assertEqual(write_remote_pdf.call_args.args[1], "RTR00004-00004707-   RES.pdf")
         self.assertEqual(write_remote_pdf.call_args.args[2], pdf_bytes)
         self.assertEqual(remove_remote_candidates.call_count, 2)
         remove_remote_candidates.assert_any_call(
@@ -1072,16 +1622,14 @@ class BejermanPdfHelperTests(SimpleTestCase):
             [],
             pdf_bytes,
         )
-        remove_remote_candidates.assert_any_call(
-            r"samtronic:C:\2. SEPID\PDF\FACTURAS",
-            [
-                "V-RT -R-00004-00004707-26062026-RES   .pdf",
-                "RTR00004-00004707-RES.pdf",
-                "RTR00004-00004707.pdf",
-            ],
-            ["V-RT -R-00004-00004707-", "RTR00004-00004707"],
-            pdf_bytes,
-        )
+        fallback = remove_remote_candidates.call_args_list[-1]
+        self.assertEqual(fallback.args[0], r"samtronic:C:\2. SEPID\PDF\FACTURAS")
+        self.assertEqual(set(fallback.args[1]), {
+            "V-RT -R-00004-00004707-26062026-RES   .pdf",
+            "RTR00004-00004707-   RES.pdf", "RTR00004-00004707.pdf", "RTR00004-00004707-RES.pdf",
+        })
+        self.assertEqual(fallback.args[2], ["V-RT -R-00004-00004707-", "RTR00004-00004707"])
+        self.assertEqual(fallback.args[3], pdf_bytes)
 
     @patch("service.bejerman_sdk.read_remote_pdf_candidates", return_value=(None, ""))
     def test_fetch_comprobante_pdf_no_devuelve_200_con_bytes_no_pdf(self, _read_remote_candidates):
@@ -1330,7 +1878,7 @@ class BejermanPdfOutputSettingsTests(TestCase):
             )
 
             self.assertEqual(list(Path(sepid_tmp).iterdir()), [])
-            self.assertTrue((Path(mgbio_tmp) / "RTR00007-00000042-OXIHC.pdf").exists())
+            self.assertTrue((Path(mgbio_tmp) / "RTR00007-00000042- OXIHC.pdf").exists())
 
     def test_endpoint_guarda_y_devuelve_configuracion(self):
         with tempfile.TemporaryDirectory() as remitos_tmp:
@@ -2058,8 +2606,10 @@ class BejermanDeliveryBillingTests(SimpleTestCase):
         self.assertEqual(response["Cache-Control"], "no-store")
         self.assertIn(f"/api/cobranzas/remitos/{document_id}/pdf/?customerCode=RES", html)
         self.assertIn("companyKey=SEPID", html)
-        self.assertIn("Preparando remito RT", html)
-        self.assertIn('const documentName = "remito RT";', html)
+        self.assertIn("Preparando el remito RT", html)
+        # El nombre del documento dejó de ser una constante interpolada en el
+        # script y ahora viaja en el objeto de configuración de la página.
+        self.assertIn('"documentName": "remito RT"', html)
         self.assertNotIn(chr(0x00C3), html)
 
     def test_orden_con_remito_manual_expone_print_url_por_orden(self):
@@ -2520,6 +3070,59 @@ class BejermanDeliveryRemitosFallbackTests(TestCase):
 
         self.assertTrue(_recovery_record_matches_delivery_request(record, bridge_request, group_id))
 
+    def test_sello_del_grupo_separa_los_duplicados_de_reintentos(self):
+        """El caso MARK: dos RSS reales por la misma OS, uno por cada reintento.
+
+        Los dos comprobantes comparten cliente, orden, artículo y partida, así que el
+        matching por texto los daba como candidatos de los tres grupos a la vez y la
+        reconciliación terminaba siempre "ambigua". El sello dice cuál es de quién.
+        """
+        propio = "brg-b8420d57-0d3a-4f0c-ba62-dcad259fc19e"
+        ajeno = "brg-2662a0d5-9906-4f73-a592-998f0c779acd"
+        bridge_request = {
+            "orders": [
+                {
+                    "orderNumber": "OS-29399",
+                    "items": [{"articleCode": "1110001", "partida": "S219D401065"}],
+                }
+            ]
+        }
+        record_ajeno = {
+            "Comprobante_Tipo": "RSS",
+            "Comprobante_Numero": "00004741",
+            "Comprobante_Mensaje": "NEXORA brg-2662a0d5-9906-4f73-a592-998f0",
+            "Recovery_Text": (
+                "NEXORA brg-2662a0d5-9906-4f73-a592-998f0 POLÍGRAFO - OS-29399 1110001 S219D401065"
+            ),
+        }
+
+        # Sin mirar el sello, el comprobante del otro grupo pasa el filtro de texto.
+        self.assertTrue(_recovery_record_matches_delivery_request(record_ajeno, bridge_request, propio))
+
+        stamps = _recovery_record_group_stamps(record_ajeno)
+        self.assertTrue(stamps)
+        self.assertFalse(any(_recovery_stamp_belongs_to_group(stamp, propio) for stamp in stamps))
+        self.assertTrue(any(_recovery_stamp_belongs_to_group(stamp, ajeno) for stamp in stamps))
+
+    def test_sello_truncado_por_bejerman_sigue_reconociendo_al_grupo_propio(self):
+        group_id = "brg-7842fbfe-3507-4e95-a7a7-ddd9352ddb47"
+        record = {
+            "Comprobante_Numero": "00004742",
+            "Comprobante_Mensaje": "NEXORA brg-7842fbfe-3507-4e95-a7a7-ddd93",
+        }
+        stamps = _recovery_record_group_stamps(record)
+
+        self.assertTrue(any(_recovery_stamp_belongs_to_group(stamp, group_id) for stamp in stamps))
+
+    def test_comprobante_sin_sello_no_queda_excluido(self):
+        """Los comprobantes cargados a mano en Bejerman no llevan sello.
+
+        Excluirlos rompería la recuperación de todo lo que no emitió NEXORA.
+        """
+        record = {"Comprobante_Numero": "00004500", "Comprobante_Mensaje": "Remito manual"}
+
+        self.assertEqual(_recovery_record_group_stamps(record), set())
+
     def test_remito_group_pdf_registrado_informa_que_no_es_imprimible(self):
         self._insert_remito_group("brg-registered-local", remito_type="RIS", number="00026249")
         with connection.cursor() as cur:
@@ -2585,6 +3188,54 @@ class BejermanDeliveryRemitosFallbackTests(TestCase):
                 self.assertEqual(content_type, "application/pdf")
                 self.assertEqual(pdf_bytes, official_bytes)
                 self.assertIn("remito-rt", filename.lower())
+
+    def test_remito_group_pdf_ocasional_usa_codigo_efectivo_de_la_respuesta(self):
+        group_id = "brg-rss-occasional-raw"
+        self._insert_remito_group(group_id, customer_code="", customer_name="lautaro", number="00004358")
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE bejerman_remito_groups
+                   SET response_summary = jsonb_set(
+                         response_summary,
+                         '{raw,Cliente_Codigo}',
+                         to_jsonb(%s::text),
+                         true
+                       )
+                 WHERE id = %s
+                """,
+                ["     1", group_id],
+            )
+
+        with (
+            patch("service.bejerman_delivery._remito_pdf_request_customer_code", return_value="2") as queue_code,
+            patch(
+                "service.bejerman_delivery.get_facturacion_pdf",
+                return_value=(b"%PDF-1.4", "application/pdf"),
+            ) as pdf_mock,
+        ):
+            get_remito_group_pdf(group_id, actor_user_id=1152)
+
+        queue_code.assert_not_called()
+        self.assertEqual(pdf_mock.call_args.args[0], "1")
+        self.assertEqual(decode_document_id(pdf_mock.call_args.args[1])["c"], "1")
+
+    def test_remito_group_pdf_ocasional_recupera_codigo_de_la_cola(self):
+        group_id = "brg-rss-occasional-queue"
+        self._insert_remito_group(group_id, customer_code="", customer_name="lautaro", number="00004359")
+
+        with (
+            patch("service.bejerman_delivery._remito_pdf_request_customer_code", return_value="1") as queue_code,
+            patch(
+                "service.bejerman_delivery.get_facturacion_pdf",
+                return_value=(b"%PDF-1.4", "application/pdf"),
+            ) as pdf_mock,
+        ):
+            get_remito_group_pdf(group_id, actor_user_id=1152)
+
+        queue_code.assert_called_once_with(group_id)
+        self.assertEqual(pdf_mock.call_args.args[0], "1")
+        self.assertEqual(decode_document_id(pdf_mock.call_args.args[1])["c"], "1")
 
     def test_remito_group_pdf_permanece_disponible_en_revision_con_numero(self):
         self._insert_remito_group("brg-rss-review-with-number", remito_type="RSS", number="00004741")
@@ -2849,6 +3500,51 @@ class BejermanDeliveryRemitosFallbackTests(TestCase):
         self.assertEqual(status, "sent_unknown")
         summary = response_summary if isinstance(response_summary, dict) else json.loads(response_summary)
         self.assertEqual(summary["errorCategory"], "BEJERMAN_TABLE_UPDATE_TRANSIENT")
+
+
+class BejermanReviewResolutionGuardTests(SimpleTestCase):
+    """La resolución manual pisa lo que Bejerman no confirmó: exige decisión, confirmación y motivo."""
+
+    def test_exige_una_decision_valida(self):
+        with self.assertRaises(DeliveryOrderError) as ctx:
+            resolve_bejerman_remito_review("brg-x", 1, {"confirm": True, "reason": "miré"})
+        self.assertEqual(ctx.exception.code, "BEJERMAN_REMITO_REVIEW_DECISION_REQUIRED")
+
+    def test_exige_confirmacion_explicita(self):
+        with self.assertRaises(DeliveryOrderError) as ctx:
+            resolve_bejerman_remito_review("brg-x", 1, {"decision": "adopt", "reason": "miré"})
+        self.assertEqual(ctx.exception.code, "BEJERMAN_REMITO_REVIEW_CONFIRMATION_REQUIRED")
+
+    def test_exige_dejar_asentado_que_se_verifico(self):
+        with self.assertRaises(DeliveryOrderError) as ctx:
+            resolve_bejerman_remito_review("brg-x", 1, {"decision": "not_emitted", "confirm": True})
+        self.assertEqual(ctx.exception.code, "BEJERMAN_REMITO_REVIEW_REASON_REQUIRED")
+
+    def test_el_mensaje_nombra_las_tres_salidas_posibles(self):
+        """El operador tiene que poder leer qué se espera de él, no adivinarlo."""
+        with self.assertRaises(DeliveryOrderError) as ctx:
+            resolve_bejerman_remito_review("brg-x", 1, {"confirm": True, "reason": "miré"})
+        detalle = str(ctx.exception)
+        self.assertIn("adopt", detalle)
+        self.assertIn("not_emitted", detalle)
+        self.assertIn("duplicate", detalle)
+
+
+class BejermanCustomerMasterDataErrorTests(SimpleTestCase):
+    def test_falta_de_situacion_iva_no_se_presenta_como_demora_reintentable(self):
+        """El caso OXL: diez intentos en dos días contra un dato que faltaba en la ficha."""
+        error = _sdk_error(BejermanSdkResponseError("BEJERMAN_CUSTOMER_VAT_MISSING"))
+
+        self.assertEqual(error.code, "BEJERMAN_CUSTOMER_MASTER_DATA_INCOMPLETE")
+        self.assertEqual(error.status_code, 409)
+        self.assertIn("situación de IVA", str(error))
+        self.assertIn("Reintentar desde NEXORA no lo resuelve", str(error))
+
+    def test_cliente_no_encontrado_sigue_siendo_reintentable(self):
+        error = _sdk_error(BejermanSdkResponseError("BEJERMAN_CUSTOMER_NOT_FOUND"))
+
+        self.assertEqual(error.code, "BEJERMAN_CUSTOMER_RESOLUTION_FAILED")
+        self.assertIn("reintente", str(error).lower())
 
 
 class BejermanBlockingStockSyncJobLookupTests(TestCase):
@@ -3141,6 +3837,46 @@ class BejermanBlockingStockSyncJobLookupTests(TestCase):
             set(job_ids),
         )
 
+    def test_chequeo_previo_avisa_sin_reintentar_ni_llamar_a_bejerman(self):
+        # Este es el aviso que ve el operador al abrir el modal: tiene que ser
+        # una consulta a la cola, no la espera de un reintento contra Bejerman.
+        job_id = self._insert_sync_job(status="blocked")
+
+        with patch("service.bejerman_delivery.process_bejerman_jobs") as process_mock:
+            result = check_delivery_remito_stock_sync(["do-sync-lookup-test"], actor_user_id=1152)
+
+        process_mock.assert_not_called()
+        self.assertFalse(result["canEmit"])
+        self.assertEqual(result["blockingSyncJobs"][0]["jobId"], job_id)
+        self.assertIn(f"job #{job_id}", result["message"])
+        self.assertNotIn("Se intentó resolverlo automáticamente", result["message"])
+
+    def test_chequeo_previo_sin_jobs_habilita_la_emision(self):
+        self._insert_sync_job(status="succeeded")
+
+        result = check_delivery_remito_stock_sync(["do-sync-lookup-test"], actor_user_id=1152)
+
+        self.assertTrue(result["canEmit"])
+        self.assertEqual(result["blockingSyncJobs"], [])
+
+    def test_chequeo_previo_con_retry_reintenta_y_devuelve_el_resultado(self):
+        self._insert_sync_job(status="blocked")
+
+        with patch(
+            "service.bejerman_delivery.process_bejerman_jobs",
+            return_value={"processed": 1, "succeeded": 0, "failed": 1, "blocked": 0},
+        ) as process_mock:
+            result = check_delivery_remito_stock_sync(
+                ["do-sync-lookup-test"],
+                actor_user_id=1152,
+                retry=True,
+            )
+
+        process_mock.assert_called_once()
+        self.assertFalse(result["canEmit"])
+        self.assertTrue(result["retried"])
+        self.assertIn("Se intentó resolverlo automáticamente", result["message"])
+
     def test_preflight_falla_cerrado_si_no_puede_consultar_la_cola(self):
         with (
             patch(
@@ -3182,6 +3918,63 @@ class BejermanDeliveryArticleTests(SimpleTestCase):
         self.assertIn("<a:ParametrosJson>[]</a:ParametrosJson>", body)
         self.assertNotIn("máscara", body)
         self.assertNotIn("<b:anyType", body)
+
+    def test_delivery_article_descriptions_come_from_the_bejerman_catalog(self):
+        client = FakeArticleCatalogClient()
+        bridge_request = {
+            "orders": [
+                {
+                    "orderNumber": "OE-1",
+                    "deliveryType": "sale",
+                    "items": [
+                        {"articleCode": "1202018", "articleName": "Nombre viejo guardado en NEXORA"},
+                        {"articleCode": "", "articleName": "Renglón sin artículo"},
+                    ],
+                }
+            ]
+        }
+
+        self.assertEqual(
+            _delivery_article_descriptions(client, bridge_request),
+            {"1202018": "Máscara nasal adulto"},
+        )
+
+    def test_article_descriptions_never_break_the_emission(self):
+        # La descripción es cosmética al lado de emitir el comprobante: si el
+        # catálogo no responde, cada renglón se queda con el texto que ya tenía.
+        class ClienteCaido:
+            def list_articulos(self, filters, limit):
+                raise BejermanSdkUnavailable("Bejerman no responde")
+
+        self.assertEqual(bejerman_catalog_cache.article_descriptions(ClienteCaido(), ["1202018"]), {})
+
+    def test_service_ingress_line_uses_the_bejerman_article_description(self):
+        # El RIS/RDA traía la descripción de `bejerman_article_mappings`, que es una
+        # copia vieja del catálogo: en MGBIO el remito nombraba un equipo distinto
+        # del que Bejerman tiene para ese código.
+        from service.bejerman_ris import _apply_bejerman_article_descriptions
+
+        payload = {
+            "companyKey": "SEPID",
+            "documentProfile": {"type": "RDA", "updateStock": True},
+            "equipment": {
+                "articleCode": "1202018",
+                "mappedArticleName": "Máscara nasal vieja",
+                "equipmentLabel": "Máscara | BMC | N5",
+            },
+        }
+
+        client = FakeArticleCatalogClient()
+        # El RDA exige una única descripción literal por código. El catálogo
+        # general de prueba contiene duplicados para probar el buscador.
+        with patch.object(client, "list_articulos", return_value={
+            "Resultado": "OK",
+            "DatosJSON": [{"Articulo_Codigo": "1202018", "Articulo_Descripcion": "Máscara nasal adulto"}],
+        }):
+            resuelto = _apply_bejerman_article_descriptions(payload, client)
+
+        self.assertEqual(resuelto["equipment"]["mappedArticleName"], "Máscara nasal adulto")
+        self.assertEqual(payload["equipment"]["mappedArticleName"], "Máscara nasal vieja")
 
     def test_article_search_filters_full_catalog_by_description_and_code_without_duplicates(self):
         client = FakeArticleCatalogClient()
@@ -3295,14 +4088,14 @@ class BejermanDeliveryArticleTests(SimpleTestCase):
                 {"type": "RT"},
             )
 
-    def test_article_stock_returns_only_positive_val_lots_with_expiration(self):
+    def test_article_stock_returns_lots_without_fetching_cold_partidas(self):
         client = FakeArticleStockClient()
 
         with patch("service.bejerman_delivery.BejermanSDKClient", return_value=client):
             result = list_bejerman_article_stock("1202018", 100)
 
         self.assertEqual(client.deposit_calls, ["VAL"])
-        self.assertEqual(client.partida_calls, 1)
+        self.assertEqual(client.partida_calls, 0)
         self.assertFalse(result["unavailable"])
         self.assertEqual(result["depositCode"], "VAL")
         self.assertEqual(len(result["items"]), 1)
@@ -3310,8 +4103,55 @@ class BejermanDeliveryArticleTests(SimpleTestCase):
         self.assertEqual(item["partida"], "L-VAL-1")
         self.assertEqual(item["stockDepositCode"], "VAL")
         self.assertEqual(item["stockAvailableQuantity"], 2)
-        self.assertEqual(item["partidaExpirationDate"], "2030-12-31")
+        self.assertIsNone(item["partidaExpirationDate"])
         self.assertTrue(item["stockCheckedAt"])
+
+    def test_article_stock_uses_cached_partidas_only_to_enrich_expiration(self):
+        client = FakeArticleStockClient()
+        bejerman_catalog_cache.partida_index(client, "SEPID")
+
+        with patch("service.bejerman_delivery.BejermanSDKClient", return_value=client):
+            result = list_bejerman_article_stock("1202018", 100)
+
+        self.assertEqual(client.partida_calls, 1)
+        self.assertEqual(result["items"][0]["partidaExpirationDate"], "2030-12-31")
+
+    def test_article_stock_uses_bounded_dedicated_timeout(self):
+        class TimedOutStockClient:
+            def __init__(self):
+                self.timeout = 30
+                self.timeout_used = None
+
+            def obtener_stock_deposito(self, deposit_code):
+                self.timeout_used = self.timeout
+                raise BejermanSdkUnavailable("Bejerman no respondió a tiempo")
+
+        client = TimedOutStockClient()
+        with override_settings(BEJERMAN_DELIVERY_ORDER_STOCK_REQUEST_TIMEOUT=7):
+            with patch("service.bejerman_delivery.BejermanSDKClient", return_value=client):
+                with self.assertRaises(BillingError):
+                    list_bejerman_article_stock("1202018", 100)
+
+        self.assertEqual(client.timeout_used, 7)
+        self.assertEqual(client.timeout, 30)
+
+    def test_article_stock_view_returns_structured_unavailable_response(self):
+        request = SimpleNamespace(
+            query_params={"articleCode": "1202018", "depositCode": "VAL", "companyKey": "MGBIO"},
+            user=SimpleNamespace(id=1152),
+        )
+        with patch(
+            "service.views.delivery_orders_views.list_bejerman_article_stock",
+            side_effect=BillingError("BEJERMAN_SDK_ERROR", "Bejerman no respondió", status_code=502),
+        ):
+            response = DeliveryOrderBejermanArticleStockView().get(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["items"], [])
+        self.assertEqual(response.data["depositCode"], "VAL")
+        self.assertEqual(response.data["companyKey"], "MGBIO")
+        self.assertTrue(response.data["unavailable"])
+        self.assertEqual(response.data["code"], "BEJERMAN_ARTICLE_STOCK_UNAVAILABLE")
 
     def test_article_stock_uses_requested_company_and_deposit(self):
         client = FakeArticleStockClient()
@@ -3325,6 +4165,75 @@ class BejermanDeliveryArticleTests(SimpleTestCase):
         self.assertEqual(result["depositCode"], "STL")
         self.assertEqual([item["partida"] for item in result["items"]], ["L-STL-1"])
         self.assertEqual(result["items"][0]["stockDepositCode"], "STL")
+
+    def test_article_stock_no_corta_en_100_y_avisa_si_igual_recorta(self):
+        # OE-00478: SAR tenía más de 100 Auto CPAP (1105001) y el listado cortaba en 100. El
+        # recuadro rechazaba las partidas de más allá del corte como "no figura en el depósito".
+        class FakeSarClient:
+            def obtener_stock_deposito(self, deposit_code):
+                return {
+                    "DatosJSON": [
+                        {
+                            "Articulo_Codigo": "1105001",
+                            "Art_CodDeposito": "SAR",
+                            "Art_Partida": f"E23BE7{index:05d}",
+                            "Art_DispUM1": 1,
+                            "Art_RealUM1": 1,
+                        }
+                        for index in range(126)
+                    ]
+                }
+
+        with patch("service.bejerman_delivery.BejermanSDKClient", return_value=FakeSarClient()):
+            completo = list_bejerman_article_stock("1105001", 1000, deposit_code="SAR")
+            recortado = list_bejerman_article_stock("1105001", 100, deposit_code="SAR")
+
+        self.assertEqual(len(completo["items"]), 126)
+        self.assertEqual(completo["totalLots"], 126)
+        self.assertFalse(completo["truncated"])
+        self.assertIn("E23BE700125", [item["partida"] for item in completo["items"]])
+        self.assertEqual(len(recortado["items"]), 100)
+        self.assertEqual(recortado["totalLots"], 126)
+        self.assertTrue(recortado["truncated"])
+
+    def test_article_stock_marks_rental_lots_that_nexora_cannot_rent(self):
+        # E2321905419: stock en STL y alquilado desde 2024. El recuadro lo ofrecía y el guardado
+        # lo rechazaba; el stock de alquiler ahora viene con el veredicto de NEXORA.
+        client = FakeArticleStockClient()
+        verdict = {
+            "available": False,
+            "code": "RENTAL_EQUIPMENT_NOT_AVAILABLE",
+            "reason": "El NS L-STL-1 está en la OS-25863, que ya figura alquilada.",
+            "equipmentInternalNumber": None,
+        }
+
+        with (
+            patch("service.bejerman_delivery.BejermanSDKClient", return_value=client),
+            patch("service.bejerman_delivery.rental_stock_lot_availability", return_value=[verdict]) as availability,
+        ):
+            result = list_bejerman_article_stock(
+                "1202018", 100, company_key="MGBIO", deposit_code="STL", delivery_type="rental", order_id="oe-1"
+            )
+
+        availability.assert_called_once_with(["L-STL-1"], "oe-1")
+        item = result["items"][0]
+        self.assertFalse(item["rentalAvailable"])
+        self.assertEqual(item["rentalBlockCode"], "RENTAL_EQUIPMENT_NOT_AVAILABLE")
+        self.assertIn("ya figura alquilada", item["rentalBlockReason"])
+
+    def test_article_stock_keeps_rental_lots_unmarked_when_nexora_lookup_fails(self):
+        client = FakeArticleStockClient()
+
+        with (
+            patch("service.bejerman_delivery.BejermanSDKClient", return_value=client),
+            patch("service.bejerman_delivery.rental_stock_lot_availability", side_effect=RuntimeError("db")),
+        ):
+            result = list_bejerman_article_stock(
+                "1202018", 100, company_key="MGBIO", deposit_code="STL", delivery_type="rental"
+            )
+
+        self.assertEqual([item["partida"] for item in result["items"]], ["L-STL-1"])
+        self.assertNotIn("rentalAvailable", result["items"][0])
 
     def test_article_stock_falls_back_to_raw_total_when_article_has_no_partida(self):
         # Como OE-00232: article_requires_partida=false, así que las filas de stock no
@@ -3391,6 +4300,61 @@ class BejermanDeliveryArticleTests(SimpleTestCase):
         client_cls.assert_called_once_with(company_key="MGBIO", actor_user_id=1152, allow_system_credentials=True)
         self.assertFalse(result["unavailable"])
         self.assertEqual([item["code"] for item in result["items"]], ["VAL", "STL"])
+
+    def test_bejerman_depositos_reusa_el_ultimo_listado_bueno_si_el_servicio_se_cae(self):
+        """Un corte momentáneo de Bejerman no puede recortar el selector a VAL/STL:
+        los depósitos que contestó hace un rato son el dato real."""
+
+        class FakeDepositClient:
+            def __init__(self, records):
+                self.records = records
+
+            def obtener_depositos(self):
+                return {
+                    "DatosJSON": [
+                        {"Deposito_Codigo": code, "Deposito_Descripcion": name}
+                        for code, name in self.records
+                    ]
+                }
+
+        good = FakeDepositClient([("VAL", "Ventas"), ("STR", "Reparación"), ("DES", "Descarte")])
+        with patch("service.bejerman_delivery.BejermanSDKClient", return_value=good):
+            list_bejerman_depositos("SEPID")
+
+        class FakeDownClient:
+            def obtener_depositos(self):
+                raise BejermanSdkTransportUnavailable(
+                    "Error HTTP Bejerman 500: System.ServiceModel.ServiceActivationException"
+                )
+
+        caido = FakeDownClient()
+        with (
+            patch("service.bejerman_delivery.BejermanSDKClient", return_value=caido),
+            override_settings(BEJERMAN_DEPOSITS_CACHE_SECONDS=0),
+        ):
+            result = list_bejerman_depositos("SEPID")
+
+        self.assertTrue(result["unavailable"])
+        self.assertEqual([item["code"] for item in result["items"]], ["VAL", "STR", "DES"])
+        self.assertIn("últimos depósitos conocidos", result["warning"])
+        # El detalle técnico queda en el log, no en la pantalla del operador.
+        self.assertNotIn("ServiceActivationException", result["warning"])
+
+    def test_bejerman_depositos_cae_al_listado_fijo_sin_nada_cacheado(self):
+        class FakeDownClient:
+            company_key = "SEPID"
+
+            def obtener_depositos(self):
+                raise BejermanSdkTransportUnavailable("servicio caído")
+
+        with patch("service.bejerman_delivery.BejermanSDKClient", return_value=FakeDownClient()):
+            result = list_bejerman_depositos("SEPID")
+
+        self.assertTrue(result["unavailable"])
+        # STC entra en el listado fijo porque es el depósito del que sale el remito de una
+        # reparación: sin él, una caída del catálogo deja esas órdenes sin depósito elegible.
+        self.assertEqual([item["code"] for item in result["items"]], ["VAL", "STL", "STC"])
+        self.assertIn("depósitos estándar", result["warning"])
 
     def test_article_stock_helper_filters_deposit_and_zero_stock(self):
         stock_rows = build_stock_rows(FakeArticleStockClient().obtener_stock_deposito("VAL"))
@@ -3487,7 +4451,7 @@ class BejermanIngressCompanyTests(SimpleTestCase):
             "RD": -1,
             "RDN": -1,
             "RDA": -1,
-            "RIS": 1,
+            "RIS": -1,
             "RT": 1,
             "RTN": 1,
             "RTA": 1,
@@ -3582,7 +4546,7 @@ class BejermanIngressCompanyTests(SimpleTestCase):
         self.assertEqual(comprobante["Cliente_RazonSocial"], "ALCLA SRL")
         self.assertEqual(comprobante["Comprobante_ActualizaStock"], "N")
         article_lines = [item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A"]
-        self.assertEqual(article_lines[0]["Item_CantidadUM1"], 1)
+        self.assertEqual(article_lines[0]["Item_CantidadUM1"], -1)
         self.assertEqual(article_lines[0]["Item_CantidadUM2"], 0)
         self.assertEqual(article_lines[0]["Item_Partida"], "SN-1")
 
@@ -3619,11 +4583,12 @@ class BejermanIngressCompanyTests(SimpleTestCase):
         ]
         article_lines = [item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A"]
         self.assertEqual(article_lines[0]["Item_DescripArticulo"], "OXÍMETRO DE PULSO | Nellcor | N-595")
-        self.assertEqual(legend_lines[0], "------------------------------")
-        self.assertIn("Ingreso a servicio técnico OS 29382", legend_lines)
-        self.assertIn("Motivo de ingreso: Reparación", legend_lines)
+        self.assertEqual(legend_lines[0], "Ingreso a servicio técnico - OS 29382 -")
+        self.assertIn("Motivo: Reparación", legend_lines)
         self.assertIn("Interno: MG 6697", legend_lines)
         self.assertEqual(article_lines[0]["Item_Partida"], "G0588065")
+        self.assertFalse(any("----------------" in line for line in legend_lines))
+        self.assertFalse(any(line.startswith("N/S:") for line in legend_lines))
         self.assertFalse(any("OXÍMETRO" in line for line in legend_lines))
 
     @override_settings(BEJERMAN_RIS_UPDATE_STOCK="0")
@@ -3672,20 +4637,64 @@ class BejermanIngressCompanyTests(SimpleTestCase):
         ]
         article_lines = [item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A"]
         self.assertEqual(legend_lines[0], "Se recibe para servicio técnico:")
-        self.assertEqual(legend_lines.count("------------------------------"), 2)
+        self.assertIn("- OS 00001 -", legend_lines)
+        self.assertIn("- OS 00002 -", legend_lines)
         self.assertEqual([item["Item_Partida"] for item in article_lines], ["SN-1", "SN-2"])
-        self.assertTrue(any("SN-1" in line for line in legend_lines))
-        self.assertTrue(any("SN-2" in line for line in legend_lines))
-        self.assertIn("Motivo de ingreso: No enciende", legend_lines)
+        self.assertFalse(any("SN-1" in line for line in legend_lines))
+        self.assertFalse(any("SN-2" in line for line in legend_lines))
+        self.assertIn("Motivo: No enciende", legend_lines)
         self.assertIn("Accesorios: Bolso (ref: B-1)", legend_lines)
         self.assertIn("Accesorios: batería (ref: 2046-01)", legend_lines)
-        self.assertFalse(any("Motivo de ingreso: No enciende - Accesorios:" in line for line in legend_lines))
+        self.assertFalse(any("----------------" in line for line in legend_lines))
+        self.assertFalse(any(line.startswith(("N/S:", "Partida:")) for line in legend_lines))
         self.assertEqual(article_lines[0]["Item_DescripArticulo"], "CPAP | BMC | G3")
         self.assertEqual(article_lines[1]["Item_DescripArticulo"], "ResMed | AirSense 10")
         self.assertEqual(len(article_lines), 2)
-        self.assertEqual([item["Item_CantidadUM1"] for item in article_lines], [1, 1])
+        self.assertEqual([item["Item_CantidadUM1"] for item in article_lines], [-1, -1])
         self.assertEqual([item["Item_CantidadUM2"] for item in article_lines], [0, 0])
         self.assertEqual(comprobante["Comprobante_ActualizaStock"], "N")
+
+    @override_settings(BEJERMAN_RIS_UPDATE_STOCK="0")
+    def test_ris_lote_destaca_os_sin_repetir_la_serie_impresa_en_columna(self):
+        built = build_service_ingress_comprobante(
+            {
+                "requestId": "reparaciones-ingreso-lote-13",
+                "ingresoId": 13,
+                "issueDate": "2026-08-10",
+                "customerCode": "ALCLA",
+                "customerName": "ALCLA",
+                "sellerCode": "ADM",
+                "paymentTermCode": "30",
+                "equipments": [
+                    {
+                        "articleCode": "1115003",
+                        "articleName": "Concentrador de oxígeno",
+                        "serial": "MZJ5S121916",
+                        "internalNumber": "MG 9901",
+                        "repairReason": "reparación alquiler",
+                        "osLabel": "00013",
+                    }
+                ],
+            },
+            {"Cliente_RazonSocial": "ALCLA SRL"},
+        )
+
+        items = built["comprobante"]["Comprobante_Items"]
+        legend_lines = [item["Item_DescripArticulo"] for item in items if item["Item_Tipo"] == "L"]
+        article = next(item for item in items if item["Item_Tipo"] == "A")
+
+        self.assertEqual(
+            legend_lines,
+            [
+                "Se recibe para servicio técnico:",
+                "- OS 00013 -",
+                "Interno: MG 9901",
+                "Motivo: reparación alquiler",
+            ],
+        )
+        self.assertEqual(article["Item_Partida"], "MZJ5S121916")
+        self.assertFalse(any("MZJ5S121916" in line for line in legend_lines))
+        self.assertFalse(any("----------------" in line for line in legend_lines))
 
     @override_settings(BEJERMAN_RIS_UPDATE_STOCK="0")
     def test_ris_comprobante_compacta_leyendas_para_registro_manual_largo(self):
@@ -3766,8 +4775,8 @@ class BejermanIngressCompanyTests(SimpleTestCase):
             for item in built["comprobante"]["Comprobante_Items"]
             if item["Item_Tipo"] == "L"
         ]
-        self.assertIn("Ingreso a servicio técnico OS 1", legend_lines)
-        self.assertIn("Motivo de ingreso: Ingreso de equipo MG activo desde alquiler.", legend_lines)
+        self.assertIn("Ingreso a servicio técnico - OS 00001 -", legend_lines)
+        self.assertIn("Motivo: Ingreso de equipo MG activo desde alquiler. (MG 1234)", legend_lines)
 
         comprobante = _apply_registered_document(
             built["comprobante"],
@@ -3890,7 +4899,7 @@ class BejermanIngressCompanyTests(SimpleTestCase):
 
                 comprobante = built["comprobante"]
                 article_lines = [item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A"]
-                expected_quantity = 1 if document_type == "RIS" else -1
+                expected_quantity = -1
                 self.assertEqual(comprobante["Comprobante_Tipo"], document_type)
                 self.assertEqual(comprobante["Comprobante_ActualizaStock"], "S")
                 self.assertEqual(article_lines[0]["Item_CantidadUM1"], expected_quantity)
@@ -3899,7 +4908,9 @@ class BejermanIngressCompanyTests(SimpleTestCase):
                 self.assertEqual(article_lines[0]["Item_Partida"], f"SN-{document_type}")
                 self.assertEqual(comprobante["Comprobante_ImporteTotal"], 0)
 
-    def test_ris_stock_ingress_sends_positive_quantity_for_new_equipment(self):
+    def test_ris_stock_ingress_sends_negative_quantity_for_new_equipment(self):
+        # Con +1 Bejerman toma el RIS como salida de STR: "No hay stock suficiente en
+        # la partida" o, si lo deja pasar, la partida en -1 (OS 29878, 15/10/2026).
         built = build_service_ingress_comprobante(
             {
                 "requestId": "reparaciones-ingreso-ris-stock-29470",
@@ -3937,8 +4948,8 @@ class BejermanIngressCompanyTests(SimpleTestCase):
         article_lines = [item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A"]
         self.assertEqual(comprobante["Comprobante_Tipo"], "RIS")
         self.assertEqual(comprobante["Comprobante_ActualizaStock"], "S")
-        self.assertEqual(article_lines[0]["Item_CantidadUM1"], 1)
-        self.assertEqual(article_lines[0]["Item_CantidadUM2"], 1)
+        self.assertEqual(article_lines[0]["Item_CantidadUM1"], -1)
+        self.assertEqual(article_lines[0]["Item_CantidadUM2"], -1)
         self.assertEqual(article_lines[0]["Item_Deposito"], "STR")
         self.assertEqual(article_lines[0]["Item_Partida"], "2511062")
 
@@ -4137,6 +5148,126 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
             }
         )
 
+    def _preflight_order(self, quantity, delivery_type="sale"):
+        return {
+            "id": "do-1",
+            "deliveryType": delivery_type,
+            "companyKey": "SEPID",
+            "items": [
+                {
+                    "id": "doi-1",
+                    "articleCode": "1208009",
+                    "articleName": "Filtro p/ aspirador SILFAB FI13",
+                    "quantity": quantity,
+                }
+            ],
+        }
+
+    def test_preflight_avisa_el_faltante_de_stock_antes_de_emitir(self):
+        with patch.object(bejerman_delivery, "get_delivery_order", return_value=self._preflight_order(19)):
+            with patch.object(delivery_orders, "_delivery_article_available_quantity", return_value=Decimal("18")):
+                result = bejerman_delivery._delivery_remito_preflight_result(["do-1"], None, retried=False)
+
+        self.assertFalse(result["canEmit"])
+        self.assertEqual(result["code"], "DELIVERY_REMITO_ARTICLE_STOCK_INSUFFICIENT")
+        self.assertEqual(result["blockingSyncJobs"], [])
+        self.assertIn("Filtro p/ aspirador SILFAB FI13", result["message"])
+        self.assertIn("hay 18 en VAL", result["message"])
+        self.assertIn("pide 19", result["message"])
+
+    def test_preflight_no_bloquea_cuando_el_stock_alcanza(self):
+        with patch.object(bejerman_delivery, "get_delivery_order", return_value=self._preflight_order(19)):
+            with patch.object(delivery_orders, "_delivery_article_available_quantity", return_value=Decimal("19")):
+                result = bejerman_delivery._delivery_remito_preflight_result(["do-1"], None, retried=False)
+
+        self.assertTrue(result["canEmit"])
+        self.assertNotIn("articleStockShortages", result)
+
+    def test_preflight_no_bloquea_si_no_puede_consultar_el_stock(self):
+        with patch.object(bejerman_delivery, "get_delivery_order", return_value=self._preflight_order(19)):
+            with patch.object(
+                delivery_orders,
+                "_delivery_article_available_quantity",
+                side_effect=RuntimeError("Bejerman caído"),
+            ):
+                result = bejerman_delivery._delivery_remito_preflight_result(["do-1"], None, retried=False)
+
+        self.assertTrue(result["canEmit"])
+
+    def test_preflight_no_mira_stock_de_articulo_en_alquileres(self):
+        with patch.object(
+            bejerman_delivery, "get_delivery_order", return_value=self._preflight_order(19, delivery_type="rental")
+        ):
+            with patch.object(delivery_orders, "_delivery_article_available_quantity") as available:
+                result = bejerman_delivery._delivery_remito_preflight_result(["do-1"], None, retried=False)
+
+        self.assertTrue(result["canEmit"])
+        available.assert_not_called()
+
+    def test_stock_fresco_baja_el_deposito_una_sola_vez_por_tanda(self):
+        rows = [
+            {"articleCode": "1208009", "availableQuantity": 18},
+            {"articleCode": "1208031", "availableQuantity": 25},
+        ]
+        cache = {}
+        with patch("service.bejerman_sdk.BejermanSDKClient", return_value=Mock()):
+            with patch.object(bejerman_catalog_cache, "stock_rows", return_value=rows) as stock_rows:
+                primero = delivery_orders._delivery_article_available_quantity(
+                    "1208009", "VAL", "SEPID", None, cache, force_refresh=True
+                )
+                segundo = delivery_orders._delivery_article_available_quantity(
+                    "1208031", "VAL", "SEPID", None, cache, force_refresh=True
+                )
+
+        self.assertEqual(primero, Decimal("18"))
+        self.assertEqual(segundo, Decimal("25"))
+        self.assertTrue(stock_rows.call_args_list[0].kwargs["force_refresh"])
+        self.assertFalse(stock_rows.call_args_list[1].kwargs["force_refresh"])
+
+    def test_preflight_lee_stock_fresco_y_no_el_cacheado(self):
+        # Corrigen el stock a mano en Bejerman y vuelven enseguida: con el cache de
+        # 30 s el preflight bloquearía con un número que ya no existe.
+        with patch.object(bejerman_delivery, "get_delivery_order", return_value=self._preflight_order(19)):
+            with patch.object(
+                delivery_orders, "_delivery_article_available_quantity", return_value=Decimal("19")
+            ) as available:
+                bejerman_delivery._delivery_remito_preflight_result(["do-1"], None, retried=False)
+
+        self.assertTrue(available.call_args.kwargs["force_refresh"])
+
+    def test_preflight_suma_el_mismo_articulo_de_varias_ordenes(self):
+        orders = {"do-1": self._preflight_order(10), "do-2": self._preflight_order(10)}
+        orders["do-2"]["id"] = "do-2"
+
+        with patch.object(bejerman_delivery, "get_delivery_order", side_effect=lambda order_id, **_: orders[order_id]):
+            with patch.object(delivery_orders, "_delivery_article_available_quantity", return_value=Decimal("15")):
+                result = bejerman_delivery._delivery_remito_preflight_result(["do-1", "do-2"], None, retried=False)
+
+        self.assertFalse(result["canEmit"])
+        self.assertIn("pide 20", result["message"])
+
+    def test_preflight_cuenta_en_el_deposito_de_las_partidas(self):
+        # OE-00130 (10/09/2026): 20 CPAP armados desde SAR. Con partidas el formulario deja
+        # vacío el depósito del renglón y el preflight caía en VAL ("hay 9 en VAL").
+        order = self._preflight_order(20)
+        order["items"][0]["stockDepositCode"] = ""
+        order["items"][0]["partidas"] = [
+            {"partida": f"E238D5010{n:02d}", "assignedQuantity": 1.0, "stockDepositCode": "SAR"}
+            for n in range(20)
+        ]
+        stock = {"SAR": Decimal("20"), "VAL": Decimal("9")}
+
+        with patch.object(bejerman_delivery, "get_delivery_order", return_value=order):
+            with patch.object(
+                delivery_orders,
+                "_delivery_article_available_quantity",
+                side_effect=lambda article, deposit, *args, **kwargs: stock[deposit],
+            ) as available:
+                result = bejerman_delivery._delivery_remito_preflight_result(["do-1"], None, retried=False)
+
+        self.assertTrue(result["canEmit"])
+        self.assertEqual([call.args[1] for call in available.call_args_list], ["SAR"])
+
     def test_sale_remito_profile_is_not_rss(self):
         sale_profile = remito_profile_for_type("sale")
         service_profile = remito_profile_for_type("service_release")
@@ -4216,7 +5347,7 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
                 "items": [{"articleCode": "110706", "quantity": 1, "partida": "P1"}],
             }
 
-        with self.assertRaisesRegex(Exception, "mismo código Bejerman"):
+        with self.assertRaisesRegex(Exception, "mismo propietario"):
             _validate_remito_orders([order("do-part-1", "30710698"), order("do-part-2", "27263312258")])
 
     def test_delivery_remito_particular_sin_propietario_sigue_bloqueado(self):
@@ -4230,7 +5361,23 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
             "items": [{"articleCode": "110706", "quantity": 1, "partida": "P1"}],
         }
 
-        with self.assertRaisesRegex(Exception, "mismo código Bejerman"):
+        with self.assertRaisesRegex(Exception, "cargue nombre y documento del propietario"):
+            _validate_remito_orders([order])
+
+    def test_delivery_remito_cliente_sin_codigo_nombra_al_cliente(self):
+        # Una sola orden de un cliente con razón social propia y sin código: el error tiene que
+        # hablar de ese cliente, no de que "todas las órdenes" compartan código.
+        order = {
+            "id": "do-sin-codigo",
+            "bejermanCustomerCode": "",
+            "customerName": "NOVAMED SA",
+            "deliveryType": "sale",
+            "status": "armado_pendiente_entrega",
+            "operationCompanyLabel": "SEPID",
+            "items": [{"articleCode": "1201001", "quantity": 1, "partida": "P1"}],
+        }
+
+        with self.assertRaisesRegex(Exception, "NOVAMED SA: el cliente no tiene código Bejerman"):
             _validate_remito_orders([order])
 
     def test_delivery_remito_lote_no_permite_mezclar_monedas(self):
@@ -4381,10 +5528,81 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
 
                 comprobante = built["comprobante"]
                 article_lines = [item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A"]
+                legend_lines = [item["Item_DescripArticulo"] for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "L"]
                 self.assertEqual(comprobante["Comprobante_Tipo"], remito_type)
                 self.assertEqual(article_lines[0]["Item_CantidadUM1"], 2)
                 self.assertEqual(article_lines[0]["Item_CantidadUM2"], 0)
                 self.assertEqual(article_lines[0]["Item_Deposito"], deposit)
+                self.assertFalse(any("----------------" in line for line in legend_lines))
+                if remito_type == "RSS":
+                    self.assertEqual(legend_lines, ["Se entrega reparado"])
+                elif remito_type == "RTA":
+                    self.assertEqual(legend_lines, ["- Orden OE-RTA -", "Se entrega en Alquiler"])
+                elif remito_type == "RT":
+                    self.assertEqual(legend_lines, [])
+                else:
+                    self.assertEqual(legend_lines, [f"- Orden OE-{remito_type} -"])
+
+    def test_delivery_comprobante_prints_bejerman_article_description(self):
+        # El nexo entre los dos sistemas es el número de artículo: lo que se imprime
+        # sale del maestro de Bejerman, no del texto que NEXORA guardó al armar el
+        # pedido. En MGBIO ese texto guardado venía del catálogo de la otra empresa y
+        # el remito salía nombrando un artículo distinto al que entregaba.
+        built = build_delivery_remito_comprobante(
+            {
+                "groupId": "brg-desc",
+                "issueDate": "2026-08-12",
+                "customerCode": "ACU",
+                "customerName": "ACUMAR",
+                "sellerCode": "ADM",
+                "paymentTermCode": "30",
+                "orders": [
+                    {
+                        "orderNumber": "OE-DESC",
+                        "deliveryType": "sale",
+                        "items": [
+                            {
+                                "articleCode": "1206087",
+                                "articleName": "Cánula nasal adulto BESMED",
+                                "quantity": 1,
+                            },
+                            {
+                                "articleCode": "9999999",
+                                "articleName": "Artículo sin maestro",
+                                "quantity": 1,
+                            },
+                        ],
+                    }
+                ],
+            },
+            delivery_remito_config({"type": "RT", "operation": "MC", "deposit": "VAL", "pointOfSale": "00007"}),
+            None,
+            None,
+            {"1206087": "Canula traq. c/Endocanula, c/Balon N° 7 OPTIMA BC"},
+        )
+
+        descriptions = [
+            item["Item_DescripArticulo"] for item in built["comprobante"]["Comprobante_Items"] if item["Item_Tipo"] == "A"
+        ]
+        self.assertEqual(
+            descriptions,
+            ["Canula traq. c/Endocanula, c/Balon N° 7 OPTIMA BC", "Artículo sin maestro"],
+        )
+
+    def test_build_article_description_map_keeps_only_real_descriptions(self):
+        catalog = {
+            "DatosJSON": [
+                {"Articulo_Codigo": "1111001", "Articulo_Descripcion": "Calentador humidificador BMC H60-GII"},
+                # Sin descripción: `map_article` cae al código, y eso no es un texto
+                # para imprimir — el renglón se queda con el que ya traía.
+                {"Articulo_Codigo": "1222009", "Articulo_Descripcion": ""},
+            ]
+        }
+
+        self.assertEqual(
+            build_article_description_map(catalog, ["1111001", "1222009", "1300000"]),
+            {"1111001": "Calentador humidificador BMC H60-GII"},
+        )
 
     def test_demo_delivery_comprobante_uses_rtn_profile(self):
         built = build_delivery_remito_comprobante(
@@ -4465,7 +5683,7 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
         self.assertEqual(article_lines[0]["Item_CantidadUM1"], 1)
         self.assertEqual(article_lines[0]["Item_Deposito"], "VAL")
         self.assertEqual(article_lines[0]["Item_Partida"], "S225DC14018")
-        self.assertIn("------------------------------", legend_lines)
+        self.assertEqual(legend_lines, [])
 
     def test_delivery_comprobante_usa_iva_de_articulo_en_total_facturable(self):
         built = build_delivery_remito_comprobante(
@@ -4506,7 +5724,12 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
         self.assertEqual(article_lines[0]["Item_ImporteIVAInscrip"], 12495.86)
         self.assertEqual(comprobante["Comprobante_ImporteTotal"], 71999.96)
 
-    def test_delivery_rt_sitiva_6_envia_importes_finales_sin_iva_discriminado(self):
+    def test_delivery_rt_sitiva_6_conserva_iva_con_precio_unitario_final(self):
+        # Regresión OE-00105 / ANDREOLI (monotributista, Cliente_SitIVA=6): el remito RT
+        # 00023968 de MGBIO salió con el precio inflado por 1,21 y la alícuota en 0, y la
+        # Factura A 00002-00018489 del 21/07/2026 se emitió con IVA 0,00. El precio
+        # unitario final que espera el importador debe conservar el neto y el IVA
+        # discriminados, incluida la alícuota del artículo.
         built = build_delivery_remito_comprobante(
             {
                 "groupId": "brg-oe-00105",
@@ -4536,10 +5759,12 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
 
         comprobante = built["comprobante"]
         article_lines = [item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A"]
-        self.assertEqual(built["amountMode"], "tax_included")
-        self.assertEqual([item["Item_ImporteTotal"] for item in article_lines], [11419.98, 12438.8])
-        self.assertEqual([item["Item_TasaIVAInscrip"] for item in article_lines], [0, 0])
-        self.assertEqual([item["Item_ImporteIVAInscrip"] for item in article_lines], [0, 0])
+        self.assertEqual(built["amountMode"], "tax_discriminated")
+        self.assertEqual([item["Item_PrecioUnitario"] for item in article_lines], [11419.98, 12438.8])
+        self.assertEqual([item["Item_ImporteTotal"] for item in article_lines], [9438, 10280])
+        self.assertEqual([item["Item_TasaIVAInscrip"] for item in article_lines], [21, 21])
+        self.assertEqual([item["Item_ImporteIVAInscrip"] for item in article_lines], [1981.98, 2158.8])
+        self.assertEqual([item["Item_Importe"] for item in article_lines], [11419.98, 12438.8])
         self.assertEqual(comprobante["Comprobante_ImporteTotal"], 23858.78)
 
     def test_delivery_rt_sitiva_1_conserva_neto_mas_iva_discriminado(self):
@@ -4563,6 +5788,50 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
         self.assertEqual(article["Item_ImporteTotal"], 100)
         self.assertEqual(article["Item_ImporteIVAInscrip"], 21)
         self.assertEqual(built["comprobante"]["Comprobante_ImporteTotal"], 121)
+
+    def test_delivery_rt_exento_y_monotributo_conservan_iva_y_descuentos_en_ars_y_usd(self):
+        for sitiva, currency, quantity, discount, net, iva, gross in (
+            ("5", "ARS", 1, 0, 40, 8.4, 48.4),
+            ("5", "ARS", 2, 10, 72, 15.12, 87.12),
+            ("6", "ARS", 1, 0, 40, 8.4, 48.4),
+            ("6", "ARS", 2, 10, 72, 15.12, 87.12),
+            ("6", "USD", 2, 10, 72, 15.12, 87.12),
+        ):
+            with self.subTest(sitiva=sitiva, currency=currency, quantity=quantity, discount=discount):
+                built = build_delivery_remito_comprobante(
+                    {
+                        "groupId": "brg-sitiva-5",
+                        "issueDate": "2026-10-14",
+                        "customerCode": "NXT005",
+                        "customerName": "Cliente exento",
+                        "sellerCode": "ADM",
+                        "paymentTermCode": "30",
+                        "priceCurrency": currency,
+                        "exchangeRate": 1535 if currency == "USD" else None,
+                        "orders": [{
+                            "orderNumber": "OE-00647",
+                            "deliveryType": "sale",
+                            "items": [{
+                                "articleCode": "NXTNPRT",
+                                "quantity": quantity,
+                                "unitPrice": 40,
+                                "discountPercent": discount,
+                            }],
+                        }],
+                    },
+                    delivery_remito_config({"type": "RT", "operation": "MC", "deposit": "VAL", "pointOfSale": "00004"}),
+                    {"Cliente_SitIVA": sitiva},
+                    {"NXTNPRT": {"salesVatType": "1", "salesVatRate": 21}},
+                )
+                comprobante = built["comprobante"]
+                article = next(item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A")
+                self.assertEqual(comprobante["Cliente_SitIVA"], sitiva)
+                self.assertEqual(article["Item_PrecioUnitario"], 48.4)
+                self.assertEqual(article["Item_ImporteTotal"], net)
+                self.assertEqual(article["Item_TasaIVAInscrip"], 21)
+                self.assertEqual(article["Item_ImporteIVAInscrip"], iva)
+                self.assertEqual(article["Item_Importe"], gross)
+                self.assertEqual(comprobante["Comprobante_ImporteTotal"], gross)
 
     def test_prevalidacion_bloquea_encabezado_que_no_cierra(self):
         comprobante = {
@@ -5021,8 +6290,7 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
                     for item in built["comprobante"]["Comprobante_Items"]
                     if item["Item_Tipo"] == "L"
                 ]
-                self.assertEqual(legend_lines[0], f"{expected} OS-29381")
-                self.assertEqual(legend_lines[1], "------------------------------")
+                self.assertEqual(legend_lines, [f"{expected} - OS 29381 -"])
 
     def test_service_release_rss_article_line_uses_equipment_detail(self):
         equipment_detail = "OXÍMETRO DE PULSO | Nellcor | N-595 - OS-29381 - N° interno (MG) MG 6697"
@@ -5062,13 +6330,12 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
         legend_lines = [item["Item_DescripArticulo"] for item in built["comprobante"]["Comprobante_Items"] if item["Item_Tipo"] == "L"]
         self.assertEqual(article_lines[0]["Item_CantidadUM1"], 1)
         self.assertEqual(article_lines[0]["Item_DescripArticulo"], "OXÍMETRO DE PULSO | Nellcor | N-595 - N° interno (MG) MG 6697")
-        self.assertEqual(legend_lines[0], "Se entrega reparado OS-29381")
-        self.assertEqual(legend_lines[-1], "------------------------------")
+        self.assertEqual(legend_lines, ["Se entrega reparado - OS 29381 -"])
         self.assertNotIn("Liberación", article_lines[0]["Item_DescripArticulo"])
         self.assertNotIn("OS-29381", article_lines[0]["Item_DescripArticulo"])
         self.assertNotIn("G0588065", article_lines[0]["Item_DescripArticulo"])
 
-    def test_service_release_rss_usa_tres_lineas_por_item(self):
+    def test_service_release_rss_usa_leyendas_sin_separador(self):
         built = build_delivery_remito_comprobante(
             {
                 "groupId": "brg-test",
@@ -5115,39 +6382,37 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
 
         items = built["comprobante"]["Comprobante_Items"]
 
-        self.assertEqual([item["Item_Tipo"] for item in items], ["L", "A", "L", "L", "A", "L"])
-        self.assertEqual(items[0]["Item_DescripArticulo"], "Se entrega reparado OS-29318")
+        self.assertEqual([item["Item_Tipo"] for item in items], ["L", "A", "L", "A"])
+        self.assertEqual(items[0]["Item_DescripArticulo"], "Se entrega reparado - OS 29318 -")
         self.assertEqual(items[1]["Item_DescripArticulo"], "CALENTADOR HUMIDIFICADOR | Marbel | C-500A")
-        self.assertEqual(items[2]["Item_DescripArticulo"], "------------------------------")
-        self.assertEqual(items[3]["Item_DescripArticulo"], "Se entrega controlado sin defecto OS-29319")
-        self.assertEqual(items[4]["Item_DescripArticulo"], "CALENTADOR HUMIDIFICADOR | Marbel | C-500A")
-        self.assertEqual(items[5]["Item_DescripArticulo"], "------------------------------")
+        self.assertEqual(items[2]["Item_DescripArticulo"], "Se entrega controlado sin defecto - OS 29319 -")
+        self.assertEqual(items[3]["Item_DescripArticulo"], "CALENTADOR HUMIDIFICADOR | Marbel | C-500A")
         self.assertEqual(items[1]["Item_Deposito"], "STC")
-        self.assertEqual(items[4]["Item_Deposito"], "STC")
+        self.assertEqual(items[3]["Item_Deposito"], "STC")
         self.assertEqual(items[1]["Item_CantidadUM2"], 0)
-        self.assertEqual(items[4]["Item_CantidadUM2"], 0)
+        self.assertEqual(items[3]["Item_CantidadUM2"], 0)
         self.assertNotIn("OS-", items[1]["Item_DescripArticulo"])
-        self.assertNotIn("OS-", items[4]["Item_DescripArticulo"])
+        self.assertNotIn("OS-", items[3]["Item_DescripArticulo"])
 
     def test_print_wait_page_does_not_force_pdf_accept_header(self):
         html = _remito_print_wait_page("brg-test", "RT")
 
         self.assertIn("/api/ordenes-entrega/remito-bejerman/brg-test/pdf/", html)
-        self.assertIn("Preparando remito RT", html)
-        self.assertIn('const documentName = "remito RT";', html)
+        self.assertIn("Preparando el remito RT", html)
+        self.assertIn('"documentName": "remito RT"', html)
         self.assertNotIn("Preparando RSS", html)
         self.assertNotIn("Accept: 'application/pdf'", html)
         self.assertIn("Retry-After", html)
         self.assertIn("retry_after_ms", html)
         self.assertIn("REMITO_DOCUMENT_NOT_FOUND", html)
-        self.assertIn("NEXORA volverá a buscar el remito automáticamente", html)
+        self.assertIn("NEXORA volverá a comprobarlo automáticamente", html)
         self.assertIn("Cerrar pestaña", html)
         self.assertNotIn("maxAttempts", html)
         self.assertNotIn("maxWaitMs", html)
         self.assertNotIn("lookupMissRetryLimit", html)
         self.assertNotIn("shouldStopWaiting", html)
-        self.assertIn("PDF original emitido por Bejerman", html)
-        self.assertIn("únicamente por el archivo de Bejerman", html)
+        self.assertIn("El comprobante ya está emitido en Bejerman", html)
+        self.assertIn("Buscando el PDF en Bejerman", html)
         self.assertNotIn("Reintente en unos segundos", html)
         self.assertNotIn("no es necesario volver a emitir el remito", html)
         self.assertNotIn("Intento ", html)

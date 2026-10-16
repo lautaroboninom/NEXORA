@@ -6,7 +6,7 @@ import re
 import time
 import unicodedata
 import zlib
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -14,7 +14,10 @@ from django.conf import settings
 from django.db import connection, transaction
 from django.utils import timezone
 
+from . import bejerman_catalog_cache
+from .bejerman_article_rename import article_renamed_away_from_model
 from .bejerman_companies import require_company
+from .ingreso_duplicados import INGRESO_ESTADOS_NO_BLOQUEAN_ALTA
 from .bejerman_particular_customers import ensure_particular_customer_enabled
 from .bejerman_documents import (
     REMITO_COMPROBANTE_TYPES,
@@ -30,11 +33,14 @@ from .bejerman_sdk import (
     BejermanSdkConfigError,
     BejermanSdkResponseError,
     BejermanSdkUnavailable,
+    article_description_for,
+    _article_lookup_key,
     as_bool,
     as_string,
     bejerman_customer_code_for,
     bejerman_filter,
     build_customer_document_fields,
+    build_exact_article_description_map,
     build_occasional_customer_fields,
     build_service_ingress_comprobante,
     comprobante_id_of,
@@ -42,11 +48,15 @@ from .bejerman_sdk import (
     first_record,
     first_value,
     format_remito_number,
+    is_bejerman_already_imported_message,
     is_bejerman_sales_query_schema_message,
+    is_bejerman_stock_insuficiente_message,
+    is_bejerman_success_message,
     is_occasional_customer_name,
     is_ok_response,
     normalize_serial_for_lookup,
     parse_remito_response,
+    probe_comprobante_pdf_copy,
     records_from_response,
     resolve_customer_document_fields,
     resolve_equipment_partida,
@@ -57,10 +67,13 @@ from .bejerman_pdf_requests import (
     BejermanPdfFolderUnavailableError,
     BejermanPdfNotPublishedError,
     BejermanPdfWorkerStalledError,
+    REMITO_PDF_LINE_LIMIT_ERROR_CODE,
     fetch_or_enqueue_comprobante_pdf,
     pdf_error_metadata,
     store_rendered_remito_pdf,
 )
+from .bejerman_partida_observacion import observacion_partida
+from .mg_codes import MG_CODE_RE
 from .bejerman_remito_pdf_data import comprobante_from_emission
 from .bejerman_sync import (
     BejermanBlockedError,
@@ -71,6 +84,7 @@ from .bejerman_sync import (
     _article_description_from_record,
     _deposit_from_record,
     _partida_from_record,
+    _quantity_from_record,
     _records_for_partida,
     _records_for_partida_any_quantity,
     normalize_article_variant,
@@ -87,7 +101,9 @@ RIS_DOCUMENT_MODE_REGISTER = "register"
 RIS_REGISTER_POINT_OF_SALE = "00001"
 RIS_REGISTER_NUMERA_FLEX = "N"
 RIS_REGISTER_EMITE_REG = "R"
-MG_CODE_RE = re.compile(r"^(MG|NM|NV|CE)\s*(\d{1,4})$", re.IGNORECASE)
+RIS_DEFAULT_MAX_PRINT_LINES = 22
+
+
 class BejermanRisError(RuntimeError):
     pass
 
@@ -138,6 +154,20 @@ class BejermanRisPreflightError(BejermanRisError):
         self.payload = payload
 
 
+class BejermanRisLineLimitError(BejermanRisError):
+    code = "BEJERMAN_RIS_ITEM_EXCEEDS_MAX_LINES"
+
+    def __init__(self, *, item_index: int, line_count: int, max_lines: int, identifier: str = ""):
+        label = f"El equipo {identifier}" if identifier else f"El equipo {item_index + 1}"
+        super().__init__(
+            f"{label} ocupa {line_count} renglones y no entra completo en un remito de {max_lines}. "
+            "Reduzca sus leyendas, accesorios o comentarios antes de emitir."
+        )
+        self.item_index = item_index
+        self.line_count = line_count
+        self.max_lines = max_lines
+
+
 class BejermanRisRegisteredNoPdfError(BejermanRisError):
     code = RIS_REGISTERED_NO_PDF_CODE
 
@@ -147,11 +177,24 @@ class BejermanRisRegisteredNoPdfError(BejermanRisError):
 
 
 class BejermanRisReviewRequiredError(BejermanRisError):
+    """El comprobante quedó pendiente de que alguien lo mire en Bejerman.
+
+    Nació como copia de `BejermanRisRegisteredNoPdfError` —la clase de arriba— y se
+    quedó con su `__init__`: los cuatro callers le pasan un **mensaje** y terminaba
+    metido en el hueco `{número}` de la plantilla de "remito registrado sin PDF". En
+    pantalla salía "El remito «Este RIS requiere revisión manual…» fue registrado
+    manualmente en NEXORA, no emitido. Los remitos registrados no generan PDF…":
+    un texto que habla de otra cosa y que mandaba al operador a buscar un problema
+    que no tenía. El detalle se pasa tal cual.
+    """
+
     code = "BEJERMAN_RIS_REQUIRES_REVIEW"
 
-    def __init__(self, remito_number: Any = ""):
-        super().__init__(registered_remito_no_pdf_detail(remito_number))
-        self.remito_number = _clean(remito_number)
+    def __init__(self, detail: Any = ""):
+        super().__init__(
+            _clean(detail)
+            or "El comprobante quedó pendiente de revisión manual en Bejerman antes de poder reintentarse."
+        )
 
 
 def _json_param(value: Any) -> str:
@@ -950,6 +993,22 @@ def _update_ris_failure_many(
         )
 
 
+def _ris_pdf_batch_ingreso_ids(row: dict[str, Any], ingreso_id: int) -> list[int]:
+    ingreso_ids = _existing_ingreso_ids(_ingreso_ids_from_payload(row.get("request_payload")))
+    if ingreso_id not in ingreso_ids:
+        ingreso_ids.append(ingreso_id)
+    return ingreso_ids
+
+
+def _update_ris_pdf_ready_many(ingreso_ids: list[int], requested_ingreso_id: int) -> dict[str, Any]:
+    requested_row: dict[str, Any] | None = None
+    for ingreso_id in ingreso_ids:
+        updated = _update_ris_pdf_ready(ingreso_id)
+        if ingreso_id == requested_ingreso_id:
+            requested_row = updated
+    return requested_row or (_row_for_ingreso(requested_ingreso_id) or {})
+
+
 @transaction.atomic
 def _update_ris_generated(
     ingreso_id: int,
@@ -1067,6 +1126,110 @@ def _update_ris_generated_many(ingreso_ids: list[int], payload: dict[str, Any], 
     return first_row or {}
 
 
+def _ris_batch_result_entry(
+    row: dict[str, Any],
+    ingreso_ids: list[int],
+    *,
+    request_payload: dict[str, Any] | None = None,
+    response_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    stored_request = _json_dict(row.get("request_payload")) if request_payload is None else request_payload
+    stored_response = _json_dict(row.get("response_payload")) if response_payload is None else response_payload
+    clean_ids: list[int] = []
+    for raw in ingreso_ids:
+        try:
+            ingreso_id = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if ingreso_id > 0 and ingreso_id not in clean_ids:
+            clean_ids.append(ingreso_id)
+    if not clean_ids:
+        try:
+            representative_id = int(row.get("ingreso_id"))
+        except (TypeError, ValueError):
+            representative_id = 0
+        if representative_id > 0:
+            clean_ids.append(representative_id)
+    profile = stored_response.get("profile") if isinstance(stored_response.get("profile"), dict) else None
+    if profile is None:
+        profile = stored_request.get("documentProfile") if isinstance(stored_request.get("documentProfile"), dict) else None
+    try:
+        line_count = int(stored_response.get("lineCount") or 0)
+    except (TypeError, ValueError):
+        line_count = 0
+    remito_number = _clean(row.get("remito_number")) or _clean(stored_response.get("remitoNumber"))
+    return {
+        **row,
+        "ingreso_ids": clean_ids,
+        "ingresoIds": clean_ids,
+        "remitoNumber": remito_number,
+        "lineCount": line_count,
+        "document_profile": profile,
+        "documentProfile": profile,
+    }
+
+
+def _generated_ris_batch_entries(
+    ingreso_ids: list[int], rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    rows_by_id: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            ingreso_id = int(row.get("ingreso_id"))
+        except (TypeError, ValueError):
+            continue
+        rows_by_id[ingreso_id] = row
+    entries: list[dict[str, Any]] = []
+    visited: set[int] = set()
+    for ingreso_id in ingreso_ids:
+        if ingreso_id in visited:
+            continue
+        row = rows_by_id.get(ingreso_id) or {}
+        remito_number = _clean(row.get("remito_number"))
+        if row.get("status") != "generated" or not remito_number:
+            continue
+        stored_group_ids = _ingreso_ids_from_payload(row.get("request_payload"))
+        candidates = stored_group_ids or ingreso_ids
+        group_ids = [
+            candidate_id
+            for candidate_id in ingreso_ids
+            if candidate_id in candidates
+            and (rows_by_id.get(candidate_id) or {}).get("status") == "generated"
+            and _clean((rows_by_id.get(candidate_id) or {}).get("remito_number")) == remito_number
+        ]
+        if not group_ids:
+            group_ids = [ingreso_id]
+        visited.update(group_ids)
+        entries.append(_ris_batch_result_entry(row, group_ids))
+    return entries
+
+
+def _aggregate_ris_batch_result(ingreso_ids: list[int], entries: list[dict[str, Any]]) -> dict[str, Any]:
+    if not entries:
+        raise BejermanRisError("No se pudo recuperar el resultado de los remitos emitidos")
+    order = {ingreso_id: index for index, ingreso_id in enumerate(ingreso_ids)}
+    ordered_entries = sorted(
+        entries,
+        key=lambda entry: min((order.get(item, len(order)) for item in entry.get("ingresoIds") or []), default=len(order)),
+    )
+    first = ordered_entries[0]
+    for entry in ordered_entries:
+        if ingreso_ids and ingreso_ids[0] in (entry.get("ingresoIds") or []):
+            first = entry
+            break
+    remito_numbers: list[str] = []
+    for entry in ordered_entries:
+        remito_number = _clean(entry.get("remito_number") or entry.get("remitoNumber"))
+        if remito_number and remito_number not in remito_numbers:
+            remito_numbers.append(remito_number)
+    return {
+        **first,
+        "multiple": len(ordered_entries) > 1,
+        "remitos": ordered_entries,
+        "remitoNumbers": remito_numbers,
+    }
+
+
 def _update_ris_pdf_ready(ingreso_id: int) -> dict[str, Any]:
     with connection.cursor() as cur:
         cur.execute(
@@ -1114,19 +1277,48 @@ def _number_from_remito(remito_number: str) -> str:
     return match.group(1) if match else ""
 
 
-def _parse_complete_existing_remito(raw_remito: str) -> dict[str, str]:
-    if not re.match(r"^\s*[A-Za-z]{2,4}\s+[A-Za-z]\s+\d{1,5}\s*[-/ ]\s*\d{1,8}\s*$", raw_remito):
+def _parse_complete_existing_remito(
+    raw_remito: str,
+    profile: dict[str, Any] | None = None,
+    *,
+    allow_short_number: bool = False,
+) -> dict[str, str]:
+    """Lee el comprobante que la OS ya tiene anotado.
+
+    Los ingresos viejos —los que se hicieron antes de que NEXORA emitiera— guardan el
+    número **corto**: sólo los últimos dígitos distintos de cero, sin tipo, sin letra y
+    sin punto de venta. Por defecto eso **no** se adopta, y está bien que no se adopte:
+    completar el punto de venta por nuestra cuenta puede asociar la OS a un comprobante
+    que no es el suyo (lo fija `test_ris_status_no_adopta_remito_ingreso_corto_sin_punto_venta`).
+
+    `allow_short_number` habilita completarlo desde el perfil del ingreso —que ya sabe
+    si es RIS, RDA o RDN y con qué punto de venta emite la empresa— y se reserva para
+    cuando la decisión la tomó una persona que miró Bejerman y dejó escrito qué vio
+    (`resolve_bejerman_ingreso_remito_review`). Lo que nunca es correcto es el plan B
+    que había: negarse a adoptar y caer a la rama de **emisión**, que le mandaba a
+    Bejerman un comprobante que existía desde hacía meses.
+    """
+
+    profile = profile if isinstance(profile, dict) else {}
+    default_type = _clean_upper(profile.get("type")) or "RIS"
+    default_letter = _clean_upper(profile.get("letter")) or "R"
+    default_point = (_digits_only(profile.get("pointOfSale")) or "").zfill(5)
+    if default_point == "00000":
+        default_point = ""
+    complete = bool(re.match(r"^\s*[A-Za-z]{2,4}\s+[A-Za-z]\s+\d{1,5}\s*[-/ ]\s*\d{1,8}\s*$", raw_remito))
+    if not complete and not (allow_short_number and default_point):
         raise BejermanRisError(
             "El remito guardado debe tener tipo, letra y punto de venta para asociarlo automáticamente"
         )
     try:
         return parse_bejerman_remito_number(
             raw_remito,
-            default_type="RIS",
-            default_letter="R",
+            default_type=default_type if not complete else "RIS",
+            default_letter=default_letter if not complete else "R",
             allowed_types=REMITO_COMPROBANTE_TYPES,
-            allow_number_only=False,
-            require_complete=True,
+            allow_number_only=not complete,
+            default_point=default_point,
+            require_complete=complete,
         )
     except ValueError as exc:
         raise BejermanRisError(str(exc)) from exc
@@ -1135,6 +1327,8 @@ def _parse_complete_existing_remito(raw_remito: str) -> dict[str, str]:
 def _existing_ingress_remito_reference(
     ingreso_id: int,
     current: dict[str, Any] | None = None,
+    *,
+    allow_short_number: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     context = _ingreso_context(ingreso_id)
     if not context:
@@ -1147,7 +1341,7 @@ def _existing_ingress_remito_reference(
     except ValueError as exc:
         raise BejermanRisError(str(exc)) from exc
     profile = _ingress_document_profile(context, company.key)
-    document = _parse_complete_existing_remito(raw_remito)
+    document = _parse_complete_existing_remito(raw_remito, profile, allow_short_number=allow_short_number)
     document_mode = RIS_DOCUMENT_MODE_REGISTER if _is_manual_registered_document(document) else RIS_DOCUMENT_MODE_EMIT
     issue_date = _date_iso(context.get("fecha_ingreso")) or timezone.localdate().isoformat()
     summary = {
@@ -1198,6 +1392,8 @@ def _adopt_existing_ingress_remito_reference(
     ingreso_id: int,
     user_id: int | None = None,
     current: dict[str, Any] | None = None,
+    *,
+    allow_short_number: bool = False,
 ) -> dict[str, Any] | None:
     if not _has_ris_schema():
         return current
@@ -1209,7 +1405,7 @@ def _adopt_existing_ingress_remito_reference(
     if row.get("status") == "running":
         return row
     try:
-        reference = _existing_ingress_remito_reference(ingreso_id, row)
+        reference = _existing_ingress_remito_reference(ingreso_id, row, allow_short_number=allow_short_number)
     except BejermanRisError as exc:
         logger.info(
             "bejerman_ris_existing_remito_not_adopted",
@@ -1221,6 +1417,20 @@ def _adopt_existing_ingress_remito_reference(
     payload, response = reference
     _ensure_ris_row(ingreso_id, user_id)
     return _update_ris_generated(ingreso_id, payload, response, sync_ingreso_remito=False)
+
+
+def _pending_legacy_remito_reference(ingreso_id: int, current: dict[str, Any] | None) -> str:
+    """Referencia ya anotada que `_adopt_existing_ingress_remito_reference` no pudo asociar sola.
+
+    Mismo dato que usa esa función (`remito_number` de la fila o `ingresos.remito_ingreso`),
+    expuesto aparte para que el caller pueda frenar en vez de tratar un "no se pudo
+    completar el punto de venta" como "no hay nada anotado, emitir de cero".
+    """
+    raw = _clean((current or {}).get("remito_number"))
+    if raw:
+        return raw
+    context = _ingreso_context(ingreso_id)
+    return _clean((context or {}).get("remito_ingreso"))
 
 
 def _accessories_text_for_ingreso(ingreso_id: int) -> str:
@@ -1414,6 +1624,9 @@ def _build_payload(context: dict[str, Any]) -> dict[str, Any]:
     issue_date = _date_iso(context.get("fecha_ingreso")) or timezone.localdate().isoformat()
     serial_number = _clean(context.get("numero_serie"))
     serial = serial_number or _clean(context.get("numero_interno"))
+    # Igual que en el lote: si la OS anterior del equipo quedó abierta, el comprobante sale
+    # sin número de OS hasta que alguien decida cuál de las dos vale.
+    suppress_os = context["id"] in _pending_conflict_ingreso_ids([context["id"]])
     return {
         "requestId": f"reparaciones-ingreso-{context['id']}",
         "ingresoId": context["id"],
@@ -1428,8 +1641,9 @@ def _build_payload(context: dict[str, Any]) -> dict[str, Any]:
         "propietarioDoc": propietario_doc,
         "sellerCode": _clean(getattr(settings, "BEJERMAN_RIS_SELLER_CODE", "ADM")),
         "paymentTermCode": _clean(getattr(settings, "BEJERMAN_RIS_PAYMENT_TERM", "30")),
-        "notes": f"OS {os_label(context['id'])}",
+        "notes": "" if suppress_os else f"OS {os_label(context['id'])}",
         "equipment": {
+            "suppressOsLabel": suppress_os,
             "articleCode": article_code,
             "articleSource": "mapping" if mapped_article_code else ("generic" if allow_generic_article and article_code else ""),
             "articleMapped": bool(mapped_article_code),
@@ -1438,6 +1652,7 @@ def _build_payload(context: dict[str, Any]) -> dict[str, Any]:
             "mappedArticleName": mapped_article_name,
             "serial": serial,
             "internalNumber": _clean(context.get("numero_interno")),
+            "mgEstado": _clean(context.get("mg_estado")),
             "equipmentType": _clean(context.get("tipo_equipo")),
             "brand": _clean(context.get("marca")),
             "model": _clean(context.get("modelo")),
@@ -1446,8 +1661,30 @@ def _build_payload(context: dict[str, Any]) -> dict[str, Any]:
             "accessories": _clean(context.get("accesorios")),
             "comments": _clean(context.get("comentarios")),
             "equipmentLabel": equipment_label,
+            # En una devolución de alquiler el modelo físico registrado en NEXORA es
+            # la referencia histórica. El artículo Bejerman puede haber sido
+            # renombrado y reutilizado para otra variante (por ejemplo, 1115005
+            # fue JAY-5Q, en 2024 pasó a decir JAY-5AW y se corrigió el 11/09/2026).
+            # Sólo se activa para RDA.
+            "rentalReturnDescription": equipment_label if _is_rental_return_profile(document_profile, context) else "",
         },
     }
+
+
+def _pending_conflict_ingreso_ids(ingreso_ids: list[Any]) -> set[Any]:
+    """Ingresos del lote que arrastran un conflicto de ingreso abierto sin resolver.
+
+    Import diferido: la consulta es opcional y no puede tumbar una emisión. Si la tabla no
+    está aplicada todavía, no hay conflictos y el remito sale como siempre.
+    """
+
+    try:
+        from .bejerman_ingreso_conflicts import pending_conflict_ingreso_ids
+
+        return pending_conflict_ingreso_ids([item for item in ingreso_ids if str(item).isdigit()])
+    except Exception:
+        logger.warning("ingreso_open_conflict_lookup_failed", exc_info=True)
+        return set()
 
 
 def _build_batch_payload(ingreso_ids: list[int]) -> dict[str, Any]:
@@ -1469,13 +1706,24 @@ def _build_batch_payload(ingreso_ids: list[int]) -> dict[str, Any]:
     if profile_mismatch:
         raise BejermanRisError(profile_mismatch)
     first = payloads[0]
+    # Un equipo cuya OS anterior quedó abierta sale en el remito sin número de OS: todavía no
+    # se sabe cuál de las dos órdenes es la buena, y poner la nueva sería afirmar algo que
+    # después hay que desdecir en un papel que ya se le entregó al cliente. El equipo igual
+    # queda identificado por su partida en el renglón del artículo.
+    conflicted = _pending_conflict_ingreso_ids([context["id"] for context in contexts])
     equipments: list[dict[str, Any]] = []
     for context, payload in zip(contexts, payloads):
         equipment = dict(payload.get("equipment") or {})
         equipment["ingresoId"] = context["id"]
-        equipment["osLabel"] = os_label(context["id"])
+        if context["id"] in conflicted:
+            equipment["osLabel"] = ""
+            equipment["suppressOsLabel"] = True
+        else:
+            equipment["osLabel"] = os_label(context["id"])
         equipments.append(equipment)
-    os_list = ", ".join(f"OS {os_label(context['id'])}" for context in contexts)
+    os_list = ", ".join(
+        f"OS {os_label(context['id'])}" for context in contexts if context["id"] not in conflicted
+    )
     return {
         **first,
         "requestId": f"reparaciones-ingreso-lote-{'-'.join(str(item) for item in ingreso_ids)}",
@@ -1520,9 +1768,182 @@ def _payload_equipment_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return [equipment] if isinstance(equipment, dict) else []
 
 
+def _ris_max_print_lines() -> int:
+    try:
+        configured = int(getattr(settings, "BEJERMAN_RIS_MAX_PRINT_LINES", RIS_DEFAULT_MAX_PRINT_LINES))
+    except (TypeError, ValueError):
+        configured = RIS_DEFAULT_MAX_PRINT_LINES
+    # El formulario tiene 22 renglones físicos; la configuración sólo puede
+    # reducir el límite para instalaciones más restrictivas.
+    return max(1, min(RIS_DEFAULT_MAX_PRINT_LINES, configured))
+
+
+def _built_service_ingress_print_lines(built: dict[str, Any]) -> int:
+    comprobante = built.get("comprobante") if isinstance(built.get("comprobante"), dict) else {}
+    items = comprobante.get("Comprobante_Items") if isinstance(comprobante.get("Comprobante_Items"), list) else []
+    highest_row = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            highest_row = max(highest_row, int(item.get("Item_NumeroRenglon") or 0))
+        except (TypeError, ValueError):
+            continue
+    try:
+        declared_count = int(built.get("lineCount") or 0)
+    except (TypeError, ValueError):
+        declared_count = 0
+    return max(declared_count, len(items), highest_row)
+
+
+def _batch_payload_for_equipment_block(
+    payload: dict[str, Any], equipments: list[dict[str, Any]]
+) -> dict[str, Any]:
+    if not equipments:
+        raise BejermanRisError("No hay equipos para armar el bloque del remito")
+    block_equipments = [dict(item) for item in equipments]
+    raw_ingreso_ids = [item.get("ingresoId") for item in block_equipments if item.get("ingresoId") not in (None, "")]
+    ingreso_ids = raw_ingreso_ids or list(payload.get("ingresoIds") or [])[: len(block_equipments)]
+    request_suffix = "-".join(str(item) for item in ingreso_ids) or "sin-id"
+    # Los equipos con conflicto abierto tampoco aparecen en el mensaje de cabecera: si el
+    # renglón va sin OS, nombrarla arriba sería contradecirse dentro del mismo remito.
+    silenced = {
+        item.get("ingresoId")
+        for item in block_equipments
+        if item.get("suppressOsLabel")
+    }
+    notes = ", ".join(f"OS {os_label(item)}" for item in ingreso_ids if item not in silenced)
+    return {
+        **payload,
+        "requestId": f"reparaciones-ingreso-lote-{request_suffix}",
+        "ingresoId": ingreso_ids[0] if ingreso_ids else payload.get("ingresoId"),
+        "ingresoIds": ingreso_ids,
+        "notes": notes or payload.get("notes") or "",
+        "equipment": block_equipments[0],
+        "equipments": block_equipments,
+    }
+
+
+def _partition_service_ingress_payload(
+    payload: dict[str, Any],
+    customer_fields: dict[str, str] | None = None,
+    *,
+    max_lines: int | None = None,
+) -> list[dict[str, Any]]:
+    """Parte un lote por equipos completos usando el builder real del SDK.
+
+    Cada candidato se vuelve a construir con ``build_service_ingress_comprobante``;
+    de ese modo el preflight y la emisión cuentan exactamente las mismas leyendas,
+    artículos y títulos repetidos.
+    """
+
+    limit = _ris_max_print_lines() if max_lines is None else max(1, min(RIS_DEFAULT_MAX_PRINT_LINES, int(max_lines)))
+    raw_equipments = payload.get("equipments")
+    if not isinstance(raw_equipments, list) or not raw_equipments:
+        built = build_service_ingress_comprobante(payload, customer_fields or {})
+        line_count = _built_service_ingress_print_lines(built)
+        if line_count > limit:
+            equipment = payload.get("equipment") if isinstance(payload.get("equipment"), dict) else {}
+            identifier = _clean(equipment.get("serial")) or _clean(equipment.get("internalNumber"))
+            raise BejermanRisLineLimitError(
+                item_index=0,
+                line_count=line_count,
+                max_lines=limit,
+                identifier=identifier,
+            )
+        return [
+            {
+                "payload": payload,
+                "built": built,
+                "lineCount": line_count,
+                "equipmentCount": 1 if payload.get("equipment") else 0,
+                "ingresoIds": _payload_ingreso_ids(payload),
+            }
+        ]
+
+    equipments = [dict(item) for item in raw_equipments if isinstance(item, dict)]
+    blocks: list[dict[str, Any]] = []
+    current_equipments: list[dict[str, Any]] = []
+    current_payload: dict[str, Any] | None = None
+    current_built: dict[str, Any] | None = None
+
+    for item_index, equipment in enumerate(equipments):
+        candidate_equipments = [*current_equipments, equipment]
+        candidate_payload = _batch_payload_for_equipment_block(payload, candidate_equipments)
+        candidate_built = build_service_ingress_comprobante(candidate_payload, customer_fields or {})
+        candidate_line_count = _built_service_ingress_print_lines(candidate_built)
+        if candidate_line_count <= limit:
+            current_equipments = candidate_equipments
+            current_payload = candidate_payload
+            current_built = candidate_built
+            continue
+
+        if not current_equipments:
+            identifier = (
+                _clean(equipment.get("serial"))
+                or _clean(equipment.get("internalNumber"))
+                or _clean(equipment.get("osLabel"))
+            )
+            raise BejermanRisLineLimitError(
+                item_index=item_index,
+                line_count=candidate_line_count,
+                max_lines=limit,
+                identifier=identifier,
+            )
+
+        assert current_payload is not None and current_built is not None
+        blocks.append(
+            {
+                "payload": current_payload,
+                "built": current_built,
+                "lineCount": _built_service_ingress_print_lines(current_built),
+                "equipmentCount": len(current_equipments),
+                "ingresoIds": _payload_ingreso_ids(current_payload),
+            }
+        )
+        current_equipments = [equipment]
+        current_payload = _batch_payload_for_equipment_block(payload, current_equipments)
+        current_built = build_service_ingress_comprobante(current_payload, customer_fields or {})
+        singleton_line_count = _built_service_ingress_print_lines(current_built)
+        if singleton_line_count > limit:
+            identifier = (
+                _clean(equipment.get("serial"))
+                or _clean(equipment.get("internalNumber"))
+                or _clean(equipment.get("osLabel"))
+            )
+            raise BejermanRisLineLimitError(
+                item_index=item_index,
+                line_count=singleton_line_count,
+                max_lines=limit,
+                identifier=identifier,
+            )
+
+    if current_equipments and current_payload is not None and current_built is not None:
+        blocks.append(
+            {
+                "payload": current_payload,
+                "built": current_built,
+                "lineCount": _built_service_ingress_print_lines(current_built),
+                "equipmentCount": len(current_equipments),
+                "ingresoIds": _payload_ingreso_ids(current_payload),
+            }
+        )
+    return blocks
+
+
 def _is_stock_ingress_payload(payload: dict[str, Any]) -> bool:
+    """Devoluciones con stock (RD/RDN/RDA): validan como devolución y toman el
+    artículo al que Bejerman ya vinculó la partida.
+
+    El RIS también viaja en negativo, porque así Bejerman registra una entrada,
+    pero queda afuera a propósito: desde junio de 2026 nunca pasó por estas ramas
+    y la partida sola no identifica al equipo (el CPAP y su humidificador comparten
+    N/S), así que tomar el artículo de la partida podría cambiarle el artículo a
+    un equipo de cliente."""
     profile = payload.get("documentProfile") if isinstance(payload.get("documentProfile"), dict) else {}
     document_type = _clean_upper(profile.get("type"))
+    if document_type == (_clean_upper(getattr(settings, "BEJERMAN_RIS_TYPE", "RIS")) or "RIS"):
+        return False
     return bool(profile.get("updateStock")) and sdk_uses_negative_article_quantity(document_type)
 
 
@@ -1615,6 +2036,64 @@ def _ingress_duplicate_document_types(profile: dict[str, Any] | None) -> list[st
     return types
 
 
+def _duplicate_document_parts(duplicate: dict[str, Any] | None) -> tuple[str, int, int] | None:
+    """Tipo, punto de venta y número del comprobante que Bejerman devolvió como duplicado."""
+
+    raw = (duplicate or {}).get("raw")
+    if not isinstance(raw, dict):
+        return None
+    tipo = _clean_upper(first_value(raw, ("Comprobante_Tipo", "TipoComprobante", "Tipo")))
+    point = _digits_only(first_value(raw, ("Comprobante_PtoVenta", "PuntoVenta", "PtoVenta")))
+    number = _digits_only(first_value(raw, ("Comprobante_Numero", "Numero", "NroComprobante")))
+    if not tipo or not point or not number:
+        return None
+    return tipo, int(point), int(number)
+
+
+def _remote_duplicate_already_registered(duplicate: dict[str, Any] | None, ingreso_ids: list[int] | None) -> bool:
+    """¿El remito que Bejerman devolvió ya está anotado en otra OS de NEXORA?
+
+    Es lo que separa "el remito se emitió dos veces" de "el equipo fue y volvió". La
+    consulta remota sólo sabe que hay un comprobante de ingreso del mismo día para esa
+    serie; no sabe de qué OS es. Si NEXORA ya lo tiene anotado en otra —la del ciclo
+    anterior, típicamente la baja de alquiler del equipo que se acaba de entregar— ese
+    comprobante está rendido y lo que se está por emitir es el del ciclo nuevo.
+
+    Lo que **no** se puede hacer es dar por buena cualquier emisión sólo porque el equipo
+    no tenga otra OS abierta: el caso más común de duplicado es justamente el de una sola
+    OS que reintenta una emisión que en Bejerman ya había entrado (ver
+    [[nexora-connectionerror-no-es-no-ejecutado]]). Un comprobante que nadie reclama es
+    exactamente el que hay que frenar.
+    """
+
+    if not _has_ris_schema():
+        return False
+    parts = _duplicate_document_parts(duplicate)
+    if not parts:
+        return False
+    tipo, point, number = parts
+    excluded = [int(item) for item in (ingreso_ids or []) if str(item).isdigit()]
+    exclude_sql = "AND r.ingreso_id <> ALL(%s)" if excluded else ""
+    params: list[Any] = [tipo, point, number]
+    if excluded:
+        params.append(excluded)
+    row = q(
+        f"""
+        SELECT 1
+          FROM bejerman_ingreso_remitos r
+         WHERE COALESCE(r.comprobante_tipo, '') = %s
+           AND NULLIF(regexp_replace(COALESCE(r.comprobante_pto_venta, ''), '[^0-9]', '', 'g'), '')::bigint = %s
+           AND NULLIF(regexp_replace(COALESCE(r.comprobante_numero, ''), '[^0-9]', '', 'g'), '')::bigint = %s
+           AND r.status IN ('running', 'generated')
+           {exclude_sql}
+         LIMIT 1
+        """,
+        params,
+        one=True,
+    )
+    return bool(row)
+
+
 def _local_ingress_equipment_remito_duplicate(payload: dict[str, Any], ingreso_ids: list[int]) -> dict[str, Any] | None:
     if not _has_ris_schema():
         return None
@@ -1626,7 +2105,13 @@ def _local_ingress_equipment_remito_duplicate(payload: dict[str, Any], ingreso_i
     issue_date = _date_iso(payload.get("issueDate")) or timezone.localdate().isoformat()
     excluded = [int(item) for item in ingreso_ids or [] if isinstance(item, int) or str(item).isdigit()]
     exclude_sql = "AND r.ingreso_id <> ALL(%s)" if excluded else ""
-    params: list[Any] = [document_types, issue_date, identifiers, identifiers]
+    params: list[Any] = [
+        document_types,
+        issue_date,
+        identifiers,
+        identifiers,
+        sorted(INGRESO_ESTADOS_NO_BLOQUEAN_ALTA),
+    ]
     if excluded:
         params.append(excluded)
     row = q(
@@ -1650,6 +2135,10 @@ def _local_ingress_equipment_remito_duplicate(payload: dict[str, Any], ingreso_i
              OR COALESCE(d.numero_interno, '') = ANY(%s)
            )
            AND r.status IN ('running', 'generated')
+           -- La OS dueña del remito tiene que seguir abierta. Si ya se cerró —el equipo
+           -- se entregó, se alquiló, se vendió— su remito es de un ciclo terminado, y el
+           -- que se está emitiendo ahora es el del ciclo nuevo: el equipo fue y volvió.
+           AND LOWER(TRIM(COALESCE(t.estado::text, ''))) <> ALL(%s)
            {exclude_sql}
          ORDER BY r.generated_at DESC NULLS LAST, r.updated_at DESC NULLS LAST
          LIMIT 1
@@ -1870,7 +2359,8 @@ def _validate_equipment_remito_not_duplicated(
     ingreso_ids: list[int] | None = None,
     actor_user_id: int | None = None,
 ) -> None:
-    if not _payload_equipment_identifiers(payload):
+    identifiers = _payload_equipment_identifiers(payload)
+    if not identifiers:
         return
     local_duplicate = _local_ingress_equipment_remito_duplicate(payload, ingreso_ids or [])
     if local_duplicate:
@@ -1893,6 +2383,8 @@ def _validate_equipment_remito_not_duplicated(
         logger.warning("bejerman_ris_duplicate_check_unavailable", extra={"error": str(exc)[:500]})
         issues.append(_remote_duplicate_check_unavailable_issue(exc))
         return
+    if remote_duplicate and _remote_duplicate_already_registered(remote_duplicate, ingreso_ids or []):
+        return
     if remote_duplicate:
         issues.append(
             _issue(
@@ -1911,6 +2403,10 @@ def _ensure_equipment_remito_not_duplicated(
 ) -> None:
     local_duplicate = _local_ingress_equipment_remito_duplicate(payload, ingreso_ids)
     duplicate = local_duplicate or _remote_ingress_equipment_remito_duplicate(payload, client)
+    # Mismo criterio que en la validación previa: un comprobante que otra OS ya tiene
+    # anotado es de un ciclo cerrado, no la segunda emisión del que se está por hacer.
+    if duplicate and not local_duplicate and _remote_duplicate_already_registered(duplicate, ingreso_ids):
+        return
     if duplicate:
         raise BejermanSdkResponseError(_equipment_remito_duplicate_message(duplicate))
 
@@ -2263,7 +2759,11 @@ def _combined_payload(payloads: list[dict[str, Any]], issues: list[dict[str, Any
     for index, payload in enumerate(payloads):
         equipment = dict(payload.get("equipment") or {})
         equipment["ingresoId"] = payload.get("ingresoId")
-        equipment["osLabel"] = f"preflight-{index + 1}"
+        # Los IDs provisionales tienen forma ``preflight-N`` y no son una OS
+        # válida para el formateador. Se usa un ordinal sólo para la vista previa:
+        # así el builder agrega el mismo renglón de OS que agregará al emitir con
+        # los IDs definitivos, sin confundirlo con un ingreso real.
+        equipment["osLabel"] = index + 1
         equipments.append(equipment)
     return {
         **first,
@@ -2361,6 +2861,61 @@ def _apply_bejerman_partida_articles(payload: dict[str, Any], client: BejermanSD
     out["equipment"] = resolved_items[0]
     if isinstance(payload.get("equipments"), list):
         out["equipments"] = resolved_items
+    return out
+
+
+def _apply_bejerman_article_descriptions(payload: dict[str, Any], client: BejermanSDKClient) -> dict[str, Any]:
+    """Deja en cada equipo la descripción que Bejerman tiene para su código.
+
+    `equipment_article_description` ya prefiere `mappedArticleName` justamente porque
+    el nexo entre los dos sistemas es el número de artículo; lo que faltaba es que ese
+    texto salga del maestro **vivo** y no de la copia que quedó guardada en
+    `bejerman_article_mappings` cuando se confirmó el mapeo. Esa copia envejece: en
+    MGBIO el 1111001 se venía imprimiendo como "Calentador humidificador BMC G2 B-20V"
+    cuando en Bejerman hace rato que es "Calentador humidificador BMC H60-GII".
+
+    Para RDA la consulta es fresca y obligatoria, y conserva el texto literal.
+    Los demás perfiles conservan el comportamiento de respaldo previo.
+    """
+
+    items = _payload_equipment_items(payload)
+    codes = [_clean(item.get("articleCode")) for item in items]
+    profile = payload.get("documentProfile") or {}
+    if _clean_upper(profile.get("type")) == "RDA":
+        try:
+            # No usar el catálogo cacheado ni el mapa local como respaldo.
+            response = client.list_articulos([], 5000)
+            descriptions = build_exact_article_description_map(response, codes)
+        except Exception as exc:
+            raise BejermanRisError(
+                "No se emitió el RDA: no se pudo confirmar la descripción exacta "
+                f"del maestro de Bejerman. {exc}"
+            ) from exc
+        resolved = []
+        for item in items:
+            # La búsqueda normaliza sólo el código; nunca el texto del maestro.
+            description = _clean(item.get("rentalReturnDescription")) or descriptions[_article_lookup_key(item.get("articleCode"))]
+            resolved.append({**item, "mappedArticleName": description, "bejermanMasterDescription": description})
+        out = dict(payload)
+        out["equipment"] = resolved[0]
+        if isinstance(payload.get("equipments"), list):
+            out["equipments"] = resolved
+        return out
+    descriptions = bejerman_catalog_cache.article_descriptions(
+        client, codes, company_key=_clean(payload.get("companyKey")) or None
+    )
+    if not descriptions:
+        return payload
+    resolved: list[dict[str, Any]] = []
+    for item in items:
+        description = _clean(article_description_for(item.get("articleCode"), descriptions))
+        resolved.append({**item, "mappedArticleName": description} if description else item)
+    out = dict(payload)
+    if isinstance(payload.get("equipments"), list) and payload.get("equipments"):
+        out["equipments"] = resolved
+        out["equipment"] = resolved[0]
+    elif resolved:
+        out["equipment"] = resolved[0]
     return out
 
 
@@ -2490,7 +3045,7 @@ def _validate_article(
         )
         return None
     try:
-        return validate_bejerman_article_choice(
+        candidate = validate_bejerman_article_choice(
             article_code,
             client=SyncBejermanSDKClient(company_key=company_key, actor_user_id=actor_user_id),
             context=article_context,
@@ -2515,6 +3070,56 @@ def _validate_article(
             )
         )
         return None
+    _validate_article_not_renamed(
+        equipment,
+        context,
+        candidate,
+        issues,
+        item_index=item_index,
+        variante=variante,
+        company_key=company_key,
+    )
+    return candidate
+
+
+def _validate_article_not_renamed(
+    equipment: dict[str, Any],
+    context: dict[str, Any],
+    candidate: dict[str, Any],
+    issues: list[dict[str, Any]],
+    *,
+    item_index: int | None,
+    variante: str,
+    company_key: str | None,
+) -> None:
+    """Frena la emisión si el artículo que eligió el mapeo ya no se llama como el modelo.
+
+    Sólo cuando decide el mapeo: si la partida ya tiene historia en Bejerman el artículo sale de ahí
+    (`_apply_bejerman_partida_articles`), y ése es justamente el que mantiene la trazabilidad.
+    """
+    if _clean(equipment.get("articleSource")) != "mapping":
+        return
+    article_code = _clean(equipment.get("articleCode"))
+    mapping = _article_mapping_for_context(context.get("model_id"), variante, company_key or "SEPID") or {}
+    if _clean(mapping.get("article_code")).upper() != article_code.upper():
+        return
+    mapped_description = _clean(mapping.get("article_description"))
+    live_description = _clean(candidate.get("article_description"))
+    if not article_renamed_away_from_model(context.get("modelo"), mapped_description, live_description):
+        return
+    issues.append(
+        _issue(
+            "BEJERMAN_ARTICLE_RENAMED",
+            f"El artículo {article_code} de Bejerman hoy se llama «{live_description}», pero cuando se mapeó "
+            f"el modelo {_clean(context.get('modelo'))} se llamaba «{mapped_description}». Si le cambiaron el "
+            "nombre para otro equipo, éste entraría con el artículo de otro modelo y se mezclaría la historia "
+            "de las dos series: revisá el mapeo del modelo antes de emitir.",
+            scope="articulo",
+            field="equipo.modelo_id",
+            item_index=item_index,
+            fix=_article_mapping_fix_from_candidates([], context, variante, company_key or ""),
+        )
+    )
 
 
 def _validate_customer(
@@ -2660,6 +3265,7 @@ def _preflight_from_contexts(
     user_id: int | None = None,
     *,
     skip_equipment_duplicate_check: bool = False,
+    compact_service_ingress_legends: bool = False,
 ) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     payloads = _payloads_from_contexts(contexts, issues)
@@ -2673,7 +3279,9 @@ def _preflight_from_contexts(
             if client is None:
                 client = BejermanSDKClient(company_key=company_key, actor_user_id=user_id)
                 stock_clients[company_key] = client
-            payloads[index] = _apply_bejerman_partida_articles(payload, client)
+            payloads[index] = _apply_bejerman_article_descriptions(
+                _apply_bejerman_partida_articles(payload, client), client
+            )
         except BejermanRisError as exc:
             issues.append(
                 _issue(
@@ -2685,6 +3293,8 @@ def _preflight_from_contexts(
                 )
             )
     combined = _combined_payload(payloads, issues)
+    if combined and compact_service_ingress_legends:
+        combined = {**combined, "compactServiceIngressLegends": True}
     client_cache: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
     customer_fields = None
     for index, (context, payload) in enumerate(zip(contexts, payloads)):
@@ -2709,17 +3319,39 @@ def _preflight_from_contexts(
             actor_user_id=user_id,
         )
     built = None
+    split_blocks: list[dict[str, Any]] = []
     document_profile = combined.get("documentProfile") if isinstance(combined, dict) else None
     document_type = _clean((document_profile or {}).get("type")) or "RIS"
     if combined and customer_fields and not _has_errors(issues):
         try:
             built = build_service_ingress_comprobante(combined, customer_fields)
+            split_blocks = _partition_service_ingress_payload(combined, customer_fields)
+        except BejermanRisLineLimitError as exc:
+            issues.append(
+                _issue(
+                    exc.code,
+                    str(exc),
+                    scope="equipo",
+                    field="equipo",
+                    item_index=exc.item_index if len(contexts) > 1 else None,
+                )
+            )
         except Exception as exc:
             issues.append(_issue("BEJERMAN_COMPROBANTE_INVALID", f"No se pudo armar el comprobante {document_type}: {exc}"))
+    preview = _preview_payload(combined, built)
+    if split_blocks:
+        preview.update(
+            {
+                "splitRequired": len(split_blocks) > 1,
+                "documentCount": len(split_blocks),
+                "documentLineCounts": [int(block.get("lineCount") or 0) for block in split_blocks],
+                "maxLinesPerDocument": _ris_max_print_lines(),
+            }
+        )
     return {
         "can_emit": not _has_errors(issues),
         "issues": issues,
-        "preview": _preview_payload(combined, built),
+        "preview": preview,
         "document_profile": document_profile,
         "documentProfile": document_profile,
         "detail": f"{document_type} validado correctamente." if not _has_errors(issues) else "La validación previa del comprobante de ingreso encontró problemas.",
@@ -2785,7 +3417,12 @@ def preflight_ris_for_request_payload(data: dict[str, Any], user_id: int | None 
         contexts,
         user_id=user_id,
         skip_equipment_duplicate_check=document_mode == RIS_DOCUMENT_MODE_REGISTER,
+        compact_service_ingress_legends=document_mode == RIS_DOCUMENT_MODE_REGISTER,
     )
+    # Sólo en el alta: acá los ingresos todavía no existen, así que una orden abierta con este
+    # equipo es de una entrada anterior. En una reemisión el ingreso ya está creado y se
+    # encontraría a sí mismo.
+    _validate_no_open_ingreso(contexts, result.setdefault("issues", []))
     result["document_mode"] = document_mode
     if document_mode == RIS_DOCUMENT_MODE_REGISTER:
         raw_manual_remito_number = (
@@ -2860,6 +3497,88 @@ def preflight_ris_for_request_payload(data: dict[str, Any], user_id: int | None 
         if result.get("can_emit"):
             result["detail"] = "Remito validado correctamente para registrar."
     return result
+
+
+def _open_ingreso_for_equipment(numero_serie: str, tipo_equipo: str) -> dict[str, Any] | None:
+    """La orden de servicio todavía abierta de este equipo, si la hay.
+
+    Identidad por número de serie **más** tipo de equipo: un CPAP y el humidificador que lo
+    acompaña comparten la serie, y sin el tipo uno se lee como duplicado del otro.
+    """
+
+    serial = _clean(numero_serie)
+    if not serial:
+        return None
+    ns_key = serial.replace(" ", "").replace("-", "").upper()
+    return q(
+        """
+        SELECT t.id,
+               COALESCE(t.fecha_ingreso, t.fecha_creacion) AS fecha_ingreso,
+               COALESCE(t.estado::text, '') AS estado,
+               COALESCE(c.razon_social, '') AS cliente
+          FROM ingresos t
+          JOIN devices d ON d.id = t.device_id
+          LEFT JOIN models m ON m.id = d.model_id
+          LEFT JOIN customers c ON c.id = d.customer_id
+         WHERE REPLACE(REPLACE(UPPER(d.numero_serie),' ',''),'-','') = %s
+           AND LOWER(TRIM(COALESCE(NULLIF(d.tipo_equipo,''), m.tipo_equipo, ''))) = %s
+           AND t.estado NOT IN ('entregado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
+         ORDER BY t.id DESC
+         LIMIT 1
+        """,
+        [ns_key, _clean(tipo_equipo).lower()],
+        one=True,
+    )
+
+
+def _validate_no_open_ingreso(contexts: list[dict[str, Any]], issues: list[dict[str, Any]]) -> None:
+    """Avisa (sin bloquear) que un equipo del lote ya tiene una orden abierta.
+
+    Es warning a propósito: el cliente está esperando el remito y frenarlo no arregla nada.
+    Lo que hace falta es que quien atiende **vea qué equipo es** y tenga cómo resolverlo.
+    La búsqueda de evidencia en Bejerman no se hace acá: es una consulta remota lenta y esto
+    corre cada vez que se agrega un equipo a la lista. Va a demanda, por botón.
+    """
+
+    for index, context in enumerate(contexts):
+        serial = _clean(context.get("numero_serie"))
+        tipo = _clean(context.get("tipo_equipo"))
+        if not serial or not tipo:
+            continue
+        open_ingreso = _open_ingreso_for_equipment(serial, tipo)
+        if not open_ingreso:
+            continue
+        fecha = _date_iso(open_ingreso.get("fecha_ingreso")) or "-"
+        equipo = " ".join(
+            part for part in (tipo, _clean(context.get("marca")), _clean(context.get("modelo"))) if part
+        )
+        issues.append(
+            _issue(
+                "INGRESO_OPEN_CONFLICT",
+                (
+                    f"{equipo} (N/S {serial}) ya tiene la OS {os_label(open_ingreso['id'])} abierta "
+                    f"desde el {fecha}. Suele pasar cuando no se tildó la entrega anterior. "
+                    "El remito se emite igual: ese renglón sale sin número de OS y el caso queda "
+                    "pendiente de resolución."
+                ),
+                scope="ingreso",
+                field="equipo.numero_serie",
+                severity="warning",
+                item_index=index if len(contexts) > 1 else None,
+                fix={
+                    "type": "open_ingreso_conflict",
+                    "conflicting_ingreso_id": open_ingreso["id"],
+                    "conflicting_os": os_label(open_ingreso["id"]),
+                    "conflicting_fecha_ingreso": fecha,
+                    "conflicting_estado": open_ingreso.get("estado") or "",
+                    "conflicting_cliente": open_ingreso.get("cliente") or "",
+                    "numero_serie": serial,
+                    "tipo_equipo": tipo,
+                    "equipo": equipo,
+                    "company_key": _clean(context.get("empresa_bejerman")) or "SEPID",
+                },
+            )
+        )
 
 
 def ensure_ris_preflight_ok(preflight: dict[str, Any]) -> None:
@@ -3290,7 +4009,10 @@ def _register_stock_entry_item(
         "Comprobante_CantidadUM2": 1,
         "Comprobante_PrecioTotalMonLocal": 0,
         "Comprobante_IdOrigen": f"NEXORA-ING-{number}"[:50],
-        "Partida_Observaciones": f"NEXORA {number}"[:20],
+        # El equipo del payload es el de esa serie: sin MG propio no se busca otro.
+        "Partida_Observaciones": observacion_partida(
+            equipment.get("internalNumber"), mg_estado=equipment.get("mgEstado")
+        ),
     }
 
 
@@ -3313,15 +4035,19 @@ def _verify_register_stock_entries(client: BejermanSDKClient, partidas: list[str
 
 def _ensure_register_stock_entries(
     client: BejermanSDKClient, payload: dict[str, Any], ingreso_ids: list[int]
-) -> None:
+) -> list[dict[str, Any]]:
     """Da de alta por circuito STOCK las partidas que aún no existen en el depósito
     destino y verifica que el importador de Bejerman las haya reflejado antes de
-    mandar el comprobante (que va con ActualizaStock=N y partida informada). El
-    importador de VENTAS no crea partidas: sin este ENT el comprobante fallaría con
-    'Partida inexistente y/o no informada'."""
+    mandar el comprobante. El importador de VENTAS no crea partidas: sin este ENT el
+    comprobante fallaría con 'Partida inexistente y/o no informada'.
+
+    Devuelve los ENT que efectivamente emitió. Eso importa porque cada uno deja la
+    partida en +1, y esa unidad de más es la razón por la que después el comprobante
+    tiene que ir con `ActualizaStock=N` — que es justamente lo que lo vuelve invisible
+    en los reportes por cliente (ver `_neutralize_register_stock_entries`)."""
     equipments = _payload_equipment_items(payload)
     if not equipments:
-        return
+        return []
     deposit = _register_target_deposit(payload)
     issue_date = _date_iso(payload.get("issueDate")) or timezone.localdate().isoformat()
     entries: list[dict[str, Any]] = []
@@ -3344,13 +4070,159 @@ def _ensure_register_stock_entries(
         )
         pending_partidas.append(partida)
     if not entries:
-        return
+        return []
     numera_flex = _clean(getattr(settings, "BEJERMAN_STOCK_NUMERA_FLEX", "N")) or "N"
     response = client.ingresar_lista_comprobantes_stock_json(entries, numera_flex=numera_flex)
     if not is_ok_response(response):
         detail = _clean(response.get("ErrorMsg")) or _clean(response.get("Resultado")) or "sin detalle"
         raise BejermanRisError(f"No se envió el RIS: Bejerman rechazó el alta de stock. {detail}")
     _verify_register_stock_entries(client, pending_partidas, deposit)
+    return entries
+
+
+def _recovery_keeps_stock_movement() -> bool:
+    return bool(getattr(settings, "BEJERMAN_RECOVERY_KEEPS_STOCK_MOVEMENT", True))
+
+
+def _counter_stock_entries(
+    entries: list[dict[str, Any]], tipo: str, prefijo: str, *, signo: int = 1
+) -> list[dict[str, Any]]:
+    """Los mismos renglones del ENT, con otro tipo de comprobante y otro origen.
+
+    `signo` importa: el importador de stock **guarda la cantidad tal como se la
+    mandan**, no la deduce del tipo de comprobante. Verificado en el simulacro del
+    13/08/2026: una SAL con cantidad 1 sumó igual que el ENT y dejó la partida en 3
+    en vez de 0. La compensación tiene que viajar en negativo.
+    """
+
+    salidas: list[dict[str, Any]] = []
+    for entry in entries:
+        numero = _clean(entry.get("Comprobante_Numero"))
+        salida = {
+            **entry,
+            "Comprobante_Tipo": tipo,
+            "Comprobante_IdOrigen": f"{prefijo}-{numero}"[:50],
+        }
+        for campo in ("Comprobante_CantidadUM1", "Comprobante_CantidadUM2"):
+            valor = entry.get(campo)
+            if isinstance(valor, (int, float)) and valor:
+                salida[campo] = signo * abs(valor)
+        salidas.append(salida)
+    return salidas
+
+
+def _neutralize_register_stock_entries(
+    client: BejermanSDKClient, entries: list[dict[str, Any]], deposit: str
+) -> None:
+    """Deja en cero las partidas que acaba de crear el ENT, sin borrarlas.
+
+    Por qué: el ENT existe sólo para que la partida **exista** en el depósito — el
+    importador de VENTAS no las crea. Pero además suma una unidad, y esa unidad de más
+    obligaba a mandar el comprobante con `ActualizaStock=N`, que es lo que dejaba la
+    devolución sin movimiento propio y por lo tanto sin cliente: invisible en
+    trazabilidad de alquiler y en el listado de N/S por cliente.
+
+    Con la SAL que compensa, la partida queda existiendo en cero y el remito puede
+    hacer su propio movimiento, que es como se comportan los RDA que hoy sí funcionan.
+    Bejerman conserva las filas en cero — en MGBIO 3.667 de 3.672 filas de STL lo
+    están — así que la partida no desaparece al compensarla.
+    """
+
+    if not entries:
+        return
+    tipo = _clean(getattr(settings, "BEJERMAN_STOCK_EXIT_COMPROBANTE", "SAL")) or "SAL"
+    numera_flex = _clean(getattr(settings, "BEJERMAN_STOCK_NUMERA_FLEX", "N")) or "N"
+    response = client.ingresar_lista_comprobantes_stock_json(
+        _counter_stock_entries(entries, tipo, "NEXORA-NEU", signo=-1), numera_flex=numera_flex
+    )
+    if not is_ok_response(response):
+        detail = _clean(response.get("ErrorMsg")) or _clean(response.get("Resultado")) or "sin detalle"
+        raise BejermanRisError(f"Bejerman rechazó la salida que compensa el alta de partida. {detail}")
+    attempts = max(1, int(getattr(settings, "BEJERMAN_RIS_STOCK_VERIFY_ATTEMPTS", 3) or 3))
+    delay_ms = max(0, int(getattr(settings, "BEJERMAN_RIS_STOCK_VERIFY_DELAY_MS", 1500) or 0))
+    for attempt in range(attempts):
+        if attempt and delay_ms:
+            time.sleep(delay_ms / 1000)
+        if _register_entries_moved_by_comprobante(client, entries, deposit) is False:
+            return
+    raise BejermanRisError(
+        "No se pudo confirmar en cero el stock compensado en " + deposit + "; requiere reconciliación."
+    )
+
+
+def _register_entries_moved_by_comprobante(
+    client: BejermanSDKClient, entries: list[dict[str, Any]], deposit: str
+) -> bool | None:
+    """Comprueba el stock de los artículos compensados en el depósito.
+
+    Antes del reintento las partidas quedan deliberadamente en cero. Por eso la
+    mera presencia de una fila en StockPar no sirve para distinguir una llamada
+    que falló de una que Bejerman procesó pero cuya respuesta se perdió.
+
+    True significa que al menos un artículo tiene stock positivo; False exige
+    confirmar todos en cero. None significa que la lectura no permite decidir.
+    La partida sola no alcanza: dos artículos pueden compartir número de serie.
+    """
+
+    if not entries:
+        return False
+    targets = [
+        (_clean(entry.get("Comprobante_ArtPartida")), _clean(entry.get("Comprobante_Art_CodGen")))
+        for entry in entries
+    ]
+    if not all(partida and article for partida, article in targets):
+        return None
+    attempts = max(1, int(getattr(settings, "BEJERMAN_RIS_STOCK_VERIFY_ATTEMPTS", 3) or 3))
+    delay_ms = max(0, int(getattr(settings, "BEJERMAN_RIS_STOCK_VERIFY_DELAY_MS", 1500) or 0))
+    all_zero_across_attempts = True
+    for attempt in range(attempts):
+        all_zero = True
+        for partida, article in targets:
+            try:
+                response = client.obtener_stock_partida(partida)
+            except Exception:
+                all_zero = False
+                continue
+            records = [
+                record for record in _records_for_partida_any_quantity(response, partida, deposit)
+                if _article_code_from_record(record).upper() == article.upper()
+            ]
+            if not records:
+                all_zero = False
+                continue
+            quantities = [_quantity_from_record(record) for record in records]
+            if any(quantity is not None and quantity > 0 for quantity in quantities):
+                return True
+            if any(quantity is None or quantity < 0 for quantity in quantities):
+                all_zero = False
+        if not all_zero:
+            all_zero_across_attempts = False
+        if attempt < attempts - 1 and delay_ms:
+            time.sleep(delay_ms / 1000)
+    return False if all_zero_across_attempts else None
+
+
+def _restore_register_stock_entries(client: BejermanSDKClient, entries: list[dict[str, Any]]) -> None:
+    """Vuelve a sumar la unidad que sacó la SAL, para retomar el camino de siempre.
+
+    Se usa cuando el remito con movimiento de stock no salió: hay que dejar el stock
+    exactamente como lo dejaba el fallback viejo antes de reintentar con
+    `ActualizaStock=N`, porque en ese camino la unidad la aporta el ENT y no el
+    comprobante.
+    """
+
+    if not entries:
+        return
+    tipo = _clean(getattr(settings, "BEJERMAN_STOCK_ENTRY_COMPROBANTE", "ENT")) or "ENT"
+    numera_flex = _clean(getattr(settings, "BEJERMAN_STOCK_NUMERA_FLEX", "N")) or "N"
+    response = client.ingresar_lista_comprobantes_stock_json(
+        _counter_stock_entries(entries, tipo, "NEXORA-RST"), numera_flex=numera_flex
+    )
+    if not is_ok_response(response):
+        detail = _clean(response.get("ErrorMsg")) or _clean(response.get("Resultado")) or "sin detalle"
+        raise BejermanRisError(
+            "Quedó stock sin reponer después de compensar el alta de partida. " + detail
+        )
 
 
 def force_stock_entry_for_ingreso(ingreso_id: int, user_id: int | None = None) -> dict[str, Any]:
@@ -3415,10 +4287,35 @@ def force_stock_entry_for_ingreso(ingreso_id: int, user_id: int | None = None) -
 
 
 def _is_partida_rejection_message(message: Any) -> bool:
+    # "No hay stock suficiente en la partida X" nombra la partida y dice "no se
+    # importó", pero es falta de stock: recuperarlo emitiría sin mover stock y
+    # saltearía el control de Bejerman (ver bejerman_delivery._is_delivery_partida_rejection_message).
+    if is_bejerman_stock_insuficiente_message(message):
+        return False
     text = _clean_upper(message)
     if "PARTIDA" not in text:
         return False
-    return any(token in text for token in ("INEXISTENTE", "NO INFORMADA", "NO SE IMPORT", "NO INFORMO", "NO INFORMÓ"))
+    return any(token in text for token in ("INEXISTENTE", "NO INFORMADA", "NO INFORMO", "NO INFORMÓ"))
+
+
+def _ris_rejection_is_recoverable(message: Any, comprobante: dict[str, Any]) -> bool:
+    """Rechazos del primer intento que se resuelven dando de alta la partida con un ENT.
+
+    Además de la partida inexistente, para un RIS que ingresa stock cuenta "No hay stock
+    ingresado para el artículo X": el depósito todavía no tiene la fila de stock de ese
+    artículo y el importador de ventas no la crea. Le pasó al videolaringoscopio de la
+    OS 29470 el 02/07/2026, y fue lo que llevó a dar vuelta el signo del RIS por error.
+    El ENT de la recuperación crea la fila y la partida. En una salida ese mismo texto es
+    falta de stock real, por eso se exige que el RIS viaje como ingreso (en negativo).
+    """
+    if _is_partida_rejection_message(message):
+        return True
+    tipo = _clean_upper((comprobante or {}).get("Comprobante_Tipo"))
+    return (
+        tipo == (_clean_upper(getattr(settings, "BEJERMAN_RIS_TYPE", "RIS")) or "RIS")
+        and sdk_uses_negative_article_quantity(tipo)
+        and "NO HAY STOCK INGRESADO" in _clean_upper(message)
+    )
 
 
 def _comprobante_import_with_partidas(
@@ -3426,12 +4323,14 @@ def _comprobante_import_with_partidas(
 ) -> dict[str, Any]:
     out = dict(comprobante or {})
     out["Comprobante_ActualizaStock"] = "N"
+    header_document_type = _clean(out.get("Comprobante_Tipo"))
     equipments = _payload_equipment_items(payload)
     article_index = 0
     items: list[dict[str, Any]] = []
     for item in out.get("Comprobante_Items") or []:
         next_item = dict(item)
         if next_item.get("Item_Tipo") == "A":
+            document_type = _clean(next_item.get("Comprobante_Tipo")) or header_document_type
             equipment = equipments[min(article_index, max(len(equipments) - 1, 0))] if equipments else {}
             partida = _clean(resolve_equipment_partida(equipment))
             if partida:
@@ -3440,9 +4339,9 @@ def _comprobante_import_with_partidas(
             for qty_key in ("Item_CantidadUM1", "Item_CantidadUM2"):
                 value = next_item.get(qty_key)
                 if isinstance(value, (int, float)) and value:
-                    next_item[qty_key] = abs(value)
+                    next_item[qty_key] = sdk_signed_article_quantity(document_type, value)
             if not next_item.get("Item_CantidadUM1"):
-                next_item["Item_CantidadUM1"] = 1
+                next_item["Item_CantidadUM1"] = sdk_signed_article_quantity(document_type)
             article_index += 1
         items.append(next_item)
     out["Comprobante_Items"] = items
@@ -3458,12 +4357,70 @@ def _recover_emit_partida_rejection(
     numera_flex: str,
     emite_reg: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Fallback cuando el WS procesa la 'emisión' como importador y rechaza la
-    partida (pasa en MGBIO y también en SEPID según el comprobante): da de alta por
-    ENT y reintenta el mismo documento con ActualizaStock=N, partida informada y
-    cantidad positiva. El importador con numera_flex=S autonumera igual."""
+    """Recupera una emisión cuando el WS rechaza la partida como importador.
+
+    El ENT previo sólo hace que la partida exista en el depósito. La compensación
+    posterior evita duplicar su movimiento físico; es independiente de N/S por
+    cliente, que se construye con ``SegCabV + SegDetV`` y suma
+    ``sdv_CantUM1`` para la operación ALQ.
+
+    Si la compensación no permite reemitir con ``ActualizaStock=S``, el último
+    recurso conserva ``ActualizaStock=N`` para no duplicar stock. Aun en ese caso
+    el renglón de ventas debe mantener su signo semántico: RDA, RDN y RD son
+    negativos. Convertirlos con ``abs()`` hacía que un RDA de -1 quedara en +1 y
+    N/S lo sumara como una unidad todavía alquilada.
+    """
     deposit = _register_target_deposit(payload)
-    _ensure_register_stock_entries(client, payload, _payload_ingreso_ids(payload))
+    created_entries = _ensure_register_stock_entries(client, payload, _payload_ingreso_ids(payload))
+
+    if created_entries and _recovery_keeps_stock_movement():
+        try:
+            _neutralize_register_stock_entries(client, created_entries, deposit)
+        except Exception as exc:
+            logger.warning("bejerman_ris_partida_neutralize_failed", exc_info=True)
+            raise BejermanRisReviewRequiredError(
+                "No se pudo confirmar la compensación de stock; requiere reconciliación."
+            ) from exc
+        else:
+            try:
+                raw_response = client.ingresar_comprobante_ventas_json(
+                    built["comprobante"],
+                    circuito="VENTAS",
+                    operacion=operation,
+                    numera_flex=numera_flex,
+                    emite_reg=emite_reg,
+                )
+            except Exception as retry_exc:
+                logger.warning("bejerman_ris_partida_stock_retry_failed", exc_info=True)
+                if not (isinstance(retry_exc, BejermanSdkResponseError)
+                        and _is_partida_rejection_message(str(retry_exc))):
+                    raise BejermanRisReviewRequiredError(
+                        "El reintento del remito de ingreso quedó sin confirmación; requiere reconciliación."
+                    ) from retry_exc
+                movement = _register_entries_moved_by_comprobante(client, created_entries, deposit)
+                if movement is not False:
+                    # Un movimiento o una lectura inconclusa impiden reponer el ENT.
+                    logger.warning(
+                        "bejerman_ris_partida_stock_retry_unconfirmed",
+                        extra={"partidas": [_clean(e.get("Comprobante_ArtPartida")) for e in created_entries]},
+                    )
+                    raise BejermanRisReviewRequiredError(
+                        "No se pudo descartar un movimiento de stock durante el reintento; requiere reconciliación."
+                    ) from retry_exc
+                else:
+                    _restore_register_stock_entries(client, created_entries)
+            else:
+                request_payload = {
+                    **payload,
+                    "comprobante": built["comprobante"],
+                    "operation": operation,
+                    "numeraFlex": numera_flex,
+                    "emiteReg": emite_reg,
+                    "partidaRejectionRecovered": True,
+                    "partidaNeutralized": True,
+                }
+                return request_payload, _service_ingress_response(request_payload, built, raw_response)
+
     comprobante = _comprobante_import_with_partidas(built["comprobante"], payload, deposit)
     raw_response = client.ingresar_comprobante_ventas_json(
         comprobante,
@@ -3529,6 +4486,7 @@ def _register_payload_to_bejerman(
                 return _registered_document_association_response(payload, document)
         client = BejermanSDKClient(company_key=payload["companyKey"], actor_user_id=user_id)
         payload = _apply_bejerman_partida_articles(payload, client)
+        payload = _apply_bejerman_article_descriptions(payload, client)
         if not skip_duplicate_checks:
             duplicate_remote = _remote_ris_duplicate(document, payload["companyKey"], client)
             if duplicate_remote:
@@ -3553,13 +4511,51 @@ def _register_payload_to_bejerman(
             "numeraFlex": RIS_REGISTER_NUMERA_FLEX,
             "emiteReg": RIS_REGISTER_EMITE_REG,
         }
-        raw_response = client.ingresar_comprobante_ventas_json(
-            comprobante,
-            circuito="VENTAS",
-            operacion=operation,
-            numera_flex=RIS_REGISTER_NUMERA_FLEX,
-            emite_reg=RIS_REGISTER_EMITE_REG,
-        )
+        try:
+            raw_response = client.ingresar_comprobante_ventas_json(
+                comprobante,
+                circuito="VENTAS",
+                operacion=operation,
+                numera_flex=RIS_REGISTER_NUMERA_FLEX,
+                emite_reg=RIS_REGISTER_EMITE_REG,
+            )
+        except BejermanSdkResponseError as exc:
+            if not is_bejerman_already_imported_message(str(exc)):
+                raise
+            # "El comprobante no se importó debido a que ya existe en la empresa."
+            # Registrar es cargar en NEXORA un comprobante que se hizo en Bejerman:
+            # que Bejerman ya lo tenga es el estado deseado, no un rechazo. Pasaba
+            # con los RDA del punto de venta 00001, que recepción emite en el ERP y
+            # después carga acá (OS 29671, 02/09/2026): el import chocaba, la
+            # pantalla decía "Reintentar" y reintentar volvía a chocar, para siempre.
+            #
+            # No se adopta de palabra: se busca el comprobante en Bejerman y sólo si
+            # está se asocia. Si no aparece, el "ya existe" era contra otra cosa y el
+            # error original sigue siendo la respuesta correcta.
+            existing = _remote_ris_duplicate(document, payload["companyKey"], client)
+            if not existing:
+                logger.warning(
+                    "bejerman_ris_register_already_exists_unverified",
+                    extra={
+                        "ingreso_ids": ingreso_ids,
+                        "remito_number": document["remitoNumber"],
+                        "error": str(exc),
+                    },
+                )
+                raise BejermanRisError(
+                    f"Bejerman rechazó el alta porque el número {document['remitoNumber']} ya está usado, "
+                    "pero ese comprobante no aparece al buscarlo. Verifique el número: probablemente "
+                    "pertenezca a otro comprobante."
+                ) from exc
+            logger.info(
+                "bejerman_ris_register_adopted_existing",
+                extra={"ingreso_ids": ingreso_ids, "remito_number": document["remitoNumber"]},
+            )
+            return _registered_document_association_response(
+                payload,
+                document,
+                raw={"source": "bejerman", "existing": existing, "importError": str(exc)},
+            )
         summary = parse_remito_response(raw_response)
         if not _clean(summary.get("comprobanteNumero")):
             summary = {
@@ -3591,6 +4587,34 @@ def _register_payload_to_bejerman(
         raise BejermanRisError(str(exc)) from exc
 
 
+# Bejerman no valida la fecha: la mete en el TXT del importador y devuelve
+# "Se han detectado inconsistencias en el archivo de texto", que no menciona la
+# fecha por ningún lado. Cortarlo acá convierte un misterio en una frase.
+_MIN_PLAUSIBLE_ISSUE_YEAR = 1990
+_MAX_ISSUE_YEARS_AHEAD = 5
+
+
+def _assert_issue_date_plausible(payload: dict[str, Any]) -> None:
+    issue_date = _clean(payload.get("issueDate"))
+    if not issue_date:
+        return
+    try:
+        year = int(issue_date[:4])
+    except (TypeError, ValueError):
+        raise BejermanRisError(
+            f"La fecha del remito ({issue_date}) no tiene un formato válido. "
+            "Corrija la fecha de ingreso de la OS antes de emitir."
+        )
+    limit = timezone.localdate().year + _MAX_ISSUE_YEARS_AHEAD
+    if year < _MIN_PLAUSIBLE_ISSUE_YEAR or year > limit:
+        raise BejermanRisError(
+            f"La fecha del remito quedó en el año {year} ({issue_date}), que no puede ser: "
+            "casi siempre es un año tipeado con dos dígitos en la fecha de ingreso de la OS. "
+            "Corríjala en la orden y vuelva a emitir. Bejerman rechazaría el comprobante con "
+            "un error genérico sobre el archivo de texto."
+        )
+
+
 def _build_service_ingress_request(
     payload: dict[str, Any],
     customer_fields: dict[str, str],
@@ -3599,7 +4623,31 @@ def _build_service_ingress_request(
     numera_flex: str,
     emite_reg: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    _assert_issue_date_plausible(payload)
     built = build_service_ingress_comprobante(payload, customer_fields)
+    if _clean_upper((payload.get("documentProfile") or {}).get("type")) == "RDA":
+        expected = [item.get("bejermanMasterDescription") for item in _payload_equipment_items(payload)]
+        actual = [item.get("Item_DescripArticulo") for item in built["comprobante"].get("Comprobante_Items", [])
+                  if item.get("Item_Tipo") == "A"]
+        if not expected or any(not isinstance(text, str) or not text.strip() for text in expected) or actual != expected:
+            raise BejermanRisError("No se emitió el RDA: la descripción del renglón no coincide exactamente con el maestro de Bejerman.")
+    line_count = _built_service_ingress_print_lines(built)
+    max_lines = _ris_max_print_lines()
+    if line_count > max_lines:
+        equipments = _payload_equipment_items(payload)
+        if len(equipments) == 1:
+            equipment = equipments[0]
+            identifier = _clean(equipment.get("serial")) or _clean(equipment.get("internalNumber"))
+            raise BejermanRisLineLimitError(
+                item_index=0,
+                line_count=line_count,
+                max_lines=max_lines,
+                identifier=identifier,
+            )
+        raise BejermanRisError(
+            f"El bloque del remito ocupa {line_count} renglones y supera el máximo físico de {max_lines}. "
+            "La emisión se canceló antes de contactar a Bejerman."
+        )
     request_payload = {
         **payload,
         "comprobante": built["comprobante"],
@@ -3657,7 +4705,7 @@ def _send_service_ingress_comprobante(
             emite_reg=emite_reg,
         )
     except BejermanSdkResponseError as exc:
-        if not _is_partida_rejection_message(str(exc)):
+        if not _ris_rejection_is_recoverable(str(exc), built["comprobante"]):
             raise
         logger.warning(
             "bejerman_ris_emit_partida_rejection_fallback",
@@ -3681,6 +4729,7 @@ def _emit_payload_to_bejerman(payload: dict[str, Any], user_id: int | None = Non
     try:
         client = BejermanSDKClient(company_key=payload["companyKey"], actor_user_id=user_id)
         payload = _apply_bejerman_partida_articles(payload, client)
+        payload = _apply_bejerman_article_descriptions(payload, client)
         _ensure_equipment_remito_not_duplicated(payload, _payload_ingreso_ids(payload), client)
         payload, customer_fields = _resolve_or_build_customer_fields(client, payload)
         return _send_service_ingress_comprobante(
@@ -3695,15 +4744,69 @@ def _emit_payload_to_bejerman(payload: dict[str, Any], user_id: int | None = Non
         raise BejermanRisError(str(exc)) from exc
 
 
+def _emission_needs_review_instead_of_failure(exc: Exception) -> bool:
+    """El rechazo dice, con todas las letras, que el comprobante entró.
+
+    Bejerman marca la respuesta como error y en el mismo texto avisa "El
+    comprobante se importó correctamente. La Fecha de Contabilización se
+    modificó...". El comprobante existe pero el número no vino. Dejarlo como
+    `failed` pone en pantalla un botón de reintentar que duplicaría el remito;
+    `failed_review` es el estado que pide justamente que alguien lo mire.
+    """
+
+    return isinstance(exc, BejermanRisReviewRequiredError) or is_bejerman_success_message(str(exc))
+
+
+def _uncertain_emission_message(exc: Exception) -> str:
+    if isinstance(exc, BejermanRisReviewRequiredError):
+        return str(exc)
+    return (
+        "Bejerman devolvió un error pero avisa que el comprobante se importó: "
+        f"«{_clean(str(exc))}». El remito puede haberse emitido igual, así que NEXORA no lo "
+        "reintenta solo. Búsquelo en Bejerman: si está, cárguelo con el buscador por número de "
+        "serie; si no está, reintente la emisión."
+    )
+
+
+def _mark_ris_emission_uncertain(
+    ingreso_id: int, exc: Exception, request_payload: dict[str, Any] | None
+) -> None:
+    logger.warning(
+        "bejerman_ris_emit_imported_but_not_ok",
+        extra={"ingreso_id": ingreso_id, "error": str(exc)},
+    )
+    _update_ris_review_required(
+        ingreso_id,
+        _uncertain_emission_message(exc),
+        request_payload=request_payload,
+    )
+
+
 def emit_or_get_ris(ingreso_id: int, user_id: int | None = None, force_reviewed_reissue: bool = False) -> dict[str, Any]:
     started_at = time.monotonic()
     _ensure_ris_row(ingreso_id, user_id)
     current = _row_for_ingreso(ingreso_id) or {}
 
     if current.get("status") == "failed_review" and not force_reviewed_reissue:
+        # Antes de mandar a nadie a "revisar a mano", preguntar si hay algo que revisar:
+        # cuando la OS ya tiene anotado su comprobante, el remito existe y lo único que
+        # falta es que NEXORA lo sepa. Es el caso de los ingresos viejos, cuyo remito se
+        # hizo en el ERP mucho antes de que NEXORA emitiera: alguien quiso *verlo* y el
+        # único camino disponible era volver a emitirlo, que es como nacieron los
+        # procesos trabados en `failed_review` (ver `_parse_complete_existing_remito`).
+        adopted = _adopt_existing_ingress_remito_reference(ingreso_id, user_id=user_id, current=current)
+        if adopted and _clean(adopted.get("remito_number")) and adopted.get("status") == "generated":
+            logger.info(
+                "bejerman_ris_review_resolved_by_existing_remito",
+                extra={"ingreso_id": ingreso_id, "remito_number": _clean(adopted.get("remito_number"))},
+            )
+            return adopted
+        # El texto guardado describe lo que pasó de verdad; "reintente con
+        # force_reviewed_reissue=True" era una bandera interna que ningún operador
+        # puede accionar desde ninguna pantalla.
         raise BejermanRisReviewRequiredError(
-            "Este RIS requiere revisión manual antes de reintentar. "
-            "Por favor revise el error y reintente con force_reviewed_reissue=True."
+            _clean(current.get("last_error"))
+            or "Este comprobante quedó pendiente de revisión: búsquelo en Bejerman antes de reintentar."
         )
 
     manual_remito_number = _clean(current.get("manual_remito_number")) or _clean(current.get("remito_number"))
@@ -3729,6 +4832,32 @@ def emit_or_get_ris(ingreso_id: int, user_id: int | None = None, force_reviewed_
             extra={"ingreso_id": ingreso_id, "duration_ms": int((time.monotonic() - started_at) * 1000)},
         )
         return existing
+    # Un humano ya revisó esta fila y confirmó en Bejerman que no está emitida
+    # (`resolve_bejerman_ingreso_remito_review`, decisión "not_emitted"): a partir de
+    # ahí sí corresponde emitir de cero, aunque quede una referencia vieja sin poder
+    # asociarse sola.
+    reviewed_ready_to_reissue = (
+        _clean(_json_dict(current.get("response_payload")).get("reviewState")) == "ready_to_reissue"
+    )
+    if not reviewed_ready_to_reissue:
+        legacy_reference = _pending_legacy_remito_reference(ingreso_id, current)
+        if legacy_reference:
+            # La OS ya tiene un remito anotado que no se pudo asociar solo (típico:
+            # número corto sin punto de venta, de ingresos de antes de que NEXORA
+            # emitiera). Caer acá a la emisión real le mandaba a Bejerman un
+            # comprobante nuevo para algo que ya existía hace meses (OS 29236,
+            # duplicado el 14/09/2026). Frenar y pedir revisión humana en su lugar.
+            detail = (
+                f"Este ingreso ya tiene anotado el remito «{legacy_reference}» pero no se pudo "
+                "asociar automáticamente (falta tipo, letra o punto de venta). Verifíquelo en "
+                "Bejerman y resuelva la revisión antes de emitir uno nuevo."
+            )
+            _update_ris_review_required(ingreso_id, detail)
+            logger.warning(
+                "bejerman_ris_emit_blocked_legacy_reference",
+                extra={"ingreso_id": ingreso_id, "legacy_reference": legacy_reference},
+            )
+            raise BejermanRisReviewRequiredError(detail)
     batch_ids = _ingreso_ids_from_payload(current.get("request_payload"))
     if len(batch_ids) > 1:
         return emit_or_get_ris_batch(batch_ids, user_id=user_id)
@@ -3749,6 +4878,7 @@ def emit_or_get_ris(ingreso_id: int, user_id: int | None = None, force_reviewed_
     try:
         client = BejermanSDKClient(company_key=payload["companyKey"], actor_user_id=user_id)
         payload = _apply_bejerman_partida_articles(payload, client)
+        payload = _apply_bejerman_article_descriptions(payload, client)
         _ensure_equipment_remito_not_duplicated(payload, [ingreso_id], client)
         payload, customer_fields = _resolve_or_build_customer_fields(client, payload)
         request_payload, response = _send_service_ingress_comprobante(
@@ -3788,6 +4918,9 @@ def emit_or_get_ris(ingreso_id: int, user_id: int | None = None, force_reviewed_
         )
         return row
     except BejermanRisError as exc:
+        if _emission_needs_review_instead_of_failure(exc):
+            _mark_ris_emission_uncertain(ingreso_id, exc, request_payload or payload or None)
+            raise BejermanRisReviewRequiredError(_uncertain_emission_message(exc)) from exc
         _update_ris_failure(ingreso_id, str(exc), pdf_error=False, request_payload=request_payload or payload or None)
         raise
     except (BejermanSdkConfigError, BejermanSdkResponseError, BejermanSdkUnavailable, ValueError) as exc:
@@ -3795,6 +4928,9 @@ def emit_or_get_ris(ingreso_id: int, user_id: int | None = None, force_reviewed_
             "bejerman_ris_emit_failed",
             extra={"ingreso_id": ingreso_id, "duration_ms": int((time.monotonic() - started_at) * 1000), "error": str(exc)},
         )
+        if _emission_needs_review_instead_of_failure(exc):
+            _mark_ris_emission_uncertain(ingreso_id, exc, request_payload or payload or None)
+            raise BejermanRisReviewRequiredError(_uncertain_emission_message(exc)) from exc
         _update_ris_failure(ingreso_id, str(exc), pdf_error=False, request_payload=request_payload or payload or None)
         raise BejermanRisError(str(exc)) from exc
 
@@ -3812,31 +4948,327 @@ def emit_or_get_ris_batch(ingreso_ids: list[int], user_id: int | None = None) ->
     for ingreso_id in clean_ids:
         _ensure_ris_row(ingreso_id, user_id)
     rows = [_row_for_ingreso(ingreso_id) or {} for ingreso_id in clean_ids]
-    remito_numbers = [_clean(row.get("remito_number")) for row in rows]
-    generated_numbers = {
-        remito_number
-        for row, remito_number in zip(rows, remito_numbers)
-        if row.get("status") == "generated" and remito_number
+    generated_entries = _generated_ris_batch_entries(clean_ids, rows)
+    generated_ids = {
+        ingreso_id
+        for entry in generated_entries
+        for ingreso_id in (entry.get("ingresoIds") or [])
     }
-    if len(generated_numbers) == 1 and all(remito_number in generated_numbers for remito_number in remito_numbers):
-        return rows[0]
+    pending_ids = [ingreso_id for ingreso_id in clean_ids if ingreso_id not in generated_ids]
+    if not pending_ids:
+        return _aggregate_ris_batch_result(clean_ids, generated_entries)
 
-    ensure_ris_preflight_ok(preflight_ris_for_ingresos(clean_ids, user_id=user_id))
+    # En un reintento parcial se validan sólo los equipos todavía pendientes. Los
+    # ya generados conservan su número y jamás vuelven a contactar a Bejerman.
+    ensure_ris_preflight_ok(preflight_ris_for_ingresos(pending_ids, user_id=user_id))
     payload: dict[str, Any] = {
-        "requestId": f"reparaciones-ingreso-lote-{'-'.join(str(item) for item in clean_ids)}",
-        "ingresoId": clean_ids[0],
-        "ingresoIds": clean_ids,
+        "requestId": f"reparaciones-ingreso-lote-{'-'.join(str(item) for item in pending_ids)}",
+        "ingresoId": pending_ids[0],
+        "ingresoIds": pending_ids,
     }
-    request_payload: dict[str, Any] | None = None
-    _lock_for_emit_many(clean_ids)
+    _lock_for_emit_many(pending_ids)
     try:
-        payload = _build_batch_payload(clean_ids)
-        request_payload, response = _emit_payload_to_bejerman(payload, user_id=user_id)
+        payload = _build_batch_payload(pending_ids)
+        blocks = _partition_service_ingress_payload(payload)
     except BejermanRisError as exc:
-        _update_ris_failure_many(clean_ids, str(exc), pdf_error=False, request_payload=request_payload or payload or None)
+        _update_ris_failure_many(pending_ids, str(exc), pdf_error=False, request_payload=payload or None)
         raise
-    row = _update_ris_generated_many(clean_ids, request_payload, response)
-    return row
+
+    emitted_entries: list[dict[str, Any]] = []
+    for block_index, block in enumerate(blocks):
+        block_payload = block.get("payload") if isinstance(block.get("payload"), dict) else {}
+        block_ids = [int(item) for item in (block.get("ingresoIds") or []) if str(item).isdigit()]
+        if not block_ids:
+            error = BejermanRisError("No se pudieron identificar los ingresos del bloque RIS")
+            _update_ris_failure_many(pending_ids, str(error), pdf_error=False, request_payload=block_payload or payload)
+            raise error
+        try:
+            request_payload, response = _emit_payload_to_bejerman(block_payload, user_id=user_id)
+        except BejermanRisError as exc:
+            # Los bloques confirmados conservan su resultado. El bloque incierto
+            # requiere revisión; solo los todavía no enviados quedan reintentables.
+            remaining_index = block_index
+            if _emission_needs_review_instead_of_failure(exc):
+                for ingreso_id in block_ids:
+                    _mark_ris_emission_uncertain(ingreso_id, exc, block_payload)
+                remaining_index += 1
+            for remaining in blocks[remaining_index:]:
+                remaining_payload = (
+                    remaining.get("payload") if isinstance(remaining.get("payload"), dict) else payload
+                )
+                remaining_ids = [
+                    int(item) for item in (remaining.get("ingresoIds") or []) if str(item).isdigit()
+                ]
+                if remaining_ids:
+                    _update_ris_failure_many(
+                        remaining_ids,
+                        str(exc),
+                        pdf_error=False,
+                        request_payload=remaining_payload,
+                    )
+            raise
+        row = _update_ris_generated_many(block_ids, request_payload, response)
+        emitted_entries.append(
+            _ris_batch_result_entry(
+                row,
+                block_ids,
+                request_payload=request_payload,
+                response_payload=response,
+            )
+        )
+    return _aggregate_ris_batch_result(clean_ids, [*generated_entries, *emitted_entries])
+
+
+INGRESO_REMITO_REVIEW_RESOLUTIONS = ("adopt", "not_emitted", "duplicate")
+INGRESO_REMITO_REVIEW_STATE_SUPERSEDED = "superseded"
+
+
+def _row_for_ingreso_remito(process_id: Any) -> dict[str, Any] | None:
+    if not _has_ris_schema():
+        return None
+    return q(
+        """
+        SELECT r.*, COALESCE(i.remito_ingreso, '') AS remito_ingreso
+          FROM bejerman_ingreso_remitos r
+          JOIN ingresos i ON i.id = r.ingreso_id
+         WHERE r.id = %s
+        """,
+        [process_id],
+        one=True,
+    )
+
+
+def _patch_ingreso_remito_review(ingreso_id: int, patch: dict[str, Any], *, status: str = "") -> None:
+    """Deja asentada la decisión del operador dentro de `response_payload`.
+
+    El CHECK de `status` sólo admite pending/running/generated/failed/failed_review, así
+    que "cerrado a mano" vive como `reviewState` en el payload —igual que del lado de las
+    órdenes de entrega— y no necesita tocar el esquema.
+    """
+
+    row = _row_for_ingreso(ingreso_id) or {}
+    response = {**_json_dict(row.get("response_payload")), **patch}
+    with connection.cursor() as cur:
+        if status:
+            cur.execute(
+                """
+                UPDATE bejerman_ingreso_remitos
+                   SET status = %s, response_payload = %s::jsonb, updated_at = CURRENT_TIMESTAMP
+                 WHERE ingreso_id = %s
+                """,
+                [status, _json_param(response), ingreso_id],
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE bejerman_ingreso_remitos
+                   SET response_payload = %s::jsonb, updated_at = CURRENT_TIMESTAMP
+                 WHERE ingreso_id = %s
+                """,
+                [_json_param(response), ingreso_id],
+            )
+
+
+def resolve_bejerman_ingreso_remito_review(
+    process_id: Any,
+    actor_user_id: int | None = None,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """El desempate humano para un remito de ingreso trabado en revisión.
+
+    Existía para las órdenes de entrega (`resolve_bejerman_remito_review`) y no para
+    los ingresos, aunque el panel dibujaba los mismos botones sobre las dos clases de
+    fila: en un RIS/RDA la acción no se leía nunca y el backend contestaba reintentando
+    la emisión, que el propio estado `failed_review` rechaza. Los tres botones eran el
+    mismo botón y ese botón era una pared, así que estos procesos sólo se destrababan
+    por SQL.
+
+    Las tres respuestas posibles después de mirar Bejerman, con quién decidió y por qué:
+
+    - `adopt`: "el comprobante existe, es éste" -> se anota el número en la OS y se
+      asocia, sin emitir nada.
+    - `not_emitted`: "lo miré y no está" -> vuelve a `failed`, que habilita el
+      reintento normal.
+    - `duplicate`: "esta fila ya no representa nada" -> se cierra sin tocar la OS ni
+      el stock.
+    """
+
+    payload = payload or {}
+    decision = _clean(payload.get("decision")).lower()
+    reason = _clean(payload.get("reason"))
+    if decision not in INGRESO_REMITO_REVIEW_RESOLUTIONS:
+        raise BejermanRisError(
+            "Indique si el comprobante existe en Bejerman ('adopt'), si no se emitió "
+            "('not_emitted') o si este proceso es un duplicado ('duplicate')."
+        )
+    if payload.get("confirm") is not True:
+        raise BejermanRisError("Debe confirmar la resolución manual de la revisión.")
+    if not reason:
+        raise BejermanRisError("Escriba qué verificó en Bejerman antes de resolver la revisión.")
+
+    row = _row_for_ingreso_remito(process_id)
+    if not row or row.get("status") != "failed_review":
+        raise BejermanRisError("No se encontró un proceso pendiente de revisión.")
+    stored = _json_dict(row.get("response_payload"))
+    if _clean(stored.get("reviewState")) == INGRESO_REMITO_REVIEW_STATE_SUPERSEDED:
+        raise BejermanRisError("Este proceso ya fue cerrado por un operador.")
+
+    ingreso_id = int(row["ingreso_id"])
+    resolution = {
+        "decision": decision,
+        "reason": reason,
+        "actorUserId": actor_user_id,
+        "at": timezone.now().isoformat(),
+    }
+
+    if decision == "duplicate":
+        _patch_ingreso_remito_review(
+            ingreso_id,
+            {
+                "reviewState": INGRESO_REMITO_REVIEW_STATE_SUPERSEDED,
+                "operatorResolution": resolution,
+                "blockedReason": (
+                    "Cerrado como duplicado por un operador. Si Bejerman quedó con un comprobante "
+                    "de más para este ingreso, hay que anularlo en Bejerman."
+                ),
+            },
+        )
+        logger.info(
+            "bejerman_ris_review_closed_duplicate",
+            extra={"ingreso_id": ingreso_id, "actor_user_id": actor_user_id},
+        )
+        return {"success": True, "ingresoId": ingreso_id, "reviewState": INGRESO_REMITO_REVIEW_STATE_SUPERSEDED}
+
+    if decision == "not_emitted":
+        _patch_ingreso_remito_review(
+            ingreso_id,
+            {"reviewState": "ready_to_reissue", "operatorResolution": resolution, "blockedReason": ""},
+            status="failed",
+        )
+        logger.info(
+            "bejerman_ris_review_confirmed_not_emitted",
+            extra={"ingreso_id": ingreso_id, "actor_user_id": actor_user_id},
+        )
+        return {"success": True, "ingresoId": ingreso_id, "reviewState": "ready_to_reissue"}
+
+    # El número completo («RIS R 00004-00005305») viene cuando se eligió un comprobante que
+    # encontró «Buscar en Bejerman»: con él no hace falta adivinar tipo ni punto de venta.
+    numero = _clean(payload.get("remitoNumber")) or _clean(payload.get("comprobanteNumero"))
+    if not numero:
+        numero = _clean(row.get("remito_ingreso"))
+    if not numero:
+        raise BejermanRisError(
+            "Indique el número de comprobante que Bejerman tiene emitido: la OS no lo tiene anotado."
+        )
+    # El número se anota en la OS y la adopción sale del mismo camino que usa la
+    # apertura normal: así el comprobante viejo y el adoptado a mano quedan idénticos.
+    with connection.cursor() as cur:
+        cur.execute("UPDATE ingresos SET remito_ingreso = %s WHERE id = %s", [numero, ingreso_id])
+    # Acá sí se acepta el número corto: lo escribió una persona que miró Bejerman y
+    # dejó asentado qué vio. La adopción automática sigue exigiéndolo completo.
+    adopted = _adopt_existing_ingress_remito_reference(
+        ingreso_id, user_id=actor_user_id, allow_short_number=True,
+    ) or {}
+    if not (_clean(adopted.get("remito_number")) and adopted.get("status") == "generated"):
+        raise BejermanRisError(
+            f"No se pudo asociar el comprobante {numero}: revise que el número corresponda "
+            "al tipo y punto de venta de este ingreso."
+        )
+    _patch_ingreso_remito_review(
+        ingreso_id,
+        {"operatorResolution": resolution, "blockedReason": "", "reviewState": ""},
+    )
+    logger.info(
+        "bejerman_ris_review_adopted",
+        extra={"ingreso_id": ingreso_id, "actor_user_id": actor_user_id, "remito_number": _clean(adopted.get("remito_number"))},
+    )
+    return {
+        "success": True,
+        "ingresoId": ingreso_id,
+        "remitoNumber": _clean(adopted.get("remito_number")),
+        "operatorResolution": resolution,
+    }
+
+
+# Días antes del ingreso desde los que se buscan comprobantes: hay RIS que Recepción emite en
+# Bejerman antes de cargar la OS en NEXORA.
+INGRESO_REMITO_SEARCH_MARGIN_DAYS = 15
+
+
+def search_ingreso_remito_in_bejerman(process_id: Any, actor_user_id: int | None = None) -> dict[str, Any]:
+    """«Buscar en Bejerman» para un remito de ingreso en revisión.
+
+    La revisión pedía mirar Bejerman a mano: había que salir del panel, buscar el comprobante
+    por cliente y fecha y volver a escribir el número. Acá se buscan los RIS/RDA/RDN que citan
+    la serie del equipo desde unos días antes del ingreso y se dejan anotados en el proceso,
+    para que «Resolver revisión» los ofrezca. No adopta nada por su cuenta: un remito puede
+    llevar varios equipos, y la decisión sigue siendo de una persona.
+    """
+
+    from .bejerman_remito_lookup import ingreso_reference_date, search_remitos_by_serial
+
+    row = _row_for_ingreso_remito(process_id)
+    if not row or row.get("status") != "failed_review":
+        raise BejermanRisError("No se encontró un proceso pendiente de revisión.")
+    ingreso_id = int(row["ingreso_id"])
+    equipment = q(
+        """
+        SELECT COALESCE(d.numero_serie, '') AS numero_serie,
+               COALESCE(NULLIF(r.company_key, ''), NULLIF(i.empresa_bejerman, ''), 'SEPID') AS company_key
+          FROM bejerman_ingreso_remitos r
+          JOIN ingresos i ON i.id = r.ingreso_id
+          JOIN devices d ON d.id = i.device_id
+         WHERE r.id = %s
+        """,
+        [row["id"]],
+        one=True,
+    ) or {}
+    serial = _clean(equipment.get("numero_serie"))
+    if not serial:
+        raise BejermanRisError("El equipo no tiene número de serie: no se puede buscar su remito en Bejerman.")
+    since = ""
+    reference = _clean(ingreso_reference_date(ingreso_id))
+    if reference:
+        since = (date.fromisoformat(reference[:10]) - timedelta(days=INGRESO_REMITO_SEARCH_MARGIN_DAYS)).isoformat()
+    result = search_remitos_by_serial(
+        serial,
+        flow="ingress",
+        company_key=equipment.get("company_key"),
+        ingreso_id=ingreso_id,
+        since=since,
+    )
+    if result.get("status") != "ok":
+        raise BejermanRisError(result.get("detail") or "No se pudo consultar Bejerman para buscar el remito.")
+    candidates = []
+    for item in result.get("candidates") or []:
+        others = int(item.get("otherItemCount") or 0)
+        detail = [_clean(item.get("customerName"))]
+        if others:
+            detail.append(f"{others} equipo{'s' if others != 1 else ''} más en el mismo remito")
+        candidates.append(
+            {
+                "remitoNumber": _clean(item.get("remitoNumber")),
+                "comprobanteTipo": _clean(item.get("type")),
+                "comprobanteLetra": _clean(item.get("letter")),
+                "comprobantePtoVenta": _clean(item.get("pointOfSale")),
+                "comprobanteNumero": _clean(item.get("number")),
+                "fechaEmision": _clean(item.get("issueDate")),
+                "mensaje": " · ".join(part for part in detail if part),
+            }
+        )
+    verification = {
+        "at": timezone.now().isoformat(),
+        "actorUserId": actor_user_id,
+        "serial": serial,
+        "since": since,
+        "candidates": candidates,
+    }
+    _patch_ingreso_remito_review(ingreso_id, {"verification": verification})
+    logger.info(
+        "bejerman_ris_review_searched",
+        extra={"ingreso_id": ingreso_id, "actor_user_id": actor_user_id, "candidates": len(candidates)},
+    )
+    return verification
 
 
 def register_ris_batch(ingreso_ids: list[int], manual_remito_number: Any, user_id: int | None = None) -> dict[str, Any]:
@@ -3907,6 +5339,60 @@ def register_ris_batch(ingreso_ids: list[int], manual_remito_number: Any, user_i
     return row
 
 
+def _is_associated_existing_remito(row: dict[str, Any]) -> bool:
+    """El comprobante existía en Bejerman antes que NEXORA; acá sólo se anotó su número."""
+
+    response = _json_dict(row.get("response_payload"))
+    request = _json_dict(row.get("request_payload"))
+    return bool(
+        response.get("associatedExistingBejermanRemito")
+        or request.get("existingBejermanRemito")
+    )
+
+
+def _existing_remito_pdf_from_folder(row: dict[str, Any], user_id: int | None = None) -> tuple[bytes, str]:
+    """Busca en las carpetas de PDF de Bejerman el comprobante que NEXORA no emitió.
+
+    Para estos comprobantes viejos pedirle una generación al ERP no lleva a ningún
+    lado: `RegenPDFSDK='N'` hace que Bejerman se niegue a rehacer un PDF que no esté
+    ya escrito en la carpeta, así que encolar el pedido sólo consigue que el operador
+    espere hasta el deadline para no recibir nada. Se mira la carpeta —con el barrido
+    por prefijo habilitado, que es la red para las variantes de nombre que no
+    adivinamos— y si el archivo no está se dice eso mismo, que es la respuesta útil.
+    """
+
+    params = _pdf_params(row)
+    if not params["number"] or not params["pointOfSale"]:
+        raise BejermanRisPdfError("No hay referencia de comprobante suficiente para buscar el PDF")
+    try:
+        client = BejermanSDKClient(company_key=params["companyKey"], actor_user_id=user_id)
+    except ValueError as exc:
+        raise BejermanRisPdfError(str(exc)) from exc
+    reference = BejermanPdfReference(
+        type=params["type"],
+        number=params["number"],
+        letter=params["letter"],
+        point_of_sale=params["pointOfSale"],
+        issue_date=params["issueDate"],
+        customer_code=params["customerCode"],
+    )
+    pdf, status = probe_comprobante_pdf_copy(
+        client, reference, interactive=True, allow_directory_scan=True,
+    )
+    if pdf:
+        return pdf, "application/pdf"
+    remito = _clean(row.get("remito_number")) or _clean(params["number"])
+    if status == "error":
+        raise BejermanRisPdfError(
+            f"No se pudo leer la carpeta de PDFs de Bejerman para buscar el remito {remito}."
+        )
+    raise BejermanRisPdfError(
+        f"No se encontró el PDF del remito {remito} en las carpetas de Bejerman. "
+        "Es un comprobante que no emitió NEXORA, así que el único archivo posible es el "
+        "que haya dejado el ERP: si no está ahí, hay que imprimirlo desde Bejerman."
+    )
+
+
 def fetch_ris_pdf(ingreso_id: int, user_id: int | None = None) -> tuple[bytes, str, dict[str, Any]]:
     started_at = time.monotonic()
     row = _row_for_ingreso(ingreso_id) or {}
@@ -3914,6 +5400,8 @@ def fetch_ris_pdf(ingreso_id: int, user_id: int | None = None) -> tuple[bytes, s
         row = _adopt_existing_ingress_remito_reference(ingreso_id, user_id=user_id, current=row) or {}
     if not row:
         raise BejermanRisError("RIS no inicializado")
+    if _is_associated_existing_remito(row) and _clean(row.get("remito_number")):
+        return (*_existing_remito_pdf_from_folder(row, user_id=user_id), row)
     if (row.get("document_mode") or RIS_DOCUMENT_MODE_EMIT) == RIS_DOCUMENT_MODE_REGISTER:
         raise BejermanRisRegisteredNoPdfError(row.get("remito_number") or row.get("manual_remito_number"))
     if row.get("status") != "generated" or not _clean(row.get("remito_number")):
@@ -3951,6 +5439,15 @@ def fetch_ris_pdf(ingreso_id: int, user_id: int | None = None) -> tuple[bytes, s
             payload=pdf_error_metadata(exc),
         ) from exc
     except BejermanPdfNotPublishedError as exc:
+        metadata = pdf_error_metadata(exc)
+        queue_error_code = _clean(getattr(exc, "queue_error_code", "") or metadata.get("queue_error_code"))
+        if queue_error_code == REMITO_PDF_LINE_LIMIT_ERROR_CODE:
+            batch_ids = _ris_pdf_batch_ingreso_ids(row, ingreso_id)
+            _update_ris_failure_many(batch_ids, str(exc), pdf_error=True)
+            logger.warning(
+                "bejerman_ris_pdf_line_limit_failed",
+                extra={"ingreso_id": ingreso_id, "ingreso_ids": batch_ids},
+            )
         logger.warning(
             "bejerman_ris_pdf_not_published",
             extra={"ingreso_id": ingreso_id, "duration_ms": int((time.monotonic() - started_at) * 1000)},
@@ -3959,7 +5456,7 @@ def fetch_ris_pdf(ingreso_id: int, user_id: int | None = None) -> tuple[bytes, s
             str(exc),
             code=exc.code,
             status_code=exc.status_code,
-            payload=pdf_error_metadata(exc),
+            payload=metadata,
         ) from exc
     except BejermanPdfFolderUnavailableError as exc:
         logger.warning(
@@ -3990,7 +5487,7 @@ def fetch_ris_pdf(ingreso_id: int, user_id: int | None = None) -> tuple[bytes, s
         )
         _update_ris_failure(ingreso_id, str(exc), pdf_error=True)
         raise BejermanRisPdfError(str(exc)) from exc
-    row = _update_ris_pdf_ready(ingreso_id)
+    row = _update_ris_pdf_ready_many(_ris_pdf_batch_ingreso_ids(row, ingreso_id), ingreso_id)
     logger.info(
         "bejerman_ris_pdf_ready",
         extra={"ingreso_id": ingreso_id, "duration_ms": int((time.monotonic() - started_at) * 1000)},

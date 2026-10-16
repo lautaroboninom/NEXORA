@@ -4,11 +4,33 @@ import { Check, Loader2 } from "lucide-react";
 export const RIS_PROGRESS_MIN_MS = 900;
 
 export function waitForRisProgressPaint() {
-  if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+  if (typeof window === "undefined") {
+    return Promise.resolve();
+  }
+  if (typeof document !== "undefined" && document.hidden) {
+    return Promise.resolve();
+  }
+  if (typeof window.requestAnimationFrame !== "function") {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
-    window.requestAnimationFrame(() => window.requestAnimationFrame(resolve));
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    const timer = window.setTimeout(finish, 80);
+    try {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          window.clearTimeout(timer);
+          finish();
+        });
+      });
+    } catch (_) {
+      finish();
+    }
   });
 }
 
@@ -49,7 +71,7 @@ export default function RisProgressModal({
   open,
   title = "Emitiendo RIS",
   status = "Emitiendo RIS en Bejerman",
-  detail = "NEXORA está trabajando. El PDF se abrirá cuando esté listo.",
+  detail = "NEXORA está preparando el PDF. Se abrirá automáticamente cuando esté listo.",
   // El remito ya confirmado en Bejerman: mientras esto tenga valor, lo importante
   // ya salió bien y lo único que falta es el papel.
   documentLabel = "",
@@ -88,7 +110,7 @@ export default function RisProgressModal({
                 <Check className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>
                   <strong className="font-semibold">{documentLabel}</strong> ya emitido en Bejerman.
-                  Sólo falta el PDF para imprimir.
+                  NEXORA está preparando el PDF para imprimir.
                 </span>
               </p>
             )}

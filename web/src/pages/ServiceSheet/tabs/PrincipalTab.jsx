@@ -1,26 +1,38 @@
 import Row from "../../../components/Row";
 import StatusChip from "../../../components/StatusChip";
+import DerivadoBadge from "../../../components/DerivadoBadge.jsx";
 import { useMemo, useState, useEffect, useCallback } from "react";
 import {
   formatDateOnly as formatDateOnlyHelper,
   formatDateTime as formatDateTimeHelper,
   hasMgCode,
   isMgOwned,
+  isRentalShelfLocationName,
+  isSepidLocationName,
+  canonicalLocationName,
   isSaleTicketState,
+  bejermanDepositForLocation,
+  locationDisplayName,
+  locationNameKey,
   propiedadEquipoLabelOf,
   resolveFechaIngreso,
 } from "../../../lib/ui-helpers";
 import { resolutionLabel } from "../../../lib/constants";
-import { isJefe } from "../../../lib/authz";
-import { documentNameFromRis, isRisRegistered, risRemitoFrom } from "../../../lib/ris-print";
+import { can, PERMISSION_CODES } from "../../../lib/permissions";
+import { documentNameFromRis, isRisRegistered, risRemitoFrom, risRemitoWithDocumentName } from "../../../lib/ris-print";
 import { getReleaseFlow } from "../../../lib/release-flow";
-import { Printer } from "lucide-react";
+import { getDeviceSwapState, swapConfirmMatches } from "../../../lib/device-swap.js";
+import { openPdfBlob } from "../../../lib/pdf";
+import { Printer, X } from "lucide-react";
+import { ResponsiveModalOverlay, ResponsiveModalPanel } from "../../../components/Responsive.jsx";
 import {
   postEntregarIngreso,
   patchIngreso,
   getIngresoBejermanEstado,
   postIngresoBejermanEstadoAccion,
+  getBejermanRemitosBySerial,
   getIngresoAlquilerRemitoEstado,
+  getIngresoAlquilerRemitoPdfBlob,
   postIngresoAlquilerRemitoAccion,
   checkGarantiaFabrica,
   patchIngresoTecnico,
@@ -61,6 +73,305 @@ function bejermanItemQuantity(item) {
   const available = item?.availableQuantity;
   if (available !== null && available !== undefined && available !== "") return available;
   return item?.realQuantity;
+}
+
+// El comprobante dice a quién salió, pero con el código de Bejerman: se muestra la razón
+// social, que es lo que el operador reconoce.
+function nombreClienteDeCandidato(candidate) {
+  return String(candidate?.customer?.name || candidate?.customerName || candidate?.customerCode || "").trim();
+}
+
+function textoCantidadRenglon(value) {
+  if (value === null || value === undefined || value === "") return "-";
+  const numero = Number(value);
+  if (!Number.isFinite(numero)) return String(value);
+  return numero.toLocaleString("es-AR", { maximumFractionDigits: 4 });
+}
+
+// Ficha del comprobante tal como está en Bejerman. Es lo que se mira antes de confirmar:
+// el número solo no alcanza para reconocerlo, y una vez asociado el movimiento se deshace
+// a mano.
+function DetalleRemitoBejerman({ candidate, serial }) {
+  const renglones = Array.isArray(candidate?.lines) ? candidate.lines : [];
+  const clienteLocal = String(candidate?.customer?.name || "").trim();
+  const clienteBejerman = String(candidate?.customerName || "").trim();
+  const codigo = String(candidate?.customerCode || "").trim();
+  const otros = Number(candidate?.otherItemCount || 0);
+  const traeElEquipo = renglones.some((linea) => linea?.isSearchedItem);
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div>
+          <div className="text-[11px] font-semibold uppercase text-gray-500">Comprobante</div>
+          <div className="font-mono text-sm text-gray-900">{candidate?.remitoNumber || "-"}</div>
+        </div>
+        <div>
+          <div className="text-[11px] font-semibold uppercase text-gray-500">Fecha de emisión</div>
+          <div className="text-sm text-gray-900">
+            {candidate?.issueDate ? formatDateOnlyHelper(candidate.issueDate) : "-"}
+          </div>
+        </div>
+        <div>
+          <div className="text-[11px] font-semibold uppercase text-gray-500">Cliente en Bejerman</div>
+          <div className="text-sm text-gray-900">
+            {clienteBejerman || "-"}
+            {codigo ? <span className="ml-1 text-xs text-gray-500">({codigo})</span> : null}
+          </div>
+          {candidate?.customerCuit ? (
+            <div className="text-xs text-gray-500">CUIT {candidate.customerCuit}</div>
+          ) : null}
+        </div>
+        <div>
+          <div className="text-[11px] font-semibold uppercase text-gray-500">Cliente en NEXORA</div>
+          <div className="text-sm text-gray-900">
+            {clienteLocal || <span className="text-amber-700">No está en el maestro de clientes</span>}
+          </div>
+        </div>
+      </div>
+      {candidate?.notes ? (
+        <div>
+          <div className="text-[11px] font-semibold uppercase text-gray-500">Observaciones</div>
+          <div className="text-sm text-gray-900">{candidate.notes}</div>
+        </div>
+      ) : null}
+      <div>
+        <div className="mb-1 text-[11px] font-semibold uppercase text-gray-500">
+          Renglones del remito ({candidate?.lineCount ?? renglones.length})
+        </div>
+        <div className="overflow-x-auto rounded border">
+          <table className="min-w-full text-xs">
+            <thead className="bg-gray-50 text-gray-600">
+              <tr>
+                <th className="px-2 py-1 text-left">Artículo</th>
+                <th className="px-2 py-1 text-left">Descripción</th>
+                <th className="px-2 py-1 text-left">Serie / partida</th>
+                <th className="px-2 py-1 text-right">Cant.</th>
+                <th className="px-2 py-1 text-left">Depósito</th>
+              </tr>
+            </thead>
+            <tbody>
+              {renglones.map((linea, index) => (
+                <tr
+                  key={`${candidate?.remitoNumber}-${linea?.row || index}`}
+                  className={linea?.isSearchedItem ? "bg-emerald-50 font-medium text-emerald-900" : "text-gray-800"}
+                >
+                  <td className="px-2 py-1 font-mono">{linea?.articleCode || "-"}</td>
+                  <td className="px-2 py-1">{linea?.description || "-"}</td>
+                  <td className="px-2 py-1 font-mono">
+                    {linea?.partida || "-"}
+                    {linea?.isSearchedItem ? <span className="ml-1 text-[10px] uppercase">(este equipo)</span> : null}
+                  </td>
+                  <td className="px-2 py-1 text-right">{textoCantidadRenglon(linea?.quantity)}</td>
+                  <td className="px-2 py-1">{linea?.warehouse || "-"}</td>
+                </tr>
+              ))}
+              {!renglones.length && (
+                <tr>
+                  <td className="px-2 py-2 text-gray-600" colSpan={5}>Bejerman no devolvió el detalle de este remito.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+        {candidate?.linesTruncated && (
+          <div className="mt-1 text-xs text-gray-600">Se muestran los primeros renglones del comprobante.</div>
+        )}
+        {otros > 0 && (
+          <div className="mt-1 text-xs text-gray-700">
+            El remito lleva {otros === 1 ? "un renglón más" : `${otros} renglones más`} además de este equipo.
+          </div>
+        )}
+        {renglones.length > 0 && !traeElEquipo && (
+          <div className="mt-1 text-xs text-amber-700">
+            En el detalle no figura la serie {serial || "buscada"}: revisá que sea el remito correcto.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// Busca en Bejerman el remito ya emitido para este equipo. El operador tiene el equipo
+// delante, no el número de comprobante: pedirle el número era pedirle lo que no tiene.
+// Elegir un candidato no aplica nada por sí solo: abre la ficha del comprobante y recién
+// ahí se confirma, porque asociarlo escribe el alquiler y deshacerlo es a mano.
+function BuscadorRemitoBejerman({
+  flow,
+  ingresoId,
+  serial,
+  onPick,
+  disabled = false,
+  resumenCambios,
+  advertencia = "",
+  confirmLabel = "Confirmar y guardar",
+}) {
+  const [result, setResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [pendiente, setPendiente] = useState(null);
+  const [aplicando, setAplicando] = useState(false);
+  const [errorConfirmacion, setErrorConfirmacion] = useState("");
+  const etiqueta = flow === "rental" ? "RTA" : flow === "sale" ? "RT" : "RSS";
+
+  const buscar = async () => {
+    const identificador = String(serial || "").trim();
+    if (!identificador) {
+      setResult({ status: "sin_serie", detail: "El ingreso no tiene número de serie ni MG cargado." });
+      return;
+    }
+    setLoading(true);
+    try {
+      setResult(await getBejermanRemitosBySerial({ serial: identificador, flow, ingresoId }));
+    } catch (err) {
+      setResult({ status: "error", detail: err?.data?.detail || err?.message || "No se pudo consultar Bejerman." });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const cerrarConfirmacion = () => {
+    if (aplicando) return;
+    setPendiente(null);
+    setErrorConfirmacion("");
+  };
+
+  useEffect(() => {
+    if (!pendiente) return undefined;
+    const alTeclear = (event) => {
+      if (event.key === "Escape" && !aplicando) {
+        setPendiente(null);
+        setErrorConfirmacion("");
+      }
+    };
+    window.addEventListener("keydown", alTeclear);
+    return () => window.removeEventListener("keydown", alTeclear);
+  }, [pendiente, aplicando]);
+
+  const confirmar = async () => {
+    if (!pendiente || aplicando) return;
+    setAplicando(true);
+    setErrorConfirmacion("");
+    try {
+      await onPick(pendiente.remitoNumber, pendiente);
+      setPendiente(null);
+      setResult(null);
+    } catch (err) {
+      setErrorConfirmacion(err?.data?.detail || err?.message || "No se pudo guardar el remito.");
+    } finally {
+      setAplicando(false);
+    }
+  };
+
+  const candidatos = result?.status === "ok" ? result.candidates || [] : [];
+  const yaAsociados = result?.status === "ok" ? result.alreadyLinked || [] : [];
+  const cambios = pendiente && typeof resumenCambios === "function" ? resumenCambios(pendiente) || [] : [];
+
+  return (
+    <div className="mt-1">
+      <button
+        type="button"
+        className="rounded border border-sky-300 px-2 py-1 text-xs text-sky-900 hover:bg-sky-50 disabled:opacity-60"
+        onClick={buscar}
+        disabled={disabled || loading}
+      >
+        {loading ? "Buscando..." : `Buscar ${etiqueta} en Bejerman`}
+      </button>
+      {result && result.status !== "ok" && (
+        <div className="mt-1 text-xs text-amber-700">{result.detail || "No se pudo consultar Bejerman."}</div>
+      )}
+      {result?.status === "ok" && (
+        <div className="mt-1 space-y-1">
+          {candidatos.map((candidate) => (
+            <button
+              key={candidate.remitoNumber}
+              type="button"
+              className="block w-full rounded border border-sky-200 bg-sky-50 px-2 py-1 text-left text-xs hover:bg-sky-100"
+              onClick={() => { setErrorConfirmacion(""); setPendiente(candidate); }}
+            >
+              <span className="font-mono font-semibold">{candidate.remitoNumber}</span>
+              <span className="ml-2 text-gray-600">
+                {candidate.issueDate}
+                {nombreClienteDeCandidato(candidate) ? ` · ${nombreClienteDeCandidato(candidate)}` : ""}
+              </span>
+              {Number(candidate?.lineCount || 0) > 1 && (
+                <span className="ml-2 text-gray-500">{candidate.lineCount} renglones</span>
+              )}
+              <span className="ml-2 text-sky-800 underline">Ver y confirmar</span>
+            </button>
+          ))}
+          {!candidatos.length && (
+            <div className="text-xs text-gray-600">
+              {yaAsociados.length
+                ? `Ya asociado a esta serie: ${yaAsociados.map((item) => item.remitoNumber).join(", ")}`
+                : `Bejerman no tiene ${etiqueta} para este equipo desde su fecha de ingreso.`}
+            </div>
+          )}
+        </div>
+      )}
+      {pendiente && (
+        <ResponsiveModalOverlay align="center" onClick={cerrarConfirmacion}>
+          <ResponsiveModalPanel className="max-w-3xl" onClick={(event) => event.stopPropagation()}>
+            <div className="flex items-start justify-between gap-4 border-b px-4 py-3">
+              <div>
+                <h2 className="text-base font-semibold text-gray-900">Confirmar el remito {etiqueta}</h2>
+                <p className="text-xs text-gray-600">Revisá el comprobante en Bejerman antes de asociarlo al equipo.</p>
+              </div>
+              <button
+                type="button"
+                onClick={cerrarConfirmacion}
+                disabled={aplicando}
+                className="rounded p-1 text-gray-500 hover:bg-gray-100 hover:text-gray-900 disabled:opacity-50"
+                aria-label="Cerrar"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="space-y-3 px-4 py-3">
+              <DetalleRemitoBejerman candidate={pendiente} serial={result?.serial || serial} />
+              {cambios.length > 0 && (
+                <div className="rounded border border-sky-200 bg-sky-50 p-2">
+                  <div className="text-[11px] font-semibold uppercase text-sky-900">Se va a guardar en NEXORA</div>
+                  <ul className="mt-1 space-y-0.5 text-xs text-sky-950">
+                    {cambios.map((cambio) => (
+                      <li key={cambio.campo}>
+                        <span className="font-semibold">{cambio.campo}:</span>{" "}
+                        <span className="text-gray-600 line-through">{cambio.actual || "vacío"}</span>{" "}
+                        <span aria-hidden="true">→</span> <span>{cambio.nuevo || "vacío"}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {typeof resumenCambios === "function" && !cambios.length && (
+                <div className="text-xs text-gray-600">
+                  Este remito ya figura así en NEXORA: confirmar no cambia nada.
+                </div>
+              )}
+              {advertencia ? <div className="text-xs text-amber-700">{advertencia}</div> : null}
+              {errorConfirmacion ? <div className="text-xs text-red-700">{errorConfirmacion}</div> : null}
+            </div>
+            <div className="flex justify-end gap-2 border-t px-4 py-3">
+              <button
+                type="button"
+                className="rounded border px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                onClick={cerrarConfirmacion}
+                disabled={aplicando}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="rounded bg-sky-700 px-3 py-1.5 text-sm font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
+                onClick={confirmar}
+                disabled={aplicando}
+              >
+                {aplicando ? "Guardando..." : confirmLabel}
+              </button>
+            </div>
+          </ResponsiveModalPanel>
+        </ResponsiveModalOverlay>
+      )}
+    </div>
+  );
 }
 
 export default function PrincipalTab(props) {
@@ -104,6 +415,7 @@ export default function PrincipalTab(props) {
     ingressDocumentName: ingressDocumentNameProp,
     risBusy,
     onEmitRis,
+    onVerRis,
     onOpenReleaseModal,
     // savingUb,
     // saveUbicacion,
@@ -134,11 +446,12 @@ export default function PrincipalTab(props) {
     maxDateOnly,
   } = props;
 
-  const canUncheckAlquilado = isJefe(user);
+  const canUncheckAlquilado = can(user, PERMISSION_CODES.ACTION_INGRESO_UNCHECK_RENTAL);
   const isRegisteredRis = isRisRegistered(data);
   const risRemito = risRemitoFrom(data);
   const remitoSalidaBejerman = (data?.remito_salida_bejerman || "").toString().trim();
-  const remitoSalida = (data?.remito_salida || remitoSalidaBejerman || "").toString().trim();
+  const remitoSalidaAlquiler = data?.alquilado ? (data?.alquiler_remito || "").toString().trim() : "";
+  const remitoSalida = (data?.remito_salida || remitoSalidaAlquiler || remitoSalidaBejerman || "").toString().trim();
   const remitoSalidaFromBejerman = Boolean(remitoSalidaBejerman) && remitoSalidaBejerman === remitoSalida;
   const hasRisRemito = Boolean(risRemito);
   const hasRisError = String(data?.ris?.status || "").toLowerCase() === "failed"
@@ -148,6 +461,8 @@ export default function PrincipalTab(props) {
     () => getReleaseFlow(data, { canManageResolution: canManageReleaseResolution }),
     [data, canManageReleaseResolution],
   );
+  // Qué equipo hay que entregar cuando la resolución es un cambio.
+  const swapEsperado = getDeviceSwapState(data || {}, { canSwap: true }).deliveredLabel;
 
   // Derivados del catlogo (para filtros de equipo)
   const tiposDisponibles = useMemo(() => {
@@ -190,6 +505,8 @@ export default function PrincipalTab(props) {
     setSelTecnicoId(tecnicoId ?? null);
   }, [tecnicoId]);
   const [savingUb, setSavingUb] = useState(false);
+  const [ubConfirmOpen, setUbConfirmOpen] = useState(false);
+  const [ubNotice, setUbNotice] = useState(null);
   const [mailEnviado, setMailEnviado] = useState(false);
   const [mailFallo, setMailFallo] = useState(false);
   const [emailDebug, setEmailDebug] = useState(null);
@@ -244,19 +561,35 @@ export default function PrincipalTab(props) {
   const isOwnedByMgCustomer = isMgOwned(equipoOwnership);
   const mgHistorico = Boolean(hasMgCode(equipoOwnership) && mgVendido);
   const propiedadLabel = propiedadEquipoLabelOf(equipoOwnership);
-  const propiedadClass = isOwnedByMgCustomer
+  // El color sale de la etiqueta y no de `isOwnedByMgCustomer`: una devolución de demo es
+  // patrimonio nuestro sin ser un MG, y tiene que verse igual de propia que uno.
+  const propiedadClass = propiedadLabel === "MG BIO"
     ? "bg-emerald-100 text-emerald-800"
     : mgHistorico
       ? "bg-amber-100 text-amber-800"
     : "bg-gray-100 text-gray-700";
   const mgHistoricoHelp = "Equipo vendido: este MG queda solo como trazabilidad y ya no indica stock propio.";
   const isEntregadoOBaja = ["entregado", "baja"].includes(estadoLower) || isSaleTicketState(estadoLower);
-  const alquilerEditable = Boolean(canEditAlquiler && !mgVendido);
-  const alquilerBloqueadoPorEntrega = Boolean(
-    data?.alquilado
-    && String(data?.alquiler_remito || "").trim()
-    && (data?.fecha_entrega || estadoLower === "entregado")
-  );
+  // Cierre por venta: el equipo salió con un RT emitido por comercial, no con la orden de
+  // salida del taller. Por eso se puede registrar sin haber pasado por 'liberado'.
+  const [ventaSalida, setVentaSalida] = useState(false);
+  // La ruta es /ingresos/:id y ServiceSheet no se remonta al cambiar de OS: sin este reset el
+  // tilde se arrastraba a la OS siguiente y le abría el form de entrega en modo venta.
+  useEffect(() => {
+    setVentaSalida(false);
+  }, [data?.id]);
+  // Cerrar por venta es registrar una entrega: mismo permiso que "Editar entrega", que el
+  // bloque de abajo ya exige. Sin esto el técnico veía el checkbox y comía un 403.
+  const puedeCerrarPorVenta =
+    canEditEntrega &&
+    !data?.derivacion_activa &&
+    ["reparado", "controlado_sin_defecto", "no_se_repara", "liberado"].includes(estadoLower);
+  const registrandoVenta = Boolean(ventaSalida && puedeCerrarPorVenta);
+  const mostrarFormEntrega = estadoLower === "liberado" || isVentaPendienteEntrega || registrandoVenta;
+  // Un RTA acredita la salida física del equipo. Una vez asociado, la hoja queda en
+  // consulta: cambiar el alquiler o buscar otro comprobante podría deshacer trazabilidad.
+  const alquilerBloqueadoPorEntrega = Boolean(data?.alquilado && String(data?.alquiler_remito || "").trim());
+  const alquilerEditable = Boolean(canEditAlquiler && !mgVendido && !alquilerBloqueadoPorEntrega);
   const alquilerPuedeDestildarse = Boolean(
     !data?.alquilado || (canUncheckAlquilado && !alquilerBloqueadoPorEntrega)
   );
@@ -283,7 +616,6 @@ export default function PrincipalTab(props) {
   const etapaFlujo = useMemo(() => {
     if (isSaleTicketState(estadoLower)) return "Venta";
     if (["entregado", "alquilado", "baja"].includes(estadoLower)) return "Cierre";
-    if (estadoLower === "derivado") return "Derivación externa";
     if (["reparar", "controlado_sin_defecto", "no_se_repara", "reparado", "liberado"].includes(estadoLower)) return "Reparación / Salida";
     if (estadoLower === "presupuestado" || ["emitido", "presupuestado", "aprobado", "rechazado"].includes(presupuestoLower)) return "Presupuesto";
     if (estadoLower === "diagnosticado") return "Diagnóstico";
@@ -306,10 +638,12 @@ export default function PrincipalTab(props) {
   const fechasImportantes = [
     { label: "Creación", value: firstDateValue(fechasHitos.fecha_creacion, data?.fecha_creacion) },
     { label: "Ingreso", value: firstDateValue(fechasHitos.fecha_ingreso, resolveFechaIngreso(data)) },
-    { label: "Diagnóstico", value: fechasHitos.fecha_diagnosticado },
+    // "Servicio" era la fecha de diagnóstico con otro nombre: el backend ya la unifica en
+    // fecha_diagnosticado, acá queda el fallback para respuestas viejas del detalle.
+    { label: "Diagnóstico", value: firstDateValue(fechasHitos.fecha_diagnosticado, fechasHitos.fecha_servicio, data?.fecha_servicio) },
+    { label: "Presupuestado", value: fechasHitos.fecha_presupuestado },
     { label: "Reparación", value: fechasHitos.fecha_reparado },
     { label: "Liberación", value: fechasHitos.fecha_liberacion },
-    { label: "Servicio", value: firstDateValue(fechasHitos.fecha_servicio, data?.fecha_servicio) },
     { label: "Entrega", value: firstDateValue(fechasHitos.fecha_entrega, data?.fecha_entrega) },
     ...(data?.alquilado || fechaAlquiler ? [{ label: "Alquiler", value: fechaAlquiler }] : []),
     ...(data?.mg_inactivo_venta || fechaVentaMg ? [{ label: "Venta MG", value: fechaVentaMg }] : []),
@@ -360,6 +694,8 @@ export default function PrincipalTab(props) {
   const [rentalRemitoLoading, setRentalRemitoLoading] = useState(false);
   const [rentalRemitoError, setRentalRemitoError] = useState("");
   const [rentalActionBusy, setRentalActionBusy] = useState(false);
+  const [rentalPdfLoading, setRentalPdfLoading] = useState(false);
+  const equipoIdentificador = String(data?.numero_serie || data?.numero_interno || "").trim();
   const cargarEstadoAlquilerRemito = useCallback(async () => {
     if (!id) return;
     setRentalRemitoLoading(true);
@@ -402,6 +738,23 @@ export default function PrincipalTab(props) {
       setRentalActionBusy(false);
     }
   }, [id, rentalRemitoState, rentalActionBusy, refreshIngreso]);
+  const verRta = useCallback(async () => {
+    if (rentalPdfLoading) return;
+    const printWindow = window.open("", "_blank");
+    setRentalPdfLoading(true);
+    setRentalRemitoError("");
+    try {
+      const pdf = await getIngresoAlquilerRemitoPdfBlob(id);
+      if (!openPdfBlob(pdf, printWindow)) {
+        throw new Error("El navegador bloqueó la ventana del PDF. Habilite las ventanas emergentes e intente nuevamente.");
+      }
+    } catch (error) {
+      try { printWindow?.close(); } catch (_) {}
+      setRentalRemitoError(error?.data?.detail || error?.message || "No se pudo abrir el PDF del RTA.");
+    } finally {
+      setRentalPdfLoading(false);
+    }
+  }, [id, rentalPdfLoading]);
   const rentalRemitoStatusLabel = (() => {
     const status = rentalRemitoState?.status;
     if (rentalRemitoError) return "No disponible";
@@ -481,6 +834,53 @@ export default function PrincipalTab(props) {
     if (next === current) return;
     await patch({ [field]: next });
   }, [alquilerEditable, clientes, data?.alquiler_a, data?.alquiler_remito, normClient, patch]);
+
+  // Al elegir el RTA encontrado se completa también a quién salió: el comprobante ya lo
+  // dice y volver a tipearlo a mano es justo donde se perdía el cliente del alquiler.
+  // La fecha se pone sólo si estaba vacía, para no pisar una carga deliberada.
+  const camposAlquilerDesdeRemito = useCallback((candidato) => {
+    const remito = String(candidato?.remitoNumber || "").trim();
+    const nombreBejerman = String(candidato?.customer?.name || candidato?.customerName || "").trim();
+    const codigoBejerman = String(candidato?.customer?.code || candidato?.customerCode || "").trim();
+    const clienteCatalogo = (clientes || []).find((c) => (
+      (nombreBejerman && normClient(c?.razon_social) === normClient(nombreBejerman))
+      || (codigoBejerman && normClient(c?.cod_empresa) === normClient(codigoBejerman))
+    ));
+    const cliente = String(clienteCatalogo?.razon_social || nombreBejerman).trim();
+    const fecha = String(candidato?.issueDate || "").slice(0, 10);
+    const fields = {};
+    if (remito && remito !== String(data?.alquiler_remito || "").trim()) fields.alquiler_remito = remito;
+    if (cliente && cliente !== String(data?.alquiler_a || "").trim()) fields.alquiler_a = cliente;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(fecha) && !String(data?.alquiler_fecha || "").trim()) {
+      fields.alquiler_fecha = fecha;
+    }
+    return { fields, remito, cliente };
+  }, [clientes, data?.alquiler_a, data?.alquiler_fecha, data?.alquiler_remito, normClient]);
+
+  // Lo que va a quedar escrito, campo por campo: el operador confirma sobre esto, no sobre
+  // un numero suelto.
+  const resumenAlquilerDesdeRemito = useCallback((candidato) => {
+    const { fields } = camposAlquilerDesdeRemito(candidato);
+    const etiquetas = { alquiler_remito: "Remito", alquiler_a: "¿A quién?", alquiler_fecha: "Fecha" };
+    const actuales = {
+      alquiler_remito: String(data?.alquiler_remito || "").trim(),
+      alquiler_a: String(data?.alquiler_a || "").trim(),
+      alquiler_fecha: String(data?.alquiler_fecha || "").slice(0, 10),
+    };
+    return Object.keys(fields).map((campo) => ({
+      campo: etiquetas[campo] || campo,
+      actual: campo === "alquiler_fecha" && actuales[campo] ? formatDateOnlyHelper(actuales[campo]) : actuales[campo],
+      nuevo: campo === "alquiler_fecha" ? formatDateOnlyHelper(fields[campo]) : String(fields[campo] || ""),
+    }));
+  }, [camposAlquilerDesdeRemito, data?.alquiler_a, data?.alquiler_fecha, data?.alquiler_remito]);
+
+  const aplicarRemitoAlquilerEncontrado = useCallback(async (_numero, candidato) => {
+    if (!alquilerEditable) return;
+    const { fields, remito, cliente } = camposAlquilerDesdeRemito(candidato);
+    if (remito) setAlquilerRemitoInput(remito);
+    if (cliente) setAlquilerAInput(cliente);
+    if (Object.keys(fields).length) await patch(fields);
+  }, [alquilerEditable, camposAlquilerDesdeRemito, patch]);
 
   const blurOnEnter = useCallback((event) => {
     if (event.key !== "Enter") return;
@@ -564,16 +964,72 @@ export default function PrincipalTab(props) {
     }
   }
 
+  // Las variantes históricas de la estantería sólo deben aparecer una vez. El guion es
+  // una ubicación virtual para estados cerrados, no un destino físico seleccionable.
+  const ubicacionesSeleccionables = useMemo(() => {
+    const seen = new Set();
+    return (ubicaciones || []).filter((ubicacion) => {
+      const nombre = String(ubicacion?.nombre || "").trim();
+      const key = locationNameKey(canonicalLocationName(nombre));
+      if (!nombre || key === "-" || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [ubicaciones]);
+
+  const ubicacionDestino = ubicacionesSeleccionables.find((u) => Number(u?.id) === Number(_selUb));
+  const ubicacionDestinoNombre = ubicacionDestino?.nombre || "";
+  const ubicacionOrigenNombre = String(data?.ubicacion_nombre || "").trim();
+  const depositoOrigenBejerman = bejermanDepositForLocation(ubicacionOrigenNombre);
+  const depositoDestinoBejerman =
+    String(ubicacionDestino?.bejerman_deposit || "").trim() || bejermanDepositForLocation(ubicacionDestinoNombre);
+  const cambiaDepositoBejerman = Boolean(
+    depositoOrigenBejerman &&
+    depositoDestinoBejerman &&
+    depositoOrigenBejerman !== depositoDestinoBejerman
+  );
+  const ubicacionDestinoEsEstanteria = isRentalShelfLocationName(ubicacionDestinoNombre);
+
   async function saveUbicacion() {
     if (!canEditLocation || !ubDirty) return;
+    setUbNotice(null);
+    setUbConfirmOpen(true);
+  }
+
+  async function guardarUbicacion() {
     try {
       setSavingUb(true);
-      await patch({ ubicacion_id: _selUb });
+      const res = await patch({
+        ubicacion_id: _selUb,
+        confirm_bejerman_location_change: true,
+      });
+      const locationSync = res?.bejerman_location_sync;
+      const shelf = res?.rental_shelf;
+      if (locationSync?.queued) {
+        setUbNotice({
+          tone: "ok",
+          text: `Ubicación guardada. Se encoló el traslado de stock ${locationSync.source_deposit} → ${locationSync.target_deposit} en Bejerman.`,
+        });
+      } else if (shelf && !shelf.applies) {
+        setUbNotice({
+          tone: "warn",
+          text: `Ubicación guardada. El stock no se mueve a STL: ${shelf.reason || "el equipo no es del parque de alquiler."}`,
+        });
+      } else if (shelf && shelf.stock_queued) {
+        setUbNotice({ tone: "ok", text: "Ubicación guardada. Se pidió el pase del stock a STL en Bejerman." });
+      } else if (shelf) {
+        setUbNotice({
+          tone: "error",
+          text: `Ubicación guardada, pero no se pudo pedir el pase del stock a STL: ${shelf.stock_error || "error desconocido"}`,
+        });
+      }
       setErr("");
+      if (typeof refreshIngreso === "function") await refreshIngreso({ strong: 1 });
     } catch (e) {
       setErr(e?.message || "No se pudo actualizar la ubicación.");
     } finally {
       setSavingUb(false);
+      setUbConfirmOpen(false);
     }
   }
 
@@ -593,9 +1049,11 @@ export default function PrincipalTab(props) {
           model_id: data?.model_id ?? null,
         });
         if (typeof r?.within_365_days !== "boolean") {
-          setForm((f) => ({ ...f, garantia_fabrica: false }));
+          setFormBasics((s) => ({ ...(s || {}), garantia: false }));
           return;
         }
+        // Fecha estimada por remito: se deja como está y decide la persona.
+        if (r?.estimated === true) return;
         const enGarantia = r.within_365_days;
         setFormBasics((s) => ({ ...(s || {}), garantia: enGarantia }));
       } catch {
@@ -866,24 +1324,26 @@ export default function PrincipalTab(props) {
                   {data?.ris?.available && (
                     <span className="block text-xs text-gray-500">
                       {isRegisteredRis
-                        ? `Remito registrado: ${risRemito || data?.ris?.status || "pendiente"}`
-                        : `${ingressDocumentName}: ${data?.ris?.remito_number || data?.ris?.status || "pendiente"}`}
+                        ? "Remito registrado"
+                        : data?.ris?.remito_number
+                          ? risRemitoWithDocumentName(data.ris.remito_number, ingressDocumentName)
+                          : `${ingressDocumentName}: ${data?.ris?.status || "pendiente"}`}
                     </span>
                   )}
-                  {!isRegisteredRis && canShowRisAction && typeof onEmitRis === "function" && (
+                  {!isRegisteredRis && canShowRisAction && (typeof onEmitRis === "function" || typeof onVerRis === "function") && (
                     <button
                       type="button"
-                      onClick={onEmitRis}
+                      onClick={hasRisRemito ? (onVerRis || onEmitRis) : onEmitRis}
                       disabled={risBusy}
                       className="mt-1 inline-flex items-center gap-1 rounded border border-sky-200 px-2 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <Printer className="h-3.5 w-3.5" aria-hidden="true" />
                       {risBusy
                         ? `Preparando ${ingressDocumentName}...`
-                        : hasRisError
-                          ? `Reintentar ${ingressDocumentName}`
-                          : hasRisRemito
-                            ? `Ver ${ingressDocumentName}`
+                        : hasRisRemito
+                          ? `Ver ${ingressDocumentName}`
+                          : hasRisError
+                            ? `Reintentar ${ingressDocumentName}`
                             : `Emitir ${ingressDocumentName}`}
                     </button>
                   )}
@@ -896,10 +1356,24 @@ export default function PrincipalTab(props) {
                 {remitoSalidaFromBejerman && remitoSalida && (
                   <span className="block text-xs text-gray-500">RSS Bejerman</span>
                 )}
+                {remitoSalidaAlquiler && remitoSalida === remitoSalidaAlquiler && (
+                  <span className="block text-xs text-gray-500">RTA de alquiler</span>
+                )}
               </span>
             </Row>
             <Row label={"Faja de garantía"}>
-              <span>{data?.etiq_garantia_ok ? "OK" : "Abiertas"}</span>
+              {editBasics ? (
+                <select
+                  className="border rounded p-1 w-60"
+                  value={formBasics?.etiq_garantia_ok ? "ok" : "abiertas"}
+                  onChange={(e) => setFormBasics((s) => ({ ...(s || {}), etiq_garantia_ok: e.target.value === "ok" }))}
+                >
+                  <option value="ok">OK</option>
+                  <option value="abiertas">Abiertas</option>
+                </select>
+              ) : (
+                <span>{data?.etiq_garantia_ok ? "OK" : "Abiertas"}</span>
+              )}
             </Row>
           </div>
           {/* Notas */}
@@ -970,6 +1444,17 @@ export default function PrincipalTab(props) {
             <Row label="Estado"><StatusChip value={data?.estado} title="Estado del equipo" /></Row>
             <Row label="Presupuesto"><StatusChip value={data?.presupuesto_estado} title={presupuestoLabel} /></Row>
             <Row label="Resolución">{data.resolucion ? resolutionLabel(data.resolucion) : "-"}</Row>
+            <Row label="Derivado">
+              {data?.derivacion_activa ? (
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <DerivadoBadge row={data} />
+                  <span>
+                    {data?.derivacion_proveedor || "Proveedor sin identificar"}
+                    {data?.derivacion_fecha ? ` · desde ${formatDateOnlyHelper(data.derivacion_fecha)}` : ""}
+                  </span>
+                </span>
+              ) : "No"}
+            </Row>
           </div>
           <div className="mt-3 border-t pt-3">
             <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-500">Fechas importantes</div>
@@ -1107,10 +1592,10 @@ export default function PrincipalTab(props) {
                   </>
                 ) : (
                   <div className="text-sm text-gray-500">
-                    {mailEnviado && (<div className="text-xs text-emerald-700">Se envió el mail</div>)}
+                    {mailEnviado && (<div className="text-xs text-emerald-700">Se avisó a jefatura</div>)}
                     {!mailEnviado && mailFallo && (
                       <div>
-                        <div className="text-xs text-amber-700">La solicitud quedó registrada. No se pudo enviar el aviso por email.</div>
+                        <div className="text-xs text-amber-700">La solicitud quedó registrada, pero no se pudo avisar a jefatura.</div>
                         {emailDebug && (
                           <div className="mt-1 text-[11px] text-gray-600">
                             <div>Destino: {(emailDebug.recipients || []).join(", ") || "-"}</div>
@@ -1143,8 +1628,11 @@ export default function PrincipalTab(props) {
                                 if (r && r.ok) {
                                   setSolicitudAsignacionEnviada(true);
                                 }
-                                setMailEnviado(!!(r && r.email_sent));
-                                if (r && r.ok && !r.already_pending && r.email_sent === false) {
+                                // La campana y el push también son aviso: jefatura puede tener el
+                                // Mail apagado y eso no es una falla.
+                                const avisado = Boolean(r && (r.email_sent || Number(r.notified || 0) > 0));
+                                setMailEnviado(avisado);
+                                if (r && r.ok && !r.already_pending && !avisado) {
                                   setMailFallo(true);
                                 }
                                 setEmailDebug(r && r.email_debug ? r.email_debug : null);
@@ -1184,11 +1672,16 @@ export default function PrincipalTab(props) {
                       <option value="" disabled>
                         Seleccione la ubicación.
                       </option>
-                      {ubicaciones.map((u) => (
-                        <option key={u.id} value={String(u.id)}>
-                          {u.nombre}
-                        </option>
-                      ))}
+                    {!ubicacionesSeleccionables.some((u) => String(u.id) === String(ubicacionId)) && ubicacionId && (
+                      <option value={String(ubicacionId)} disabled>
+                        {data?.ubicacion_nombre ? locationDisplayName(data.ubicacion_nombre) : "Sin ubicación"}
+                      </option>
+                    )}
+                    {ubicacionesSeleccionables.map((u) => (
+                      <option key={u.id} value={String(u.id)}>
+                          {u.label || locationDisplayName(u.nombre)}
+                      </option>
+                    ))}
                     </select>
                     <button
                       className="bg-blue-600 text-white px-3 py-2 rounded disabled:opacity-60"
@@ -1200,7 +1693,22 @@ export default function PrincipalTab(props) {
                       {savingUb ? "Guardando..." : "Guardar"}
                     </button>
                   </div>
-                  <div className="text-xs text-gray-500">La ubicación puede modificarse desde aquí.</div>
+                  <div className="text-xs text-gray-500">
+                    Al confirmar un cambio entre ubicaciones físicas, se solicita el traslado de stock correspondiente en Bejerman.
+                  </div>
+                  {ubNotice && (
+                    <div
+                      className={`mt-2 rounded border p-2 text-xs ${
+                        ubNotice.tone === "ok"
+                          ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+                          : ubNotice.tone === "warn"
+                            ? "border-amber-300 bg-amber-50 text-amber-900"
+                            : "border-red-300 bg-red-50 text-red-900"
+                      }`}
+                    >
+                      {ubNotice.text}
+                    </div>
+                  )}
                 </>
               ) : (
                 <div>{data?.ubicacion_nombre || "-"}</div>
@@ -1263,16 +1771,57 @@ export default function PrincipalTab(props) {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
         <div className="border rounded p-4">
         <h2 className="font-semibold mb-2">Entrega</h2>
-        {data.estado === "liberado" || isVentaPendienteEntrega ? (
+        {data?.derivacion_activa && (
+          <div className="mb-3 rounded border border-cyan-200 bg-cyan-50 p-2 text-sm text-cyan-900">
+            El equipo sigue derivado. Marcá la derivación como devuelta antes de entregarlo.
+          </div>
+        )}
+        {puedeCerrarPorVenta && !isVentaPendienteEntrega && (
+          <label className="mb-3 flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="mt-1"
+              checked={ventaSalida}
+              onChange={(e) => setVentaSalida(e.target.checked)}
+            />
+            <span>
+              <span className="font-medium">El equipo salió vendido (RT, o RTN si fue un aporte)</span>
+              <span className="block text-xs text-gray-600">
+                La OS cierra como “Vendido entregado”. El RT o el RTN ya movieron el stock en
+                Bejerman, así que NEXORA no genera ningún movimiento de depósito.
+              </span>
+            </span>
+          </label>
+        )}
+        {mostrarFormEntrega ? (
           <>
             <div className="grid grid-cols-1 gap-3">
-                <Row label="Remito salida (requerido)">{
+                <Row label={registrandoVenta ? "Remito de venta RT o RTN (requerido)" : "Remito salida (requerido)"}>{
 
-                <input
-                  className="border rounded p-2 w-full"
-                  value={entrega.remito_salida}
-                  onChange={(e) => setEntrega({ ...entrega, remito_salida: e.target.value })}
-                />
+                <div>
+                  <input
+                    className="border rounded p-2 w-full"
+                    value={entrega.remito_salida}
+                    onChange={(e) => setEntrega({ ...entrega, remito_salida: e.target.value })}
+                  />
+                  <BuscadorRemitoBejerman
+                    flow={registrandoVenta ? "sale" : "service_release"}
+                    ingresoId={id}
+                    serial={equipoIdentificador}
+                    onPick={(numero) => setEntrega((current) => ({ ...current, remito_salida: numero }))}
+                    resumenCambios={(candidato) => {
+                      const actual = String(entrega?.remito_salida || "").trim();
+                      const nuevo = String(candidato?.remitoNumber || "").trim();
+                      return actual === nuevo ? [] : [{ campo: "Remito salida", actual, nuevo }];
+                    }}
+                    confirmLabel="Usar este remito"
+                    advertencia={
+                      registrandoVenta
+                        ? "Se completa el campo; la venta se registra con el botón de abajo."
+                        : "Se completa el campo; la entrega se registra con el botón de abajo."
+                    }
+                  />
+                </div>
                 }
                 </Row>
               <Row label="Factura (opcional)">{
@@ -1292,34 +1841,55 @@ export default function PrincipalTab(props) {
                   max={maxDateOnly}
                 />
               }</Row>
-              {String(data?.resolucion || "") === "cambio" && (
+              {/* Sólo cuando hay un equipo que entregar: en una parte de pago sin permuta
+                  no sale nada, y pedir una serie trababa la entrega sin nada que verificar. */}
+              {String(data?.resolucion || "") === "cambio" && swapEsperado && (
                 <div>
-                  <label className="text-sm">Verificar serie (Cambio)</label>
+                  <label className="text-sm">
+                    Verificar serie (Cambio)
+                    {swapEsperado ? (
+                      <span className="ml-1 font-medium">- se entrega {swapEsperado}</span>
+                    ) : null}
+                  </label>
                   <input
                     className="border rounded p-2 w-full"
                     value={entrega.serial_confirm || ""}
                     onChange={(e) => setEntrega({ ...entrega, serial_confirm: e.target.value })}
-                    placeholder="Ingrese la serie nueva para confirmar"
+                    placeholder="Ingrese la serie del equipo que se entrega"
                   />
                 </div>
               )}
             </div>
             <div className="mt-3">
               <button
-                className="bg-green-600 text-white px-4 py-2 rounded"
+                className="bg-green-600 text-white px-4 py-2 rounded disabled:opacity-60"
+                disabled={Boolean(data?.derivacion_activa || savingEntrega)}
                 onClick={async () => {
                   try {
                     if (!entrega.remito_salida.trim()) {
                       setErr("El remito es requerido para entregar.");
                       return;
                     }
-                    if (String(data?.resolucion || "") === "cambio") {
-                      if (!String(entrega?.serial_confirm || "").trim()) {
+                    // Una venta sale con RT, o con RTN si fue un aporte (los RTN no se facturan).
+                    // El backend exige lo mismo; se avisa acá antes de mandar un RSS como venta.
+                    if (registrandoVenta && !/^\s*RTN?\b/i.test(entrega.remito_salida)) {
+                      setErr("Para cerrar por venta el remito tiene que ser un RT o un RTN.");
+                      return;
+                    }
+                    if (String(data?.resolucion || "") === "cambio" && swapEsperado) {
+                      const confirmado = String(entrega?.serial_confirm || "").trim();
+                      if (!confirmado) {
                         setErr("Debe verificar la Serie (Cambio) antes de entregar.");
                         return;
                       }
+                      // Se avisa acá para no mandar al mostrador a leer un 409 del backend.
+                      if (swapEsperado && !swapConfirmMatches(confirmado, swapEsperado)) {
+                        setErr(`La serie no coincide con el equipo del cambio (${swapEsperado}).`);
+                        return;
+                      }
                     }
-                    await postEntregarIngreso(id, entrega);
+                    // La marca de venta viaja explícita: un RTN solo también es una entrega en alquiler.
+                    await postEntregarIngreso(id, registrandoVenta ? { ...entrega, venta: true } : entrega);
                     await refreshIngreso();
                                 setMailEnviado(true);
                   } catch (e) {
@@ -1327,7 +1897,7 @@ export default function PrincipalTab(props) {
                   }
                 }}
               >
-                {isVentaPendienteEntrega ? "Marcar venta entregada" : "Marcar ENTREGADO"}
+                {isVentaPendienteEntrega || registrandoVenta ? "Marcar venta entregada" : "Marcar ENTREGADO"}
               </button>
             </div>
           </>
@@ -1349,7 +1919,7 @@ export default function PrincipalTab(props) {
                 </div>
               </div>
             )}
-            {canEditEntrega && !editEntrega && (
+            {canEditEntrega && !data?.derivacion_activa && !editEntrega && (
               <div className="mt-3">
                 <button className="px-3 py-2 border rounded" type="button" onClick={() => setEditEntrega(true)}>
                   Editar entrega
@@ -1389,7 +1959,7 @@ export default function PrincipalTab(props) {
                 <div className="mt-3 flex gap-2">
                   <button
                     className="bg-blue-600 text-white px-4 py-2 rounded disabled:opacity-60"
-                    disabled={savingEntrega}
+                    disabled={savingEntrega || data?.derivacion_activa}
                     type="button"
                     onClick={async () => {
                       try {
@@ -1439,7 +2009,7 @@ export default function PrincipalTab(props) {
         <h2 className="font-semibold mb-2">Alquiler</h2>
         {alquilerBloqueadoPorEntrega && (
           <div className="text-xs text-amber-700 mb-2">
-            No se puede destildar: el equipo ya fue entregado con remito de alquiler.
+            Equipo entregado con RTA: el alquiler y su remito quedan sólo para consulta.
           </div>
         )}
         <Row label="¿Se alquiló?">
@@ -1495,14 +2065,35 @@ export default function PrincipalTab(props) {
           </div>
         </Row>
         <Row label="Remito">
-          <input
-            className="border rounded p-1 w-60"
-            value={alquilerRemitoInput}
-            onChange={(e) => { if (alquilerEditable) setAlquilerRemitoInput(e.target.value); }}
-            onBlur={() => commitAlquilerText("alquiler_remito", alquilerRemitoInput)}
-            onKeyDown={blurOnEnter}
-            disabled={!alquilerEditable}
-          />
+          <div className="w-full">
+            <input
+              className="border rounded p-1 w-60"
+              value={alquilerRemitoInput}
+              onChange={(e) => { if (alquilerEditable) setAlquilerRemitoInput(e.target.value); }}
+              onBlur={() => commitAlquilerText("alquiler_remito", alquilerRemitoInput)}
+              onKeyDown={blurOnEnter}
+              disabled={!alquilerEditable}
+            />
+            {alquilerBloqueadoPorEntrega ? (
+              <button
+                type="button"
+                className="mt-1 rounded border border-sky-300 px-2 py-1 text-xs text-sky-900 hover:bg-sky-50 disabled:opacity-60"
+                onClick={verRta}
+                disabled={rentalPdfLoading}
+              >
+                {rentalPdfLoading ? "Abriendo PDF..." : "Ver RTA"}
+              </button>
+            ) : alquilerEditable && (
+              <BuscadorRemitoBejerman
+                flow="rental"
+                ingresoId={id}
+                serial={equipoIdentificador}
+                onPick={aplicarRemitoAlquilerEncontrado}
+                resumenCambios={resumenAlquilerDesdeRemito}
+                advertencia="Al confirmar, el equipo queda asociado a este remito de alquiler."
+              />
+            )}
+          </div>
         </Row>
         <Row label="Fecha">
           <input
@@ -1626,6 +2217,73 @@ export default function PrincipalTab(props) {
         )}
       </div>
       </div>
+      {ubConfirmOpen && (
+        <ResponsiveModalOverlay align="center" onClick={() => (savingUb ? null : setUbConfirmOpen(false))}>
+          <ResponsiveModalPanel className="max-w-lg" onClick={(event) => event.stopPropagation()}>
+            <div className="border-b px-4 py-3">
+              <h2 className="text-base font-semibold text-gray-900">Confirmar cambio de ubicación</h2>
+              <p className="text-xs text-gray-600">
+                {locationDisplayName(ubicacionOrigenNombre) || "Sin ubicación"} → {locationDisplayName(ubicacionDestinoNombre)}
+              </p>
+            </div>
+            <div className="space-y-3 px-4 py-3 text-sm text-gray-700">
+              {cambiaDepositoBejerman ? (
+                <>
+                  <p>
+                    Además de actualizar NEXORA, se encolará una transferencia de stock en Bejerman de{" "}
+                    <span className="font-semibold">{depositoOrigenBejerman}</span> a{" "}
+                    <span className="font-semibold">{depositoDestinoBejerman}</span>.
+                  </p>
+                  <p className="text-xs text-gray-600">
+                    El movimiento se emite y verifica por la cola de sincronización. Si Bejerman no encuentra stock en el
+                    depósito de origen, queda bloqueado sin crear stock en el destino.
+                  </p>
+                </>
+              ) : (
+                <div className="rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
+                  Esta combinación no tiene dos depósitos físicos distintos asociados. Se actualizará sólo la ubicación de
+                  NEXORA; no se emitirá un movimiento en Bejerman.
+                </div>
+              )}
+              {ubicacionDestinoEsEstanteria && (
+                <div className="rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
+                  {isMgOwned(data)
+                    ? "La estantería de alquiler requiere tanto esta ubicación como stock en STL."
+                    : "Si el equipo no pertenece al parque de alquiler, NEXORA guarda la ubicación pero no solicita el pase a STL."}
+                </div>
+              )}
+              {isSepidLocationName(ubicacionDestinoNombre) && (
+                <div className="rounded border border-sky-300 bg-sky-50 p-2 text-xs text-sky-900">
+                  Sepid (VAL) es el depósito de los equipos propios disponibles para venta, incluidos los tomados como parte
+                  de pago que no llevan número MG.
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2 border-t px-4 py-3">
+              <button
+                type="button"
+                className="rounded border px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                onClick={() => setUbConfirmOpen(false)}
+                disabled={savingUb}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="rounded bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                onClick={guardarUbicacion}
+                disabled={savingUb}
+              >
+                {savingUb
+                  ? "Guardando..."
+                  : cambiaDepositoBejerman
+                    ? "Confirmar y solicitar traslado"
+                    : "Confirmar ubicación"}
+              </button>
+            </div>
+          </ResponsiveModalPanel>
+        </ResponsiveModalOverlay>
+      )}
     </>
   );
 }

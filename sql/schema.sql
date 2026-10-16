@@ -1,7 +1,15 @@
-﻿-- schema/postgres.sql
+-- schema/postgres.sql
 -- Esquema consolidado para PostgreSQL (12+)
 -- Unifica DDL, índices, vistas y triggers necesarios para la app.
 -- Objetivo: base prolija y mínima sin parches adicionales.
+-- Permisos individuales y último acceso: prepare_production_schema ejecuta
+-- apply_user_permissions_schema y apply_users_admin_schema también al actualizar.
+-- Las definiciones de users y user_permission_overrides de este archivo son
+-- la referencia para instalaciones nuevas y deben conservar paridad con ambos apply.
+-- Configuración externa Bejerman (08/09/2026): copia NS x cliente SEP -> SEPP.
+-- Aplicación: python scripts/apply_ns_cliente_sepp.py --apply.
+-- SQL: sql/ops/copy_ns_cliente_sep_sepp_20260908.sql. Sólo datos de configuración
+-- en manager; no agrega ni cambia objetos del esquema PostgreSQL o SQL Server.
 
 SET TIME ZONE 'America/Argentina/Buenos_Aires';
 CREATE EXTENSION IF NOT EXISTS citext;
@@ -11,6 +19,8 @@ CREATE EXTENSION IF NOT EXISTS citext;
 -- =============================
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'ticket_state') THEN
+    -- `derivado` se conserva sólo por compatibilidad con el historial. Las nuevas
+    -- operaciones representan la condición de derivado en `equipos_derivados`.
     CREATE TYPE ticket_state AS ENUM (
       'ingresado','diagnosticado','presupuestado','reparar','controlado_sin_defecto','no_se_repara','reparado','entregado','baja','derivado','liberado','alquilado','vendido_pendiente_entrega','vendido_entregado'
     );
@@ -24,7 +34,7 @@ DO $$ BEGIN
     CREATE TYPE disposicion_type AS ENUM ('normal','para_repuesto');
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'quote_estado') THEN
-    CREATE TYPE quote_estado AS ENUM ('pendiente','emitido','aprobado','rechazado','presupuestado','no_aplica');
+    CREATE TYPE quote_estado AS ENUM ('pendiente','emitido','aprobado','rechazado','presupuestado','no_aplica','anulado');
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'quote_item_tipo') THEN
     CREATE TYPE quote_item_tipo AS ENUM ('repuesto','mano_obra','servicio');
@@ -45,6 +55,15 @@ DO $$ BEGIN
     CREATE TYPE preventivo_item_state AS ENUM ('pendiente','ok','retirado','no_controlado');
   END IF;
 END $$;
+
+-- 2026-09-09: corrección externa de datos, sin DDL de PostgreSQL ni del ERP.
+-- SBDASEP.SegDetV: sólo sdvstp_Partida en los renglones 111088, 110836 y 110843.
+-- Aplicación y reversión guardadas: scripts/apply_ns_historicos_20260909.py.
+-- Respaldo: docs/reportes/ns_historico_cinco_casos_antes_20260909.json.
+-- Aclaración posterior del usuario: NATIVA usa MZJ2P, no MZJP.
+-- Segunda etapa: scripts/apply_ns_nativa_prefijo_20260909.py; modifica sólo
+-- partidas comerciales 46171, 110836, 85357, 110843, 47953 y 95207.
+-- Respaldo: docs/reportes/ns_historico_nativa_prefijo_antes_20260909.json.
 
 -- Agregar motivo de revisión técnica en bases ya existentes.
 DO $$
@@ -100,6 +119,22 @@ BEGIN
          AND e.enumlabel = 'vendido_entregado'
     ) THEN
       ALTER TYPE ticket_state ADD VALUE 'vendido_entregado' AFTER 'vendido_pendiente_entrega';
+    END IF;
+  END IF;
+END $$;
+
+-- Presupuesto anulado: la versión anulada queda como histórica y se genera una versión nueva.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'quote_estado') THEN
+    IF NOT EXISTS (
+      SELECT 1
+        FROM pg_type t
+        JOIN pg_enum e ON e.enumtypid = t.oid
+       WHERE t.typname = 'quote_estado'
+         AND e.enumlabel = 'anulado'
+    ) THEN
+      ALTER TYPE quote_estado ADD VALUE 'anulado';
     END IF;
   END IF;
 END $$;
@@ -323,8 +358,59 @@ INSERT INTO locations(nombre) VALUES
   ('Taller'),
   ('Sarmiento'),
   ('Estantería de Alquiler'),
+  ('Sepid'),
   ('-')
 ON CONFLICT DO NOTHING;
+
+-- Consolidación de aliases históricos de ubicaciones (ej. Depósito SEPID -> Sepid)
+DO $$
+DECLARE
+  v_id_sepid INTEGER;
+  r RECORD;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM locations WHERE nombre = 'Sepid') THEN
+    SELECT id INTO v_id_sepid
+      FROM locations
+     WHERE LOWER(TRIM(nombre)) IN (
+       'deposito sepid', 'depósito sepid', 'deposito sepid s.a.', 'depósito sepid s.a.',
+       'deposito sepid sa', 'depósito sepid sa', 'sepid s.a.', 'sepid sa',
+       'deposito sepid (val)', 'depósito sepid (val)', 'deposito sepid val', 'depósito sepid val',
+       'sepid (val)', 'sepid val',
+       'deposito central', 'depósito central', 'deposito central sepid', 'depósito central sepid',
+       'valdenegro', 'deposito valdenegro', 'depósito valdenegro', 'valdenegro 4578'
+     )
+     ORDER BY id
+     LIMIT 1;
+
+    IF v_id_sepid IS NOT NULL THEN
+      UPDATE locations SET nombre = 'Sepid' WHERE id = v_id_sepid;
+    ELSE
+      INSERT INTO locations(nombre) VALUES ('Sepid') ON CONFLICT (nombre) DO NOTHING;
+    END IF;
+  END IF;
+
+  SELECT id INTO v_id_sepid FROM locations WHERE nombre = 'Sepid' LIMIT 1;
+
+  IF v_id_sepid IS NOT NULL THEN
+    FOR r IN
+      SELECT id, nombre
+        FROM locations
+       WHERE id <> v_id_sepid
+         AND LOWER(TRIM(nombre)) IN (
+           'deposito sepid', 'depósito sepid', 'deposito sepid s.a.', 'depósito sepid s.a.',
+           'deposito sepid sa', 'depósito sepid sa', 'sepid s.a.', 'sepid sa',
+           'deposito sepid (val)', 'depósito sepid (val)', 'deposito sepid val', 'depósito sepid val',
+           'sepid (val)', 'sepid val',
+           'deposito central', 'depósito central', 'deposito central sepid', 'depósito central sepid',
+           'valdenegro', 'deposito valdenegro', 'depósito valdenegro', 'valdenegro 4578'
+         )
+    LOOP
+      UPDATE ingresos SET ubicacion_id = v_id_sepid WHERE ubicacion_id = r.id;
+      UPDATE devices SET ubicacion_id = v_id_sepid WHERE ubicacion_id = r.id;
+      DELETE FROM locations WHERE id = r.id;
+    END LOOP;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS customers (
   id            INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -409,12 +495,22 @@ CREATE TABLE IF NOT EXISTS devices (
 );
 
 -- índices funcionales y unicidad (normalizados)
--- Unicidad por número de serie normalizado (UPPER, sin espacios ni guiones)
-CREATE UNIQUE INDEX IF NOT EXISTS uq_devices_ns_norm
-  ON devices ((UPPER(REPLACE(REPLACE(numero_serie, ' ', ''), '-', ''))))
+-- Unicidad por número de serie normalizado (UPPER, sin espacios ni guiones) + tipo de equipo.
+-- El tipo entra en la clave porque hay equipos distintos que comparten la serie del equipo
+-- principal: el calentador humidificador no trae serie propia y se carga con la del CPAP.
+-- Ver apply_devices_ns_tipo_unique_schema (y su par apply_models_tipo_equipo_unique_schema).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_devices_ns_tipo_norm
+  ON devices (
+    (UPPER(REPLACE(REPLACE(numero_serie, ' ', ''), '-', ''))),
+    (LOWER(COALESCE(TRIM(tipo_equipo), '')))
+  )
   WHERE NULLIF(TRIM(numero_serie), '') IS NOT NULL;
 
 -- Unicidad por número interno normalizado a 'XX ####' (MG|NM|NV|CE)
+-- OJO: esta expresión distingue mayúsculas (la regex corre antes del UPPER) y LPAD('\2',4,'0')
+-- rellena la cadena literal «\2», no los dígitos: 'mg 7359' y 'MG 7359' dan claves distintas. Con
+-- el trigger trg_devices_normalize_numero_interno (abajo) los valores guardados ya son canónicos;
+-- el índice se rehace con la clave de service/mg_codes.py cuando se unifiquen los MG duplicados.
 DO $$
 BEGIN
   BEGIN
@@ -430,6 +526,51 @@ BEGIN
       WHERE numero_interno ~* '^(MG|NM|NV|CE)\s*\d{1,4}$';
   END;
 END $$;
+
+-- Regla del 14/10/2026: el número interno no distingue mayúsculas. Cualquier escritura de
+-- devices.numero_interno se guarda canónica: 'mg 7359', 'MG7359' y 'MG 007359' -> 'MG 7359';
+-- 'MG 42' -> 'MG 0042'. Lo que no es código numérico ('mg sm-004') sólo sube el prefijo. Los
+-- espacios duros (NBSP) cuentan como espacio. Misma regla que service/mg_codes.py
+-- (normalize_mg_input / NORMALIZE_NUMERO_INTERNO_FUNCTION_SQL); la aplica
+-- apply_devices_numero_interno_schema, que además normaliza lo ya guardado.
+CREATE OR REPLACE FUNCTION public.normalize_numero_interno(valor text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  limpio text;
+  partes text[];
+BEGIN
+  IF valor IS NULL THEN
+    RETURN NULL;
+  END IF;
+  limpio := regexp_replace(translate(valor, chr(160) || chr(8199) || chr(8239), '   '), '^\s+|\s+$', '', 'g');
+  partes := regexp_match(UPPER(limpio), '^(MG|NM|NV|CE)\s*0*(\d{1,6})$');
+  IF partes IS NOT NULL THEN
+    RETURN partes[1] || ' ' || CASE WHEN length(partes[2]) < 4 THEN lpad(partes[2], 4, '0') ELSE partes[2] END;
+  END IF;
+  IF UPPER(limpio) ~ '^(MG|NM|NV|CE)' THEN
+    RETURN UPPER(left(limpio, 2)) || substr(limpio, 3);
+  END IF;
+  RETURN valor;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.normalize_device_numero_interno()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  NEW.numero_interno := public.normalize_numero_interno(NEW.numero_interno);
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_devices_normalize_numero_interno ON devices;
+CREATE TRIGGER trg_devices_normalize_numero_interno
+BEFORE INSERT OR UPDATE OF numero_interno ON devices
+FOR EACH ROW EXECUTE FUNCTION public.normalize_device_numero_interno();
 
 CREATE TABLE IF NOT EXISTS ingresos (
   id                   INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -471,6 +612,9 @@ CREATE TABLE IF NOT EXISTS ingresos (
   propietario_doc      TEXT,
   descripcion_problema  TEXT,
   trabajos_realizados   TEXT,
+  -- Snapshot de texto de la serie entregada en un cambio de equipo. La relación real
+  -- es `device_cambio_id`; esta columna se mantiene sincronizada porque el PDF, la
+  -- verificación de entrega y los cambios históricos (anteriores a la FK) la leen.
   serial_cambio         TEXT,
   resolucion           TEXT NULL
 );
@@ -479,6 +623,34 @@ ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS presupuesto_rechazado_cobro_neto N
 ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS presupuesto_rechazado_quote_id INTEGER;
 ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS empresa_bejerman TEXT NOT NULL DEFAULT 'SEPID';
 ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS empresa_facturar TEXT NOT NULL DEFAULT 'SEPID';
+
+-- Cambio de equipo (permuta / parte de pago): el cliente trae un equipo, se le entrega
+-- otro y el suyo queda para SEPID. `device_id` sigue siendo el equipo que INGRESÓ;
+-- `device_cambio_id` es el que SALIÓ. Ver apply_device_swap_schema.
+ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS device_cambio_id INTEGER NULL REFERENCES devices(id) ON DELETE SET NULL;
+ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cambio_destino_viejo TEXT NULL;
+ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cambio_fecha TIMESTAMPTZ NULL;
+ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cambio_registrado_por INTEGER NULL REFERENCES users(id) ON DELETE SET NULL;
+-- Parte de pago sin permuta: tomamos el equipo y no entregamos ninguno. Va acá y no sólo
+-- en el comando porque `_has_device_swap_schema()` exige las dos columnas: si falta, el
+-- circuito del cambio queda apagado y la entrega deja de verificar la serie.
+ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cambio_sin_entrega BOOLEAN NOT NULL DEFAULT FALSE;
+-- El cliente que tenía el equipo antes de que pasara a ser nuestro. Los papeles de la OS
+-- resuelven el cliente por `devices.customer_id`, y al tomar el equipo en parte de pago ese
+-- campo pasa a MG BIO: sin este snapshot, la orden de salida que firma el cliente salía a
+-- nombre de MG BIO. Lo escriben el cambio de equipo y la conversión manual a propio.
+ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cliente_original_id INTEGER NULL REFERENCES customers(id) ON DELETE SET NULL;
+-- El destino dice qué se hace con el equipo que queda: 'pendiente' no define nada y los
+-- otros tres son razones por las que pasa a propiedad de SEPID ('venta' lo manda al
+-- depósito VAL, 'desguace' a DES). Se recrea siempre: agregar un destino cambia la lista
+-- y un IF NOT EXISTS dejaría la constraint vieja rechazando el valor nuevo.
+ALTER TABLE ingresos DROP CONSTRAINT IF EXISTS chk_ingresos_cambio_destino_viejo;
+ALTER TABLE ingresos
+  ADD CONSTRAINT chk_ingresos_cambio_destino_viejo
+  CHECK (cambio_destino_viejo IS NULL
+         OR cambio_destino_viejo IN ('pendiente','mg','venta','desguace'));
+CREATE INDEX IF NOT EXISTS idx_ingresos_device_cambio ON ingresos(device_cambio_id)
+  WHERE device_cambio_id IS NOT NULL;
 
 -- Compat de schema para bases legacy (evita parches manuales fase 1/2)
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS numero_interno TEXT;
@@ -714,6 +886,55 @@ BEGIN
   END IF;
 END $$;
 
+DO $$
+DECLARE
+  v_id_sepid INTEGER;
+  r RECORD;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM locations WHERE nombre = 'Sepid') THEN
+    SELECT id INTO v_id_sepid
+      FROM locations
+     WHERE LOWER(TRIM(nombre)) IN (
+       'deposito sepid', 'depósito sepid', 'deposito sepid s.a.', 'depósito sepid s.a.',
+       'deposito sepid sa', 'depósito sepid sa', 'sepid s.a.', 'sepid sa',
+       'deposito sepid (val)', 'depósito sepid (val)', 'deposito sepid val', 'depósito sepid val',
+       'sepid (val)', 'sepid val',
+       'deposito central', 'depósito central', 'deposito central sepid', 'depósito central sepid',
+       'valdenegro', 'deposito valdenegro', 'depósito valdenegro', 'valdenegro 4578'
+     )
+     ORDER BY id
+     LIMIT 1;
+
+    IF v_id_sepid IS NOT NULL THEN
+      UPDATE locations SET nombre = 'Sepid' WHERE id = v_id_sepid;
+    ELSE
+      INSERT INTO locations(nombre) VALUES ('Sepid') ON CONFLICT (nombre) DO NOTHING;
+    END IF;
+  END IF;
+
+  SELECT id INTO v_id_sepid FROM locations WHERE nombre = 'Sepid' LIMIT 1;
+
+  IF v_id_sepid IS NOT NULL THEN
+    FOR r IN
+      SELECT id, nombre
+        FROM locations
+       WHERE id <> v_id_sepid
+         AND LOWER(TRIM(nombre)) IN (
+           'deposito sepid', 'depósito sepid', 'deposito sepid s.a.', 'depósito sepid s.a.',
+           'deposito sepid sa', 'depósito sepid sa', 'sepid s.a.', 'sepid sa',
+           'deposito sepid (val)', 'depósito sepid (val)', 'deposito sepid val', 'depósito sepid val',
+           'sepid (val)', 'sepid val',
+           'deposito central', 'depósito central', 'deposito central sepid', 'depósito central sepid',
+           'valdenegro', 'deposito valdenegro', 'depósito valdenegro', 'valdenegro 4578'
+         )
+    LOOP
+      UPDATE ingresos SET ubicacion_id = v_id_sepid WHERE ubicacion_id = r.id;
+      UPDATE devices SET ubicacion_id = v_id_sepid WHERE ubicacion_id = r.id;
+      DELETE FROM locations WHERE id = r.id;
+    END LOOP;
+  END IF;
+END $$;
+
 -- Reglas de garantía (excepciones administrables) - Parte 2 editará, Parte 1 solo lectura
 CREATE TABLE IF NOT EXISTS warranty_rules (
   id            INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -919,10 +1140,39 @@ CREATE TABLE IF NOT EXISTS ingreso_events (
 );
 CREATE INDEX IF NOT EXISTS ix_ingreso_events_usuario_ts ON ingreso_events(usuario_id, ts DESC);
 
+-- Alta masiva de equipos propios: la transferencia VAL->STL de todos los equipos viaja en UNA
+-- SAL y UNA ENT. Guarda la composición congelada y la fase, porque un reenvío tiene que repetir
+-- exactamente el mismo comprobante. Cada equipo conserva su fila en bejerman_sync_jobs.
+CREATE TABLE IF NOT EXISTS bejerman_stock_lotes (
+  id                INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  sync_type         TEXT NOT NULL,
+  company_key       TEXT NOT NULL DEFAULT 'SEPID',
+  source_deposit    TEXT NOT NULL,
+  target_deposit    TEXT NOT NULL,
+  phase             TEXT NOT NULL DEFAULT 'pending',
+  last_error        TEXT NULL,
+  actor_user_id     INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  request_payload   JSONB NOT NULL DEFAULT '{}'::jsonb,
+  response_payload  JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT chk_bejerman_stock_lotes_phase CHECK (
+    phase IN ('pending','sal_pending','sal_done','ent_pending','done','review')
+  ),
+  CONSTRAINT chk_bejerman_stock_lotes_deposits CHECK (
+    NULLIF(TRIM(source_deposit), '') IS NOT NULL
+    AND NULLIF(TRIM(target_deposit), '') IS NOT NULL
+    AND source_deposit <> target_deposit
+  )
+);
+
 CREATE TABLE IF NOT EXISTS bejerman_sync_jobs (
   id                INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   sync_type         TEXT NOT NULL,
-  ingreso_id        INTEGER NOT NULL REFERENCES ingresos(id) ON DELETE CASCADE,
+  -- NULL cuando el trabajo no nace de una orden de servicio: el alta de un equipo propio
+  -- para alquiler mueve stock (VAL->STL) sin que exista ningún ingreso. `device_id` es
+  -- entonces la única identidad del job.
+  ingreso_id        INTEGER NULL REFERENCES ingresos(id) ON DELETE CASCADE,
   device_id         INTEGER NOT NULL REFERENCES devices(id) ON DELETE RESTRICT,
   ingreso_event_id  INTEGER NULL REFERENCES ingreso_events(id) ON DELETE SET NULL,
   numero_serie      TEXT NOT NULL DEFAULT '',
@@ -940,7 +1190,7 @@ CREATE TABLE IF NOT EXISTS bejerman_sync_jobs (
   created_at        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT chk_bejerman_sync_jobs_type CHECK (NULLIF(TRIM(sync_type), '') IS NOT NULL),
-  CONSTRAINT chk_bejerman_sync_jobs_status CHECK (status IN ('pending','running','succeeded','failed','blocked')),
+  CONSTRAINT chk_bejerman_sync_jobs_status CHECK (status IN ('pending','running','succeeded','failed','blocked','cancelled')),
   CONSTRAINT chk_bejerman_sync_jobs_attempts CHECK (attempts >= 0),
   CONSTRAINT chk_bejerman_sync_jobs_deposits CHECK (
     NULLIF(TRIM(source_deposit), '') IS NOT NULL
@@ -949,10 +1199,12 @@ CREATE TABLE IF NOT EXISTS bejerman_sync_jobs (
   )
 );
 ALTER TABLE bejerman_sync_jobs ADD COLUMN IF NOT EXISTS company_key TEXT NOT NULL DEFAULT 'SEPID';
+ALTER TABLE bejerman_sync_jobs ADD COLUMN IF NOT EXISTS lote_id INTEGER NULL REFERENCES bejerman_stock_lotes(id) ON DELETE SET NULL;
 
 CREATE TABLE IF NOT EXISTS bejerman_article_mappings (
   id                   INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   model_id             INTEGER NOT NULL REFERENCES models(id) ON DELETE CASCADE,
+  company_key          TEXT NOT NULL DEFAULT 'SEPID',
   variante             TEXT NOT NULL DEFAULT '',
   variante_norm        TEXT NOT NULL DEFAULT '',
   article_code         TEXT NOT NULL,
@@ -1103,6 +1355,34 @@ ALTER TABLE bejerman_ingreso_remitos
   ADD CONSTRAINT chk_bejerman_ingreso_remitos_document_mode
   CHECK (document_mode IN ('emit','register'));
 
+-- Equipos que entraron mientras su ingreso anterior seguía abierto (se olvidaron de tildar
+-- la entrega). El RIS se emite igual —el cliente está esperando el remito—, pero el renglón
+-- de ese equipo sale sin número de OS y el caso queda acá para que lo resuelvan después.
+CREATE TABLE IF NOT EXISTS ingreso_open_conflicts (
+  id                     INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  ingreso_id             INTEGER NOT NULL REFERENCES ingresos(id) ON DELETE CASCADE,
+  conflicting_ingreso_id INTEGER NOT NULL REFERENCES ingresos(id) ON DELETE CASCADE,
+  status                 TEXT NOT NULL DEFAULT 'pending',
+  remito_number          TEXT NULL,
+  numero_serie           TEXT NOT NULL DEFAULT '',
+  tipo_equipo            TEXT NOT NULL DEFAULT '',
+  evidence               JSONB NOT NULL DEFAULT '{}'::jsonb,
+  resolution_note        TEXT NULL,
+  resolved_by            INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  resolved_at            TIMESTAMPTZ NULL,
+  created_by             INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at             TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT chk_ingreso_open_conflicts_status
+    CHECK (status IN ('pending','resolved','dismissed'))
+);
+
+-- Un ingreso arrastra un solo conflicto: si se reintenta la emisión no se duplica la fila.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ingreso_open_conflicts_ingreso
+  ON ingreso_open_conflicts (ingreso_id);
+CREATE INDEX IF NOT EXISTS idx_ingreso_open_conflicts_status
+  ON ingreso_open_conflicts (status);
+
 -- NEXORA: órdenes de entrega, remitos Bejerman y cobranzas.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS bejerman_seller_code TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS bejerman_seller_code_confirmed_at TIMESTAMPTZ NULL;
@@ -1167,6 +1447,7 @@ CREATE TABLE IF NOT EXISTS delivery_orders (
   delivered_at                    TIMESTAMPTZ NULL,
   invoiced_at                     TIMESTAMPTZ NULL,
   cancelled_at                    TIMESTAMPTZ NULL,
+  remito_general_legend           TEXT NULL,
   CONSTRAINT chk_delivery_orders_type CHECK (delivery_type IN ('sale','service_release','rental','demo')),
   CONSTRAINT chk_delivery_orders_company_key CHECK (company_key IS NULL OR company_key IN ('SEPID','MGBIO')),
   CONSTRAINT chk_delivery_orders_price_currency CHECK (price_currency IN ('ARS','USD')),
@@ -1175,6 +1456,7 @@ CREATE TABLE IF NOT EXISTS delivery_orders (
   CONSTRAINT chk_delivery_orders_remito_location CHECK (remito_location IS NULL OR remito_location IN ('recepcion','oficina'))
 );
 
+ALTER TABLE delivery_orders ADD COLUMN IF NOT EXISTS remito_general_legend TEXT NULL;
 ALTER TABLE delivery_orders ADD COLUMN IF NOT EXISTS company_key TEXT NULL;
 ALTER TABLE delivery_orders ADD COLUMN IF NOT EXISTS price_currency VARCHAR(3) NOT NULL DEFAULT 'ARS';
 ALTER TABLE delivery_orders ADD COLUMN IF NOT EXISTS billing_postponed_until TIMESTAMPTZ NULL;
@@ -1228,6 +1510,7 @@ CREATE TABLE IF NOT EXISTS delivery_order_items (
   stock_available_quantity  NUMERIC NULL,
   stock_checked_at          TIMESTAMPTZ NULL,
   sort_order                INTEGER NOT NULL DEFAULT 0,
+  remito_article_legend     TEXT NULL,
   created_at                TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at                TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT chk_delivery_order_items_quantity CHECK (quantity > 0),
@@ -1235,6 +1518,7 @@ CREATE TABLE IF NOT EXISTS delivery_order_items (
   CONSTRAINT chk_delivery_order_items_discount_percent CHECK (discount_percent >= 0 AND discount_percent <= 100)
 );
 
+ALTER TABLE delivery_order_items ADD COLUMN IF NOT EXISTS remito_article_legend TEXT NULL;
 ALTER TABLE delivery_order_items ADD COLUMN IF NOT EXISTS ingreso_id INTEGER NULL REFERENCES ingresos(id) ON DELETE SET NULL;
 ALTER TABLE delivery_order_items ADD COLUMN IF NOT EXISTS device_id INTEGER NULL REFERENCES devices(id) ON DELETE SET NULL;
 ALTER TABLE delivery_order_items ADD COLUMN IF NOT EXISTS article_requires_partida BOOLEAN NULL;
@@ -2327,7 +2611,7 @@ CREATE TABLE IF NOT EXISTS notification_email_outbox (
   CONSTRAINT chk_notification_email_outbox_dedupe CHECK (NULLIF(TRIM(dedupe_key), '') IS NOT NULL),
   CONSTRAINT chk_notification_email_outbox_recipient CHECK (NULLIF(TRIM(recipient), '') IS NOT NULL),
   CONSTRAINT chk_notification_email_outbox_status CHECK (status IN ('pending','retry','sending','sent','failed')),
-  CONSTRAINT chk_notification_email_outbox_attachment CHECK (attachment_kind IN ('','delivery_remito_group','ingress_remito','service_order_billing')),
+  CONSTRAINT chk_notification_email_outbox_attachment CHECK (attachment_kind IN ('','delivery_remito_group','ingress_remito','service_order_billing','quote_pdf')),
   CONSTRAINT chk_notification_email_outbox_attempts CHECK (attempt_count >= 0 AND max_attempts > 0)
 );
 
@@ -2466,10 +2750,34 @@ CREATE TABLE IF NOT EXISTS equipos_derivados (
   comentarios   TEXT
 );
 
--- Evitar mas de una derivacion "abierta" por ingreso a la vez
+-- `ingresos.estado` conserva exclusivamente la etapa operativa. La condición de
+-- derivado vive en esta tabla y está activa mientras no tenga entrega y
+-- su estado sea `derivado` o `en_servicio`.
+DO $$
+DECLARE
+  current_predicate TEXT;
+BEGIN
+  SELECT pg_get_expr(index_definition.indpred, index_definition.indrelid)
+    INTO current_predicate
+    FROM pg_index index_definition
+    JOIN pg_class index_class ON index_class.oid = index_definition.indexrelid
+   WHERE index_class.relname = 'uq_equipos_derivados_ingreso_abierto';
+
+  IF current_predicate IS NOT NULL
+     AND POSITION('en_servicio' IN LOWER(current_predicate)) = 0 THEN
+    DROP INDEX uq_equipos_derivados_ingreso_abierto;
+  END IF;
+END
+$$;
+
+-- Evitar más de una derivación activa por ingreso a la vez.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_equipos_derivados_ingreso_abierto
   ON equipos_derivados(ingreso_id)
-  WHERE estado = 'derivado' AND fecha_entrega IS NULL;
+  WHERE fecha_entrega IS NULL
+    AND estado IN ('derivado','en_servicio');
+
+COMMENT ON INDEX uq_equipos_derivados_ingreso_abierto IS
+  'Una sola derivación activa por OS; el estado operativo vive en ingresos.estado.';
 
 CREATE TABLE IF NOT EXISTS handoffs (
   id                     INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -3064,7 +3372,12 @@ CREATE INDEX IF NOT EXISTS idx_items_quote ON quote_items(quote_id);
 CREATE INDEX IF NOT EXISTS idx_quote_items_repuesto_codigo ON quote_items(repuesto_codigo);
 CREATE INDEX IF NOT EXISTS ix_events_ingreso_estado_ts ON ingreso_events(ingreso_id, a_estado, ts);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_bejerman_sync_jobs_type_ingreso
-  ON bejerman_sync_jobs(sync_type, ingreso_id);
+  ON bejerman_sync_jobs(sync_type, ingreso_id)
+  WHERE ingreso_id IS NOT NULL;
+-- Los jobs sin ingreso (alta de equipo propio) se deduplican por equipo.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bejerman_sync_jobs_type_device
+  ON bejerman_sync_jobs(sync_type, device_id)
+  WHERE ingreso_id IS NULL;
 CREATE INDEX IF NOT EXISTS ix_bejerman_sync_jobs_due
   ON bejerman_sync_jobs(status, next_attempt_at, id)
   WHERE status IN ('pending','failed');
@@ -3078,10 +3391,19 @@ CREATE INDEX IF NOT EXISTS ix_bejerman_sync_jobs_actor_user
   ON bejerman_sync_jobs(actor_user_id);
 CREATE INDEX IF NOT EXISTS ix_bejerman_sync_jobs_company_key
   ON bejerman_sync_jobs(company_key);
+CREATE INDEX IF NOT EXISTS ix_bejerman_sync_jobs_lote
+  ON bejerman_sync_jobs(lote_id)
+  WHERE lote_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_user_bejerman_credentials_valid
   ON user_bejerman_credentials(is_valid, updated_at);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_bejerman_article_mappings_model_variant
-  ON bejerman_article_mappings(model_id, variante_norm);
+ALTER TABLE bejerman_article_mappings ADD COLUMN IF NOT EXISTS company_key TEXT;
+UPDATE bejerman_article_mappings SET company_key = 'SEPID'
+ WHERE NULLIF(TRIM(COALESCE(company_key, '')), '') IS NULL;
+ALTER TABLE bejerman_article_mappings ALTER COLUMN company_key SET DEFAULT 'SEPID';
+ALTER TABLE bejerman_article_mappings ALTER COLUMN company_key SET NOT NULL;
+DROP INDEX IF EXISTS uq_bejerman_article_mappings_model_variant;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bejerman_article_mappings_model_variant_company
+  ON bejerman_article_mappings(model_id, variante_norm, company_key);
 CREATE INDEX IF NOT EXISTS ix_bejerman_article_mappings_article_code
   ON bejerman_article_mappings(article_code);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_bejerman_ingreso_remitos_ingreso
@@ -3181,6 +3503,11 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='trg_bejerman_sync_jobs_set_updated_at') THEN
     CREATE TRIGGER trg_bejerman_sync_jobs_set_updated_at
     BEFORE UPDATE ON bejerman_sync_jobs
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='trg_bejerman_stock_lotes_set_updated_at') THEN
+    CREATE TRIGGER trg_bejerman_stock_lotes_set_updated_at
+    BEFORE UPDATE ON bejerman_stock_lotes
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='trg_bejerman_article_mappings_set_updated_at') THEN
@@ -3382,5 +3709,3 @@ DO $$ BEGIN
     FOR EACH ROW EXECUTE FUNCTION audit.log_row_change();
   END IF;
 END $$;
-
-

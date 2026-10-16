@@ -16,6 +16,8 @@ from service.bejerman_sync import (
     BejermanBlockedError,
     BejermanSDKClient,
     BejermanTransientError,
+    change_job_source_deposit,
+    diagnose_job_stock,
     SYNC_TYPE_STOCK_ENTRY_STR,
     SYNC_TYPE_STOCK_EXIT_RTS,
     SYNC_TYPE_STOCK_STR_TO_STC,
@@ -25,11 +27,14 @@ from service.bejerman_sync import (
     SYNC_TYPE_STOCK_TO_DESGUACE,
     enqueue_stock_alta_for_ingreso,
     enqueue_stock_baja_for_ingreso,
+    enqueue_client_ready_transfer_for_ingreso,
     enqueue_stock_exit_for_ingreso,
     enqueue_stock_entry_for_ingreso,
     enqueue_stock_transfer_for_ingreso,
     normalize_article_variant,
     process_bejerman_jobs,
+    recover_stuck_sync_jobs,
+    reopen_jobs_waiting_for_credentials,
     reopen_transient_blocked_jobs,
     restore_target_stock_from_jobs,
     run_bejerman_sync_loop,
@@ -38,6 +43,7 @@ from service.bejerman_pdf_requests import (
     BejermanPdfFolderUnavailableError,
     BejermanPdfNotPublishedError,
     BejermanPdfRequestPending,
+    REMITO_PDF_LINE_LIMIT_ERROR_CODE,
 )
 from service.bejerman_sdk import BejermanSdkResponseError, BejermanSdkUnavailable, build_document_id
 from service.bejerman_stock_corrections import (
@@ -46,7 +52,14 @@ from service.bejerman_stock_corrections import (
     apply_duplicate_stock_corrections,
     audit_duplicate_stock,
 )
-from service.bejerman_ris import BejermanRisError, register_ris_batch
+from service.bejerman_ris import (
+    BejermanRisError,
+    BejermanRisPdfError,
+    BejermanRisPdfPendingError,
+    fetch_ris_pdf,
+    register_ris_batch,
+    search_ingreso_remito_in_bejerman,
+)
 from service.models import User
 from service.views.delivery_orders_views import CobranzasRemitoPdfView
 
@@ -167,6 +180,18 @@ class FakeBejermanClient:
         return {"Resultado": "OK", "DatosJSON": "{}"}
 
 
+# Maestro de artículos que devuelve el doble en `list_articulos`. Para RDA el código exige
+# la descripción literal de Bejerman y no acepta ningún respaldo local (ver
+# `_apply_bejerman_article_descriptions`), así que un artículo que no esté acá bloquea la
+# emisión igual que en producción: si un test nuevo usa otro código, va agregado acá.
+FAKE_MASTER_ARTICLES = {
+    "SERVICIO": "Servicio tecnico",
+    "ART-CPAP": "CPAP ResMed AirSense 10",
+    "ART-MGBIO": "Equipo MG BIO",
+    "1111002": "Calentador humidificador BMC H60-GII",
+}
+
+
 class FakeRisClient:
     def __init__(
         self,
@@ -177,6 +202,7 @@ class FakeRisClient:
         sales_error=None,
         ingresar_side_effects=None,
         stock_records=None,
+        article_descriptions=None,
     ):
         self.number = number
         self.clients = clients
@@ -192,6 +218,10 @@ class FakeRisClient:
         self.sales_list_calls = 0
         self.sales_filters = []
         self.list_clientes_calls = 0
+        self.list_articulos_calls = 0
+        self.article_descriptions = dict(
+            FAKE_MASTER_ARTICLES if article_descriptions is None else article_descriptions
+        )
 
     def ingresar_comprobante_ventas_json(self, comprobante, **kwargs):
         self.ingresar_calls += 1
@@ -215,6 +245,18 @@ class FakeRisClient:
                     "Comprobante_PtoVenta": point,
                     "Comprobante_Numero": number,
                 }
+            ),
+        }
+
+    def list_articulos(self, filters=None, limit=20):
+        self.list_articulos_calls += 1
+        return {
+            "Resultado": "OK",
+            "DatosJSON": json.dumps(
+                [
+                    {"Articulo_Codigo": code, "Articulo_Descripcion": description}
+                    for code, description in self.article_descriptions.items()
+                ]
             ),
         }
 
@@ -531,6 +573,55 @@ class BejermanSyncTest(TestCase):
                 )
                 """
             )
+            # La condicion de derivado vive en su propia tabla y hoy la consulta cualquier
+            # entrega (`get_active_derivation` prevalida antes de liberar), asi que sin esto
+            # todo modulo que entregue un equipo revienta con un error de esquema que parece
+            # del codigo. El comando `apply_derivation_workflow_schema` no alcanza: crea el
+            # indice unico, no la tabla, que en el producto viene de `sql/schema.sql`.
+            cur.execute(
+                """
+                DO $$
+                BEGIN
+                  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'deriv_estado') THEN
+                    CREATE TYPE deriv_estado AS ENUM
+                      ('derivado','en_servicio','devuelto','entregado_cliente');
+                  END IF;
+                END $$;
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS proveedores_externos (
+                    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    nombre TEXT NOT NULL,
+                    contacto TEXT,
+                    telefono TEXT,
+                    email TEXT,
+                    direccion TEXT,
+                    notas TEXT,
+                    CONSTRAINT uq_prov_ext_nombre UNIQUE (nombre)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS equipos_derivados (
+                    id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                    ingreso_id INTEGER NOT NULL REFERENCES ingresos(id) ON DELETE CASCADE,
+                    -- En produccion es NOT NULL, pero `test_work_upgrade` simula un esquema
+                    -- legacy donde la columna es nullable y su `CREATE TABLE IF NOT EXISTS`
+                    -- es un no-op contra esta. El sembrado existe para que el codigo corra,
+                    -- no para replicar las constraints.
+                    proveedor_id INTEGER NULL
+                        REFERENCES proveedores_externos(id) ON DELETE RESTRICT,
+                    remit_deriv TEXT,
+                    fecha_deriv DATE NOT NULL DEFAULT CURRENT_DATE,
+                    fecha_entrega DATE,
+                    estado deriv_estado NOT NULL DEFAULT 'derivado',
+                    comentarios TEXT
+                )
+                """
+            )
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ingreso_baja_requests (
@@ -717,7 +808,7 @@ class BejermanSyncTest(TestCase):
         customer_id=None,
         device_id=None,
         mg_estado="activo",
-        motivo="reparacion",
+        motivo="reparación",
         empresa_bejerman="SEPID",
         propietario_nombre="",
         propietario_doc="",
@@ -870,6 +961,7 @@ class BejermanSyncTest(TestCase):
                 """,
                 ["order-rss-salida", "OS-29444", ingreso_id, "service_release", "RUSSO PABLO MATIAS", "grp-rss-salida"],
             )
+            cur.execute("INSERT INTO delivery_order_remito_links(id, order_id, remito_group_id, batch_id, sequence, expected_count, allocation_status) VALUES ('link-rss-salida', 'order-rss-salida', 'grp-rss-salida', 'grp-rss-salida', 1, 1, 'external_unknown')")
 
         response = self.client.get(f"/api/ingresos/{ingreso_id}/")
 
@@ -901,7 +993,7 @@ class BejermanSyncTest(TestCase):
         self,
         *,
         serial="SN-BEJ-001",
-        numero_interno="MG 9999",
+        numero_interno="",
         customer_id=None,
         equipo_variante="",
         empresa_bejerman="SEPID",
@@ -965,7 +1057,7 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(response.json()["print_url"], f"/api/ingresos/{ingreso_id}/ris/print/")
         self.assertEqual(fake.ingresar_calls, 1)
         article_lines = [item for item in fake.comprobantes[0]["Comprobante_Items"] if item["Item_Tipo"] == "A"]
-        self.assertEqual([item["Item_CantidadUM1"] for item in article_lines], [1])
+        self.assertEqual([item["Item_CantidadUM1"] for item in article_lines], [-1])
 
         status_response = self.client.get(f"/api/ingresos/{ingreso_id}/ris/")
         self.assertEqual(status_response.status_code, 200)
@@ -1230,6 +1322,117 @@ class BejermanSyncTest(TestCase):
             pdf_status = cur.fetchone()[0]
         self.assertEqual(pdf_status, "ready")
 
+    def test_ris_lote_pdf_fusiona_los_documentos_en_el_orden_solicitado(self):
+        statuses = {
+            101: {
+                "ingreso_id": 101,
+                "status": "generated",
+                "pdf_status": "pending",
+                "remito_number": "RIS R 00004-00004580",
+                "comprobante_tipo": "RIS",
+            },
+            202: {
+                "ingreso_id": 202,
+                "status": "generated",
+                "pdf_status": "pending",
+                "remito_number": "RIS R 00004-00004581",
+                "comprobante_tipo": "RIS",
+            },
+        }
+        fetched = [
+            (b"%PDF-1.4 primero", "application/pdf", {**statuses[101], "pdf_status": "ready"}),
+            (b"%PDF-1.4 segundo", "application/pdf", {**statuses[202], "pdf_status": "ready"}),
+        ]
+
+        with (
+            patch(
+                "service.views.bejerman_ris_views.get_ris_status_for_ingreso",
+                side_effect=lambda ingreso_id: statuses[ingreso_id],
+            ),
+            patch("service.views.bejerman_ris_views.fetch_ris_pdf", side_effect=fetched) as fetch_pdf,
+            patch(
+                "service.views.bejerman_ris_views._merge_pdf_documents",
+                return_value=b"%PDF-1.4 fusionado",
+            ) as merge_pdfs,
+        ):
+            response = self.client.get("/api/ingresos/ris/lote/pdf/?ids=101,202")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        self.assertEqual(response["Cache-Control"], "no-store")
+        self.assertEqual(response.content, b"%PDF-1.4 fusionado")
+        self.assertIn('filename="Remitos-ingreso-2.pdf"', response["Content-Disposition"])
+        self.assertEqual([item.args[0] for item in fetch_pdf.call_args_list], [101, 202])
+        self.assertTrue(all(item.kwargs["user_id"] == self.admin.id for item in fetch_pdf.call_args_list))
+        merge_pdfs.assert_called_once_with([b"%PDF-1.4 primero", b"%PDF-1.4 segundo"])
+
+    def test_ris_lote_pdf_devuelve_202_si_un_documento_sigue_pendiente(self):
+        statuses = {
+            101: {
+                "ingreso_id": 101,
+                "status": "generated",
+                "pdf_status": "pending",
+                "remito_number": "RIS R 00004-00004580",
+                "comprobante_tipo": "RIS",
+            },
+            202: {
+                "ingreso_id": 202,
+                "status": "generated",
+                "pdf_status": "pending",
+                "remito_number": "RIS R 00004-00004581",
+                "comprobante_tipo": "RIS",
+            },
+        }
+
+        def fetch_pdf(ingreso_id, user_id=None):
+            if ingreso_id == 101:
+                return b"%PDF-1.4 primero", "application/pdf", {**statuses[101], "pdf_status": "ready"}
+            raise BejermanRisPdfPendingError(
+                "El segundo PDF todavía está en cola.",
+                retry_after_ms=3200,
+                payload={"pdf_state": "queued", "generation_requested": True},
+            )
+
+        with (
+            patch(
+                "service.views.bejerman_ris_views.get_ris_status_for_ingreso",
+                side_effect=lambda ingreso_id: statuses[ingreso_id],
+            ),
+            patch("service.views.bejerman_ris_views.fetch_ris_pdf", side_effect=fetch_pdf) as fetch_mock,
+            patch("service.views.bejerman_ris_views._merge_pdf_documents") as merge_pdfs,
+        ):
+            response = self.client.get("/api/ingresos/ris/lote/pdf/?ids=101,202")
+
+        self.assertEqual(response.status_code, 202)
+        payload = response.json()
+        self.assertEqual(payload["code"], "BEJERMAN_RIS_BATCH_PDF_PENDING")
+        self.assertEqual(payload["ready_count"], 1)
+        self.assertEqual(payload["pending_count"], 1)
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["stage_label"], "1 de 2 PDFs listos")
+        self.assertEqual(payload["pending_remitos"][0]["ingreso_id"], 202)
+        self.assertEqual(payload["pending_remitos"][0]["remito_number"], "RIS R 00004-00004581")
+        self.assertEqual(payload["pending_remitos"][0]["pdf_state"], "queued")
+        self.assertEqual(response["Retry-After"], "4")
+        self.assertEqual([item.args[0] for item in fetch_mock.call_args_list], [101, 202])
+        merge_pdfs.assert_not_called()
+
+    def test_ris_lote_print_espera_un_unico_pdf_fusionado(self):
+        response = self.client.get("/api/ingresos/ris/lote/print/?ids=101,202,101")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        html = response.content.decode("utf-8")
+        self.assertIn("lote de 2 remitos de ingreso", html)
+        self.assertIn("/api/ingresos/ris/lote/pdf/?ids=101,202", html)
+        self.assertNotIn(chr(0x00C3), html)
+
+    def test_ris_lote_pdf_exige_ids_numericos(self):
+        response = self.client.get("/api/ingresos/ris/lote/pdf/?ids=101,invalido")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("identificadores numéricos", response.json()["detail"])
+
     def test_ris_status_no_adopta_remito_ingreso_corto_sin_punto_venta(self):
         ingreso_id = self._insert_ingreso(serial="SN-RIS-LEGACY-VIEW")
         fake = FakeRisClient(number="00004565")
@@ -1251,6 +1454,69 @@ class BejermanSyncTest(TestCase):
             self.assertEqual(cur.fetchone()[0], 0)
             cur.execute("SELECT remito_ingreso FROM ingresos WHERE id = %s", [ingreso_id])
             self.assertEqual(cur.fetchone()[0], "4439")
+
+    def test_ris_emitir_no_reemite_remito_ingreso_corto_sin_punto_venta(self):
+        """El botón Ver/Emitir no debe emitir de nuevo un ingreso con remito legado sin adoptar.
+
+        Mismo caso que el test de arriba (remito corto, sin tipo/letra/punto de venta,
+        de un ingreso de antes de que NEXORA emitiera) pero desde el endpoint que sí
+        llama a Bejerman. Antes, no poder adoptarlo caía a la emisión real y mandaba un
+        comprobante nuevo para algo que ya tenía uno anotado hacía meses (OS 29236,
+        duplicado el 14/09/2026: ver `_pending_legacy_remito_reference`).
+        """
+        ingreso_id = self._insert_ingreso(serial="SN-RIS-LEGACY-EMIT")
+        fake = FakeRisClient(number="00004566")
+        with connection.cursor() as cur:
+            cur.execute("UPDATE ingresos SET remito_ingreso = '4439' WHERE id = %s", [ingreso_id])
+
+        with (
+            _bejerman_settings(),
+            patch("service.bejerman_ris.BejermanSDKClient", return_value=fake),
+        ):
+            response = self.client.post(f"/api/ingresos/{ingreso_id}/ris/emitir/")
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data["code"], "BEJERMAN_RIS_REQUIRES_REVIEW")
+        self.assertIn("4439", response.data["detail"])
+        self.assertEqual(fake.ingresar_calls, 0)
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT status, remito_number FROM bejerman_ingreso_remitos WHERE ingreso_id = %s",
+                [ingreso_id],
+            )
+            self.assertEqual(cur.fetchone(), ("failed_review", None))
+            cur.execute("SELECT remito_ingreso FROM ingresos WHERE id = %s", [ingreso_id])
+            self.assertEqual(cur.fetchone()[0], "4439")
+
+    def test_ris_emitir_reintenta_tras_revision_confirma_no_emitido(self):
+        """El guard nuevo no debe tapar la vía de escape ya existente para revisión manual.
+
+        Si un humano ya resolvió la revisión con `resolve_bejerman_ingreso_remito_review`
+        (decisión "not_emitted": miró Bejerman y confirmó que no está), la fila queda en
+        `failed` con `reviewState=ready_to_reissue` y el reintento sí debe llegar a
+        Bejerman, aunque el ingreso siga teniendo la misma referencia corta sin adoptar.
+        """
+        ingreso_id = self._insert_ingreso(serial="SN-RIS-LEGACY-RETRY")
+        fake = FakeRisClient(number="00004567")
+        with connection.cursor() as cur:
+            cur.execute("UPDATE ingresos SET remito_ingreso = '4439' WHERE id = %s", [ingreso_id])
+            cur.execute(
+                """
+                INSERT INTO bejerman_ingreso_remitos (ingreso_id, status, response_payload)
+                VALUES (%s, 'failed', %s::jsonb)
+                """,
+                [ingreso_id, json.dumps({"reviewState": "ready_to_reissue"})],
+            )
+
+        with (
+            _bejerman_settings(),
+            _valid_ris_preflight(fake),
+            patch("service.bejerman_ris.resolve_customer_document_fields", return_value=_ris_customer_fields()),
+        ):
+            response = self.client.post(f"/api/ingresos/{ingreso_id}/ris/emitir/")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(fake.ingresar_calls, 1)
 
     def test_ris_status_adopta_remito_ingreso_completo_sin_emitir(self):
         ingreso_id = self._insert_ingreso(serial="SN-RIS-LEGACY-FULL")
@@ -1296,31 +1562,66 @@ class BejermanSyncTest(TestCase):
             self.assertEqual(cur.fetchone()[0], "RDN R 00001-00025310")
 
     def test_ris_pdf_usa_remito_ingreso_existente_sin_emitir(self):
+        """El comprobante viejo se lee de la carpeta, no se le pide al ERP que lo rehaga.
+
+        `RegenPDFSDK='N'` hace que Bejerman se niegue a regenerar un PDF que no esté
+        ya escrito, así que encolar una generación para un comprobante que NEXORA no
+        emitió sólo consigue que el operador espere hasta el deadline para nada.
+        """
+
         ingreso_id = self._insert_ingreso(serial="SN-RIS-LEGACY-PDF")
         fake = FakeRisClient(number="00004565")
         references = []
+        scans = []
         with connection.cursor() as cur:
             cur.execute("UPDATE ingresos SET remito_ingreso = 'RIS R 00004-00004439' WHERE id = %s", [ingreso_id])
 
-        def capture_pdf(_client, reference, *, actor_user_id=None, remito_group_id=None):
+        def capture_probe(_client, reference, *, interactive=True, allow_directory_scan=True):
             references.append(reference)
-            return b"%PDF-1.4\nlegacy", "application/pdf"
+            scans.append(allow_directory_scan)
+            return b"%PDF-1.4\nlegacy", "found"
 
         with (
             _bejerman_settings(),
             patch("service.bejerman_ris.BejermanSDKClient", return_value=fake),
-            patch("service.bejerman_ris.fetch_or_enqueue_comprobante_pdf", side_effect=capture_pdf),
+            patch("service.bejerman_ris.probe_comprobante_pdf_copy", side_effect=capture_probe),
+            patch("service.bejerman_ris.fetch_or_enqueue_comprobante_pdf") as enqueue,
         ):
             response = self.client.get(f"/api/ingresos/{ingreso_id}/ris/pdf/")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response["Content-Type"], "application/pdf")
         self.assertEqual(fake.ingresar_calls, 0)
+        enqueue.assert_not_called()
         self.assertEqual(len(references), 1)
         self.assertEqual(references[0].type, "RIS")
         self.assertEqual(references[0].letter, "R")
         self.assertEqual(references[0].point_of_sale, "00004")
         self.assertEqual(references[0].number, "00004439")
+        # El barrido por prefijo es la red para los nombres de archivo que no adivinamos.
+        self.assertEqual(scans, [True])
+
+    def test_ris_pdf_de_remito_viejo_ausente_dice_que_hay_que_imprimirlo_desde_bejerman(self):
+        ingreso_id = self._insert_ingreso(serial="SN-RIS-LEGACY-SIN-PDF")
+        fake = FakeRisClient(number="00004566")
+        with connection.cursor() as cur:
+            cur.execute("UPDATE ingresos SET remito_ingreso = 'RIS R 00004-00004440' WHERE id = %s", [ingreso_id])
+
+        with (
+            _bejerman_settings(),
+            patch("service.bejerman_ris.BejermanSDKClient", return_value=fake),
+            patch("service.bejerman_ris.probe_comprobante_pdf_copy", return_value=(None, "missing")),
+            patch("service.bejerman_ris.fetch_or_enqueue_comprobante_pdf") as enqueue,
+        ):
+            response = self.client.get(f"/api/ingresos/{ingreso_id}/ris/pdf/")
+
+        self.assertNotEqual(response.status_code, 200)
+        self.assertEqual(fake.ingresar_calls, 0)
+        # Nada de encolar una generación que Bejerman no va a hacer.
+        enqueue.assert_not_called()
+        detail = str(response.data.get("detail") or "")
+        self.assertIn("RIS R 00004-00004440", detail)
+        self.assertIn("imprimirlo desde Bejerman", detail)
 
     def test_ris_pdf_carpeta_inaccesible_devuelve_503_con_estado_del_coordinador(self):
         ingreso_id = self._insert_ingreso(serial="SN-RIS-PDF-FOLDER-ERROR")
@@ -1375,6 +1676,77 @@ class BejermanSyncTest(TestCase):
         self.assertIs(payload["generation_requested"], True)
         self.assertEqual(payload["pdf_status"], "pending")
 
+    def test_ris_pdf_sobrepasado_falla_y_recupera_todo_el_lote(self):
+        ingreso_ids = [
+            self._insert_ingreso(serial="SN-RIS-PDF-LIMITE-1"),
+            self._insert_ingreso(serial="SN-RIS-PDF-LIMITE-2"),
+        ]
+        remito_number = "RIS R 00004-00004359"
+        request_payload = json.dumps({"ingresoIds": ingreso_ids})
+        with connection.cursor() as cur:
+            for ingreso_id in ingreso_ids:
+                cur.execute(
+                    """
+                    INSERT INTO bejerman_ingreso_remitos (
+                      ingreso_id, status, pdf_status, document_mode, request_payload,
+                      comprobante_tipo, comprobante_letra, comprobante_pto_venta,
+                      comprobante_numero, remito_number, company_key, issue_date
+                    )
+                    VALUES (%s, 'generated', 'pending', 'emit', %s::jsonb,
+                            'RIS', 'R', '00004', '00004359', %s, 'SEPID', '2026-08-11'::date)
+                    """,
+                    [ingreso_id, request_payload, remito_number],
+                )
+
+        terminal_error = BejermanPdfNotPublishedError(
+            "El remito ocupa 37 renglones y supera la capacidad física de 22.",
+            queue_error_code=REMITO_PDF_LINE_LIMIT_ERROR_CODE,
+        )
+        with patch("service.bejerman_ris._fetch_pdf", side_effect=terminal_error):
+            with self.assertRaises(BejermanRisPdfError) as ctx:
+                fetch_ris_pdf(ingreso_ids[0])
+
+        self.assertEqual(ctx.exception.status_code, 504)
+        self.assertEqual(
+            ctx.exception.payload["queue_error_code"],
+            REMITO_PDF_LINE_LIMIT_ERROR_CODE,
+        )
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT status, pdf_status, last_error
+                  FROM bejerman_ingreso_remitos
+                 WHERE ingreso_id = ANY(%s)
+                 ORDER BY ingreso_id
+                """,
+                [ingreso_ids],
+            )
+            failed_rows = cur.fetchall()
+        self.assertEqual([row[:2] for row in failed_rows], [("generated", "failed")] * 2)
+        self.assertTrue(all("supera la capacidad física de 22" in row[2] for row in failed_rows))
+
+        with patch(
+            "service.bejerman_ris._fetch_pdf",
+            return_value=(b"%PDF-1.4\nrecuperado", "application/pdf"),
+        ):
+            pdf_bytes, content_type, requested_row = fetch_ris_pdf(ingreso_ids[0])
+
+        self.assertEqual(pdf_bytes, b"%PDF-1.4\nrecuperado")
+        self.assertEqual(content_type, "application/pdf")
+        self.assertEqual(requested_row["ingreso_id"], ingreso_ids[0])
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT status, pdf_status, last_error
+                  FROM bejerman_ingreso_remitos
+                 WHERE ingreso_id = ANY(%s)
+                 ORDER BY ingreso_id
+                """,
+                [ingreso_ids],
+            )
+            ready_rows = cur.fetchall()
+        self.assertEqual(ready_rows, [("generated", "ready", None)] * 2)
+
     @override_settings(
         EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
         DEFAULT_FROM_EMAIL="noreply@nexora.test",
@@ -1417,10 +1789,10 @@ class BejermanSyncTest(TestCase):
         html = response.content.decode("utf-8")
         self.assertIn("Retry-After", html)
         self.assertIn("retry_after_ms", html)
-        self.assertIn("NEXORA volverá a buscar el remito automáticamente", html)
+        self.assertIn("NEXORA volverá a comprobarlo automáticamente", html)
         self.assertIn("no se encontro el comprobante asociado", html)
         self.assertIn("Cerrar pestaña", html)
-        self.assertIn("Esta pestaña seguirá esperando", html)
+        self.assertIn("NEXORA volverá a comprobarlo automáticamente", html)
         self.assertIn("Volver a comprobar", html)
         self.assertIn("Abrir e imprimir", html)
         self.assertNotIn("Abrir PDF directo", html)
@@ -1555,7 +1927,8 @@ class BejermanSyncTest(TestCase):
         cases = [
             ("SN-RDA-NO-STOCK", "baja alquiler", {}, "RDA"),
             ("SN-RDN-NO-STOCK", "devolución demo", {}, "RDN"),
-            ("SN-RIS-NO-STOCK", "reparación", {"BEJERMAN_RIS_UPDATE_STOCK": True}, "RIS"),
+            # El RIS también viaja en negativo, pero no entra en la rama de las
+            # devoluciones (ver _is_stock_ingress_payload): su artículo sale del mapeo.
         ]
         for serial, motivo, settings_extra, document_type in cases:
             with self.subTest(document_type=document_type):
@@ -1565,8 +1938,8 @@ class BejermanSyncTest(TestCase):
                 with (
                     _bejerman_settings(**settings_extra),
                     patch("service.bejerman_ris.BejermanSDKClient", return_value=fake),
-                    patch("service.bejerman_ris._stock_article_candidates") as stock_candidates,
-                    patch("service.bejerman_ris.validate_bejerman_article_choice") as validate_article,
+                    patch("service.bejerman_ris._stock_article_candidates", return_value=[]) as stock_candidates,
+                    patch("service.bejerman_ris.validate_bejerman_article_choice", return_value={}) as validate_article,
                 ):
                     response = self.client.post(f"/api/ingresos/{ingreso_id}/ris/preflight/")
 
@@ -1795,7 +2168,93 @@ class BejermanSyncTest(TestCase):
         self.assertIn("model_id", mapping_columns)
         self.assertIn("variante_norm", mapping_columns)
         self.assertIn("article_code", mapping_columns)
-        self.assertIn("uq_bejerman_article_mappings_model_variant", all_indexes)
+        # SEPID y MG BIO tienen catálogos de artículos independientes: el índice por
+        # (modelo, variante) sin empresa se reemplazó por el que la incluye.
+        self.assertIn("uq_bejerman_article_mappings_model_variant_company", all_indexes)
+        self.assertNotIn("uq_bejerman_article_mappings_model_variant", all_indexes)
+
+    def test_apply_schema_permite_jobs_de_stock_sin_orden_de_servicio(self):
+        """El alta de un equipo propio mueve stock sin que exista ningún ingreso.
+
+        `device_id` pasa a ser la identidad del job, y la unicidad se parte en dos índices
+        parciales: sin el de equipo, dos altas de la misma partida crearían dos jobs y
+        duplicarían el ENT (el incidente de los ENT del 08/06/2026).
+        """
+        call_command("apply_bejerman_sync_schema")
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT is_nullable
+                  FROM information_schema.columns
+                 WHERE table_name = 'bejerman_sync_jobs' AND column_name = 'ingreso_id'
+                """
+            )
+            self.assertEqual(cur.fetchone()[0], "YES")
+            cur.execute(
+                """
+                SELECT indexname, indexdef
+                  FROM pg_indexes
+                 WHERE tablename = 'bejerman_sync_jobs'
+                   AND indexname IN ('uq_bejerman_sync_jobs_type_ingreso','uq_bejerman_sync_jobs_type_device')
+                """
+            )
+            definiciones = {name: definition for name, definition in cur.fetchall()}
+
+        self.assertEqual(len(definiciones), 2)
+        por_ingreso = definiciones["uq_bejerman_sync_jobs_type_ingreso"]
+        self.assertIn("ingreso_id", por_ingreso)
+        self.assertIn("ingreso_id IS NOT NULL", por_ingreso)
+        por_equipo = definiciones["uq_bejerman_sync_jobs_type_device"]
+        self.assertIn("device_id", por_equipo)
+        self.assertIn("ingreso_id IS NULL", por_equipo)
+
+    def test_el_panel_muestra_un_job_de_stock_sin_orden_de_servicio(self):
+        """El alta de un equipo propio encola un job sin ingreso: tiene que verse igual.
+
+        Dos cosas lo escondían. El `JOIN ingresos` lo descartaba de entrada; y con el LEFT
+        JOIN, el filtro que oculta los fallidos de OS ya cerradas evaluaba a NULL en vez de
+        a falso (lógica ternaria) y el `NOT (...)` lo tiraba justo cuando el job falla, que
+        es cuando alguien tiene que verlo.
+        """
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO devices(customer_id, marca_id, model_id, numero_serie, numero_interno, mg_estado)
+                VALUES (%s,%s,%s,'SN-PROPIO-PANEL','MG 7450','activo')
+                RETURNING id
+                """,
+                [self.customer_id, self.marca_id, self.model_id],
+            )
+            device_id = int(cur.fetchone()[0])
+            cur.execute(
+                """
+                INSERT INTO bejerman_sync_jobs(
+                  sync_type, ingreso_id, device_id, numero_serie,
+                  source_deposit, target_deposit, company_key, status, last_error
+                )
+                VALUES ('stock_val_to_stl', NULL, %s, 'SN-PROPIO-PANEL',
+                        'VAL', 'STL', 'SEPID', 'blocked', 'sin mapeo de articulo')
+                RETURNING id
+                """,
+                [device_id],
+            )
+            job_id = int(cur.fetchone()[0])
+
+        # Lo que se prueba acá es la consulta del panel, no quién puede abrirlo.
+        with (
+            override_settings(SECURE_SSL_REDIRECT=False),
+            patch("service.views.bejerman_views.require_permission", return_value=None),
+        ):
+            resp = self.client.get("/api/bejerman/jobs/")
+
+        self.assertEqual(resp.status_code, 200, getattr(resp, "data", resp))
+        items = {int(item["id"]): item for item in (resp.data.get("items") or [])}
+        self.assertIn(job_id, items, "el job sin OS no aparece en el panel")
+        fila = items[job_id]
+        self.assertIsNone(fila.get("ingreso_id"))
+        self.assertEqual(fila.get("numero_interno"), "MG 7450")
+        self.assertTrue(fila.get("retryable"), "sin retryable no hay forma de destrabarlo")
+        self.assertGreaterEqual(int((resp.data.get("counters") or {}).get("blocked") or 0), 1)
 
     def test_sync_sdk_registra_empresa_mgbio(self):
         client = BejermanSDKClient(
@@ -1932,18 +2391,21 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(event_count, 0)
         self.assertEqual(job_count, 0)
 
-    def test_remito_venta_pendiente_no_se_trata_como_comprobante_ya_entregado(self):
+    def test_reimprimir_orden_venta_pendiente_no_marca_entrega_fisica(self):
         ingreso_id = self._insert_ingreso(
             serial="SN-REMITO-VENTA-PENDIENTE-001",
             estado="vendido_pendiente_entrega",
             resolucion=None,
         )
 
-        with patch("service.views.reportes_views.render_remito_salida_pdf") as render_pdf:
+        with patch("service.views.reportes_views.render_remito_salida_pdf", return_value=(b"%PDF-1.4", "orden.pdf")) as render_pdf:
             response = self.client.get(f"/api/ingresos/{ingreso_id}/remito/?reprint=1")
 
-        self.assertEqual(response.status_code, 409)
-        render_pdf.assert_not_called()
+        self.assertEqual(response.status_code, 200)
+        render_pdf.assert_called_once()
+        with connection.cursor() as cur:
+            cur.execute("SELECT estado, fecha_entrega FROM ingresos WHERE id = %s", [ingreso_id])
+            self.assertEqual(cur.fetchone(), ("vendido_pendiente_entrega", None))
 
     def test_remitos_salida_bulk_devuelve_un_pdf_y_libera_todos_los_ingresos(self):
         first_id = self._insert_ingreso(serial="SN-REMITO-BULK-001")
@@ -2244,9 +2706,12 @@ class BejermanSyncTest(TestCase):
             if item["Item_Tipo"] == "L"
         ]
         self.assertEqual(legend_lines[0], "Se recibe para servicio técnico:")
-        self.assertEqual(legend_lines.count("------------------------------"), 2)
-        self.assertTrue(any("SN-LOTE-001" in line for line in legend_lines))
+        self.assertEqual(sum(line.startswith("- OS ") and line.endswith(" -") for line in legend_lines), 2)
+        self.assertFalse(any("----------------" in line for line in legend_lines))
+        self.assertFalse(any("SN-LOTE-001" in line for line in legend_lines))
         self.assertTrue(any("Accesorios: Bolso (ref: B-1)" in line for line in legend_lines))
+        article_lines = [item for item in fake.comprobantes[0]["Comprobante_Items"] if item["Item_Tipo"] == "A"]
+        self.assertEqual([item["Item_Partida"] for item in article_lines], ["SN-LOTE-001", "SN-LOTE-002"])
         with connection.cursor() as cur:
             cur.execute("SELECT remito_ingreso FROM ingresos WHERE id = ANY(%s) ORDER BY id", [ingreso_ids])
             self.assertEqual([row[0] for row in cur.fetchall()], ["RIS R 00004-00004570", "RIS R 00004-00004570"])
@@ -2289,7 +2754,8 @@ class BejermanSyncTest(TestCase):
         self.assertEqual([item["Item_CantidadUM2"] for item in article_lines], [-1])
         self.assertEqual({item["Item_Deposito"] for item in article_lines}, {"STR"})
         self.assertEqual([item["Item_Partida"] for item in article_lines], ["SN-RDA-001"])
-        self.assertIn("Motivo de ingreso: baja alquiler", legend_lines)
+        # El RDA identifica el equipo alquilado con su interno (ver service_ingress_reason_legend).
+        self.assertIn("Motivo: baja alquiler (MG 1234)", legend_lines)
         self.assertEqual(fake.stock_comprobantes, [])
 
     def test_nuevo_ingreso_lote_rda_usa_serie_sin_reintento_de_partida(self):
@@ -2508,8 +2974,8 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(comprobante["Comprobante_TipoOperacion"], "REP")
         self.assertEqual(comprobante["Comprobante_ActualizaStock"], "S")
         article_lines = [item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A"]
-        self.assertEqual([item["Item_CantidadUM1"] for item in article_lines], [1])
-        self.assertEqual([item["Item_CantidadUM2"] for item in article_lines], [1])
+        self.assertEqual([item["Item_CantidadUM1"] for item in article_lines], [-1])
+        self.assertEqual([item["Item_CantidadUM2"] for item in article_lines], [-1])
         self.assertEqual([item["Item_Deposito"] for item in article_lines], ["STR"])
         self.assertEqual([item["Item_Partida"] for item in article_lines], ["SN-RIS-STOCK-001"])
         self.assertEqual(fake.stock_comprobantes, [])
@@ -2625,7 +3091,7 @@ class BejermanSyncTest(TestCase):
 
         self.assertEqual(response.status_code, 409, response.data)
         self.assertTrue(any(issue["code"] == "INGRESO_REMITO_EQUIPMENT_DUPLICATE_LOCAL" for issue in response.data["issues"]))
-        self.assertIn("RIS R 00004-00004581", response.data["issues"][-1]["message"])
+        self.assertIn("RIS R 00004-00004581", next(issue["message"] for issue in response.data["issues"] if issue["code"] == "INGRESO_REMITO_EQUIPMENT_DUPLICATE_LOCAL"))
         self.assertEqual(fake.ingresar_calls, 0)
         with connection.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM devices WHERE numero_serie = 'SN-DUP-LOCAL'")
@@ -2666,8 +3132,8 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(comprobante["Comprobante_ActualizaStock"], "N")
         article_lines = [item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A"]
         self.assertEqual(len(article_lines), 2)
-        self.assertEqual([item["Item_CantidadUM1"] for item in article_lines], [1, 1])
-        self.assertEqual([item["Item_CantidadUM2"] for item in article_lines], [1, 1])
+        self.assertEqual([item["Item_CantidadUM1"] for item in article_lines], [-1, -1])
+        self.assertEqual([item["Item_CantidadUM2"] for item in article_lines], [-1, -1])
         self.assertEqual({item["Item_Deposito"] for item in article_lines}, {"STR"})
         self.assertEqual([item["Item_Partida"] for item in article_lines], ["SN-LOTE-REG-001", "SN-LOTE-REG-002"])
         stock_items = fake.stock_comprobantes[0]["comprobantes"]
@@ -2908,7 +3374,7 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(response.data["document_mode"], "register")
         self.assertEqual(response.data["remito_number"], "RIS R 00001-00026249")
         self.assertEqual(fake.sales_list_calls, 0)
-        self.assertEqual(fake.ingresar_calls, 1)
+        self.assertEqual(fake.ingresar_calls, 0)
 
     def test_nuevo_ingreso_lote_registrar_rechaza_punto_venta_invalido(self):
         fake = FakeRisClient()
@@ -3185,7 +3651,8 @@ class BejermanSyncTest(TestCase):
                 """
             )
             self.assertEqual(cur.fetchone()[0], 1)
-        self.assertEqual(existing_id, response.data["ingreso_id"])
+        self.assertEqual(response.data["conflict_type"], "INGRESO_DUPLICADO_HOY")
+        self.assertEqual(existing_id, response.data["payload"]["ingreso_id"])
 
     def test_nuevo_ingreso_lote_falla_ris_conserva_ingresos_con_estado_visible(self):
         payload = self._lote_payload("SN-LOTE-FAIL-1", "SN-LOTE-FAIL-2")
@@ -3330,7 +3797,7 @@ class BejermanSyncTest(TestCase):
                 serial = f"SN-BAJA-{deposit}"
                 ingreso_id = self._insert_ingreso(
                     serial=serial,
-                    numero_interno="MG 7790",
+                    numero_interno="",
                     customer_id=self.mg_customer_id,
                 )
                 queued = enqueue_stock_baja_for_ingreso(ingreso_id, actor_user_id=self.admin.id)
@@ -3475,7 +3942,7 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(response.data.get("bejerman_sync_job", {}).get("status"), "pending")
         job = self._job_row(ingreso_id, SYNC_TYPE_STOCK_FROM_DESGUACE)
         self.assertIsNotNone(job)
-        self.assertEqual(job["source_deposit"], "DES")
+        self.assertEqual(job["source_deposit"], "AUTO")
         self.assertEqual(job["target_deposit"], "STR")
         self.assertEqual(job["actor_user_id"], self.admin.id)
 
@@ -3579,9 +4046,11 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(fake.movements, [])
         job = self._job_row(ingreso_id, SYNC_TYPE_STOCK_FROM_DESGUACE)
         self.assertEqual(job["status"], "blocked")
-        self.assertIn("No se encontró stock positivo", job["last_error"])
+        self.assertIn("no tiene stock positivo en ningún depósito", job["last_error"])
 
-    def test_alta_con_stock_en_otro_deposito_bloquea(self):
+    def test_alta_mueve_partida_desde_el_deposito_real_sin_pasar_por_des(self):
+        # La baja histórica nunca llegó a Bejerman: el equipo sigue en STL. El alta tiene que
+        # traerlo desde donde está, no exigir que alguien lo haya dejado en DES.
         ingreso_id = self._insert_ingreso(
             serial="SN-ALTA-STL",
             numero_interno="MG 7798",
@@ -3605,11 +4074,22 @@ class BejermanSyncTest(TestCase):
         with _bejerman_settings():
             stats = process_bejerman_jobs(job_id=queued["id"], client=fake)
 
-        self.assertEqual(stats["blocked"], 1)
-        self.assertEqual(fake.movements, [])
+        self.assertEqual(stats["succeeded"], 1)
+        self.assertEqual(len(fake.movements), 2)
+        sal = fake.movements[0][0]
+        ent = fake.movements[1][0]
+        self.assertEqual(sal["Comprobante_Tipo"], "SAL")
+        self.assertEqual(sal["Comprobante_ArtDeposito"], "STL")
+        self.assertEqual(sal["Comprobante_CantidadUM1"], -1)
+        self.assertEqual(ent["Comprobante_Tipo"], "ENT")
+        self.assertEqual(ent["Comprobante_ArtDeposito"], "STR")
+        self.assertEqual(ent["Comprobante_CantidadUM1"], 1)
+        self.assertIn("SAL-STL-STR", sal["Comprobante_IdOrigen"])
         job = self._job_row(ingreso_id, SYNC_TYPE_STOCK_FROM_DESGUACE)
-        self.assertEqual(job["status"], "blocked")
-        self.assertIn("se esperaba DES", job["last_error"])
+        self.assertEqual(job["status"], "succeeded")
+        request_payload = self._json_value(job["request_payload"])
+        self.assertEqual(request_payload["source_stock_deposit"], "STL")
+        self.assertEqual(request_payload["target_deposit"], "STR")
 
     def test_alta_con_stock_en_multiples_depositos_bloquea(self):
         ingreso_id = self._insert_ingreso(
@@ -3691,6 +4171,139 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(ent["Comprobante_ArtDeposito"], "STR")
         self.assertEqual(ent["Comprobante_ArtPartida"], "SN-ALTA-SAL-DONE")
         self.assertEqual(ent["Comprobante_Art_CodGen"], "ART-ALTA")
+
+    def _insert_raw_job(self, *, status, attempts, updated_minutes_ago=0, next_attempt_minutes_ago=1):
+        ingreso_id = self._insert_ingreso(serial=f"SN-STUCK-{status}-{attempts}", numero_interno="")
+        with connection.cursor() as cur:
+            cur.execute("SELECT device_id FROM ingresos WHERE id=%s", [ingreso_id])
+            device_id = int(cur.fetchone()[0])
+            cur.execute(
+                """
+                INSERT INTO bejerman_sync_jobs(
+                    sync_type, ingreso_id, device_id, numero_serie, source_deposit,
+                    target_deposit, status, attempts, next_attempt_at, updated_at, request_payload
+                )
+                VALUES (%s, %s, %s, 'SN-STUCK', 'STR', 'STC', %s, %s,
+                        CURRENT_TIMESTAMP - (%s * INTERVAL '1 minute'),
+                        CURRENT_TIMESTAMP - (%s * INTERVAL '1 minute'),
+                        '{}'::jsonb)
+                RETURNING id
+                """,
+                [
+                    SYNC_TYPE_STOCK_STR_TO_STC,
+                    ingreso_id,
+                    device_id,
+                    status,
+                    attempts,
+                    next_attempt_minutes_ago,
+                    updated_minutes_ago,
+                ],
+            )
+            return int(cur.fetchone()[0])
+
+    def _job_status(self, job_id):
+        with connection.cursor() as cur:
+            cur.execute("SELECT status, last_error FROM bejerman_sync_jobs WHERE id=%s", [job_id])
+            return cur.fetchone()
+
+    def test_recover_stuck_devuelve_a_la_cola_un_running_huerfano(self):
+        """Si el proceso que lo tomó se murió, nadie vuelve a reclamar el job."""
+        job_id = self._insert_raw_job(status="running", attempts=2, updated_minutes_ago=120)
+
+        stats = recover_stuck_sync_jobs(running_timeout_seconds=1800)
+
+        self.assertGreaterEqual(stats["requeued_running"], 1)
+        status, last_error = self._job_status(job_id)
+        self.assertEqual(status, "pending")
+        self.assertIn("no terminó", last_error)
+
+    def test_recover_stuck_no_toca_un_running_reciente(self):
+        job_id = self._insert_raw_job(status="running", attempts=1, updated_minutes_ago=0)
+
+        recover_stuck_sync_jobs(running_timeout_seconds=1800)
+
+        self.assertEqual(self._job_status(job_id)[0], "running")
+
+    def test_pending_con_intentos_agotados_pasa_a_blocked(self):
+        """Quedaba en `pending` para siempre: inelegible para el claim, pero con cara de sano."""
+        job_id = self._insert_raw_job(status="pending", attempts=99)
+
+        stats = recover_stuck_sync_jobs()
+
+        self.assertGreaterEqual(stats["blocked_exhausted"], 1)
+        self.assertEqual(self._job_status(job_id)[0], "blocked")
+
+    def test_job_de_tecnico_se_reabre_solo_cuando_hay_credencial_delegada(self):
+        """El caso de los 9 equipos de PRAXAIR/DIAGNOSTIC parados desde el 05/08.
+
+        Los técnicos no tienen usuario propio en Bejerman, así que el job se bloqueaba
+        pidiendo credenciales que nunca iban a existir. Con el delegado configurado, el
+        barrido del worker los devuelve a la cola sin que nadie tenga que hacer nada.
+        """
+        from service.bejerman_user_credentials import save_user_bejerman_credentials
+
+        tecnico = User.objects.create(
+            nombre="Técnico de taller",
+            email="tecnico-delegado@example.com",
+            hash_pw="",
+            rol="tecnico",
+            activo=True,
+        )
+        jefe = User.objects.create(
+            nombre="Jefe con credencial",
+            email="jefe-delegado@example.com",
+            hash_pw="",
+            rol="jefe",
+            activo=True,
+        )
+        with override_settings(BEJERMAN_CREDENTIALS_SECRET="delegado-sync"):
+            save_user_bejerman_credentials(jefe.id, "JEFE1", "clave-del-jefe")
+        with connection.cursor() as cur:
+            cur.execute(
+                "UPDATE user_bejerman_credentials SET is_valid = TRUE WHERE user_id = %s",
+                [jefe.id],
+            )
+
+        ingreso_id = self._insert_ingreso(serial="SN-TECNICO-DELEGADO", numero_interno="")
+        with connection.cursor() as cur:
+            cur.execute("SELECT device_id FROM ingresos WHERE id=%s", [ingreso_id])
+            device_id = int(cur.fetchone()[0])
+            cur.execute(
+                """
+                INSERT INTO bejerman_sync_jobs(
+                    sync_type, ingreso_id, device_id, numero_serie, source_deposit,
+                    target_deposit, status, attempts, actor_user_id, last_error, request_payload
+                )
+                VALUES (%s, %s, %s, '', 'STR', 'STL', 'blocked', 1, %s,
+                        'Debe cargar sus credenciales de Bejerman para operar con el SDK desde NEXORA.',
+                        '{}'::jsonb)
+                RETURNING id
+                """,
+                [SYNC_TYPE_STOCK_STR_TO_STL, ingreso_id, device_id, tecnico.id],
+            )
+            job_id = int(cur.fetchone()[0])
+
+        # Sin delegado configurado no hay nada que hacer: el job sigue bloqueado.
+        with override_settings(
+            BEJERMAN_CREDENTIALS_SECRET="delegado-sync",
+            BEJERMAN_TECHNICAL_DELEGATE_EMAIL="",
+        ):
+            self.assertEqual(reopen_jobs_waiting_for_credentials(), 0)
+        with connection.cursor() as cur:
+            cur.execute("SELECT status FROM bejerman_sync_jobs WHERE id=%s", [job_id])
+            self.assertEqual(cur.fetchone()[0], "blocked")
+
+        with override_settings(
+            BEJERMAN_CREDENTIALS_SECRET="delegado-sync",
+            BEJERMAN_TECHNICAL_DELEGATE_EMAIL="jefe-delegado@example.com",
+        ):
+            self.assertEqual(reopen_jobs_waiting_for_credentials(), 1)
+        with connection.cursor() as cur:
+            cur.execute("SELECT status, attempts, last_error FROM bejerman_sync_jobs WHERE id=%s", [job_id])
+            status, attempts, last_error = cur.fetchone()
+        self.assertEqual(status, "pending")
+        self.assertEqual(attempts, 0)
+        self.assertIsNone(last_error)
 
     def test_job_stl_legacy_de_cliente_se_cierra_sin_emitir_movimientos(self):
         ingreso_id = self._insert_ingreso(serial="SN-LEGACY-CLIENT", numero_interno="")
@@ -3784,7 +4397,7 @@ class BejermanSyncTest(TestCase):
         ingreso_id = self._insert_ingreso(
             serial="SN-OWN-READY",
             numero_interno="MG 0001",
-            estado="en_reparacion",
+            estado="reparar",
             ubicacion_id=self.taller_id,
             customer_id=self.mg_customer_id,
         )
@@ -3802,7 +4415,7 @@ class BejermanSyncTest(TestCase):
         ingreso_id = self._insert_ingreso(
             serial="SN-OWN-CONTROL",
             numero_interno="MG 0002",
-            estado="en_reparacion",
+            estado="reparar",
             ubicacion_id=self.taller_id,
             customer_id=self.mg_customer_id,
         )
@@ -3818,7 +4431,7 @@ class BejermanSyncTest(TestCase):
     def test_controlado_sin_defecto_devolucion_demo_encola_str_a_val(self):
         ingreso_id = self._insert_ingreso(
             serial="SN-DEMO-CONTROL",
-            estado="en_reparacion",
+            estado="reparar",
             ubicacion_id=self.taller_id,
             motivo="devolución demo",
         )
@@ -3838,7 +4451,7 @@ class BejermanSyncTest(TestCase):
         ingreso_id = self._insert_ingreso(
             serial="SN-DEMO-MG-CONTROL",
             numero_interno="MG 0009",
-            estado="en_reparacion",
+            estado="reparar",
             ubicacion_id=self.taller_id,
             customer_id=self.mg_customer_id,
             motivo="devolución demo",
@@ -3857,7 +4470,7 @@ class BejermanSyncTest(TestCase):
         ingreso_id = self._insert_ingreso(
             serial="SN-CLIENT-MG-CODE",
             numero_interno="MG 0007",
-            estado="en_reparacion",
+            estado="reparar",
             ubicacion_id=self.taller_id,
         )
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_token(self.jefe)}")
@@ -3874,7 +4487,7 @@ class BejermanSyncTest(TestCase):
         ingreso_id = self._insert_ingreso(
             serial="SN-CE-READY",
             numero_interno="CE 0002",
-            estado="en_reparacion",
+            estado="reparar",
             ubicacion_id=self.taller_id,
         )
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_token(self.jefe)}")
@@ -3890,7 +4503,7 @@ class BejermanSyncTest(TestCase):
         ingreso_id = self._insert_ingreso(
             serial="SN-CONTROL-MG",
             n_de_control="MG 2562",
-            estado="en_reparacion",
+            estado="reparar",
             ubicacion_id=self.taller_id,
         )
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_token(self.jefe)}")
@@ -3956,6 +4569,93 @@ class BejermanSyncTest(TestCase):
         response_payload = self._json_value(job["response_payload"])
         self.assertIn("sal", response_payload)
         self.assertIn("target_stock_entry", response_payload)
+
+    def test_transferencia_a_stc_usa_articulo_real_de_str_y_no_mapeo_de_otro_deposito(self):
+        serial = "SN-STC-ARTICULO-ORIGEN"
+        ingreso_id = self._insert_ingreso(serial=serial, numero_interno="MG 7788")
+        event_id = self._insert_liberado_event(ingreso_id)
+        self._insert_mapping(article_code="ART-STR-REAL")
+        enqueue_client_ready_transfer_for_ingreso(ingreso_id, event_id)
+        with connection.cursor() as cur:
+            cur.execute(
+                "UPDATE bejerman_sync_jobs SET article_code=%s WHERE ingreso_id=%s",
+                ["ART-VAL-ANTERIOR", ingreso_id],
+            )
+
+        # El puente puede devolver todos los depósitos aunque se consulte STC.
+        # La partida está en STR con otro artículo y la transferencia debe usar
+        # ese artículo para que Bejerman valide la SAL.
+        stock_snapshot = [
+            {
+                "Comprobante_ArtPartida": serial,
+                "Comprobante_ArtDeposito": "VAL",
+                "Comprobante_Art_CodGen": "ART-VAL-ANTERIOR",
+                "Stock": 984,
+            },
+            {
+                "Comprobante_ArtPartida": serial,
+                "Comprobante_ArtDeposito": "STR",
+                "Comprobante_Art_CodGen": "ART-STR-REAL",
+                "Stock": 1,
+            },
+        ]
+        fake = FakeBejermanClient(
+            deposit_records={
+                "STC": stock_snapshot,
+                "STR": stock_snapshot,
+            }
+        )
+
+        with _bejerman_settings():
+            stats = process_bejerman_jobs(client=fake)
+
+        self.assertEqual(stats["succeeded"], 1)
+        self.assertEqual(len(fake.movements), 2)
+        sal = fake.movements[0][0]
+        ent = fake.movements[1][0]
+        self.assertEqual(sal["Comprobante_Tipo"], "SAL")
+        self.assertEqual(sal["Comprobante_ArtDeposito"], "STR")
+        self.assertEqual(sal["Comprobante_Art_CodGen"], "ART-STR-REAL")
+        self.assertEqual(ent["Comprobante_Tipo"], "ENT")
+        self.assertEqual(ent["Comprobante_ArtDeposito"], "STC")
+        self.assertEqual(ent["Comprobante_Art_CodGen"], "ART-STR-REAL")
+        job = self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STC)
+        self.assertEqual(job["status"], "succeeded")
+        self.assertEqual(job["article_code"], "ART-STR-REAL")
+        resolution = self._json_value(job["request_payload"])["stock_article_resolution"]
+        self.assertEqual(resolution["source"], "positive_source_stock")
+        self.assertEqual(resolution["source_deposit"], "STR")
+        self.assertEqual(resolution["confirmed_article_code"], "ART-STR-REAL")
+
+    def test_transferencia_a_stc_no_mueve_partida_si_contradice_articulo_confirmado(self):
+        serial = "SN-STC-ARTICULO-CONFLICTO"
+        ingreso_id = self._insert_ingreso(serial=serial, numero_interno="MG 7789")
+        event_id = self._insert_liberado_event(ingreso_id)
+        self._insert_mapping(article_code="ART-CONCENTRADOR")
+        enqueue_client_ready_transfer_for_ingreso(ingreso_id, event_id)
+        fake = FakeBejermanClient(
+            deposit_records={
+                "STC": [],
+                "STR": [
+                    {
+                        "Comprobante_ArtPartida": serial,
+                        "Comprobante_ArtDeposito": "STR",
+                        "Comprobante_Art_CodGen": "ART-MASCARA",
+                        "Stock": 1,
+                    }
+                ],
+            }
+        )
+
+        with _bejerman_settings():
+            stats = process_bejerman_jobs(client=fake)
+
+        self.assertEqual(stats["blocked"], 1)
+        self.assertEqual(fake.movements, [])
+        job = self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STC)
+        self.assertEqual(job["status"], "blocked")
+        self.assertIn("artículo ART-MASCARA en STR", job["last_error"])
+        self.assertIn("artículo ART-CONCENTRADOR", job["last_error"])
 
     def test_worker_usa_empresa_del_job_mgbio(self):
         ingreso_id = self._insert_ingreso(
@@ -4488,7 +5188,7 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(job["status"], "succeeded")
         self.assertEqual(job["article_code"], "ART-MAPPED")
 
-    def test_partida_sin_stock_positivo_asienta_articulo_por_serie(self):
+    def test_partida_sin_stock_positivo_resuelve_articulo_del_job_sin_cambiar_mapeo_global(self):
         ingreso_id = self._enqueue_job(serial="SN-ZERO-STOCK")
         fake = FakeBejermanClient(
             source_records=[
@@ -4525,12 +5225,15 @@ class BejermanSyncTest(TestCase):
                 [self.model_id, normalize_article_variant("")],
             )
             row = cur.fetchone()
-        self.assertIsNotNone(row)
-        self.assertEqual(row[0], "ART-ZERO")
-        self.assertEqual(row[1], "auto")
-        self.assertEqual(self._json_value(row[2])["source"], "stock_transfer_partida")
+        # La evidencia de esta partida resuelve este movimiento. No demuestra
+        # que todos los equipos del modelo correspondan al mismo artículo.
+        self.assertIsNone(row)
+        self.assertEqual(self._json_value(job["request_payload"])["article_code"], "ART-ZERO")
 
-    def test_partida_en_destino_positivo_cierra_idempotente_sin_emitir_comprobantes(self):
+    def test_partida_en_destino_con_el_origen_todavia_cargado_emite_solo_la_sal(self):
+        # Una unidad no puede estar en los dos depósitos: si el destino ya la tiene y el origen
+        # también, la SAL de este traslado nunca se hizo. Cerrarlo sin movimientos dejaba el
+        # stock duplicado con el job en verde (OS 28054, 09/2026).
         ingreso_id = self._enqueue_job(serial="SN-DUP-DEP")
         fake = FakeBejermanClient(
             source_records=[
@@ -4555,10 +5258,122 @@ class BejermanSyncTest(TestCase):
             stats = process_bejerman_jobs(client=fake)
 
         self.assertEqual(stats["succeeded"], 1)
-        self.assertEqual(fake.movements, [])
+        self.assertEqual(len(fake.movements), 1)
+        sal = fake.movements[0][0]
+        self.assertEqual(sal["Comprobante_Tipo"], "SAL")
+        self.assertEqual(sal["Comprobante_ArtDeposito"], "STR")
+        self.assertEqual(sal["Comprobante_ArtPartida"], "SN-DUP-DEP")
+        self.assertEqual(sal["Comprobante_Art_CodGen"], "ART-CPAP")
+        self.assertTrue(sal["Comprobante_IdOrigen"].endswith("-DUP"))
         job = self._job_row(ingreso_id)
         self.assertEqual(job["status"], "succeeded")
-        self.assertTrue(self._json_value(job["request_payload"])["idempotent"])
+        request_payload = self._json_value(job["request_payload"])
+        self.assertTrue(request_payload["idempotent"])
+        self.assertTrue(request_payload["sal_done"])
+        self.assertEqual(request_payload["stock_duplicado_corregido"]["source_deposit"], "STR")
+
+    def test_partida_en_otro_deposito_no_frena_la_transferencia_desde_el_origen(self):
+        # Que Bejerman la tenga anotada también en VAL es una diferencia para
+        # conciliar después; el equipo está en STR y la entrega tiene que salir.
+        ingreso_id = self._enqueue_job(serial="SN-OTRO-DEP")
+        fake = FakeBejermanClient(
+            deposit_records={
+                "STR": [
+                    {
+                        "Comprobante_ArtPartida": "SN-OTRO-DEP",
+                        "Comprobante_ArtDeposito": "STR",
+                        "Comprobante_Art_CodGen": "ART-CPAP",
+                        "Stock": 1,
+                    }
+                ],
+                "STL": [
+                    {
+                        "Comprobante_ArtPartida": "SN-OTRO-DEP",
+                        "Comprobante_ArtDeposito": "VAL",
+                        "Comprobante_Art_CodGen": "ART-CPAP",
+                        "Stock": 1,
+                    }
+                ],
+            }
+        )
+
+        with _bejerman_settings():
+            stats = process_bejerman_jobs(client=fake)
+
+        self.assertEqual(stats["succeeded"], 1)
+        sal = fake.movements[0][0]
+        ent = fake.movements[1][0]
+        self.assertEqual(sal["Comprobante_Tipo"], "SAL")
+        self.assertEqual(sal["Comprobante_ArtDeposito"], "STR")
+        self.assertEqual(ent["Comprobante_Tipo"], "ENT")
+        self.assertEqual(ent["Comprobante_ArtDeposito"], "STL")
+        job = self._job_row(ingreso_id)
+        self.assertEqual(job["status"], "succeeded")
+        conciliacion = self._json_value(job["request_payload"])["stock_conciliation"]
+        self.assertEqual(conciliacion["found_in"], ["VAL"])
+
+    def test_partida_solo_en_otro_deposito_se_transfiere_desde_ahi(self):
+        ingreso_id = self._enqueue_job(serial="SN-SOLO-VAL")
+        fake = FakeBejermanClient(
+            deposit_records={
+                "STR": [],
+                "STL": [
+                    {
+                        "Comprobante_ArtPartida": "SN-SOLO-VAL",
+                        "Comprobante_ArtDeposito": "VAL",
+                        "Comprobante_Art_CodGen": "ART-CPAP",
+                        "Stock": 1,
+                    }
+                ],
+            }
+        )
+
+        with _bejerman_settings():
+            stats = process_bejerman_jobs(client=fake)
+
+        self.assertEqual(stats["succeeded"], 1)
+        # Se descuenta de donde Bejerman lo tiene: así el stock se mueve en vez
+        # de duplicarse en el destino.
+        sal = fake.movements[0][0]
+        ent = fake.movements[1][0]
+        self.assertEqual(sal["Comprobante_Tipo"], "SAL")
+        self.assertEqual(sal["Comprobante_ArtDeposito"], "VAL")
+        self.assertEqual(ent["Comprobante_Tipo"], "ENT")
+        self.assertEqual(ent["Comprobante_ArtDeposito"], "STL")
+        job = self._job_row(ingreso_id)
+        self.assertEqual(job["status"], "succeeded")
+        self.assertEqual(self._json_value(job["request_payload"])["source_stock_deposit"], "VAL")
+
+    def test_partida_en_varios_depositos_ajenos_sigue_bloqueando(self):
+        ingreso_id = self._enqueue_job(serial="SN-VARIOS-DEP")
+        fake = FakeBejermanClient(
+            deposit_records={
+                "STR": [],
+                "STL": [
+                    {
+                        "Comprobante_ArtPartida": "SN-VARIOS-DEP",
+                        "Comprobante_ArtDeposito": "VAL",
+                        "Comprobante_Art_CodGen": "ART-CPAP",
+                        "Stock": 1,
+                    },
+                    {
+                        "Comprobante_ArtPartida": "SN-VARIOS-DEP",
+                        "Comprobante_ArtDeposito": "DES",
+                        "Comprobante_Art_CodGen": "ART-CPAP",
+                        "Stock": 1,
+                    },
+                ],
+            }
+        )
+
+        with _bejerman_settings():
+            stats = process_bejerman_jobs(client=fake)
+
+        self.assertEqual(stats["blocked"], 1)
+        self.assertEqual(fake.movements, [])
+        job = self._job_row(ingreso_id)
+        self.assertEqual(job["status"], "blocked")
+        self.assertIn("no se puede saber de cuál descontar", job["last_error"])
 
     def test_stock_fix_dry_run_detecta_duplicado_mismo_deposito(self):
         self._insert_ingreso(serial="SN-STOCK-DUP", numero_interno="MG 6100")
@@ -4761,6 +5576,141 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(job["status"], "blocked")
         self.assertIn("ya tiene stock positivo", job["last_error"])
 
+    def _block_job(self, job_id, last_error="La partida no tiene stock positivo en STR"):
+        with connection.cursor() as cur:
+            cur.execute(
+                "UPDATE bejerman_sync_jobs SET status='blocked', last_error=%s WHERE id=%s",
+                [last_error, job_id],
+            )
+
+    def test_ver_en_bejerman_solo_lee_y_guarda_donde_esta_el_equipo(self):
+        ingreso_id = self._enqueue_job(serial="SN-DIAG")
+        job = self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STL)
+        self._block_job(job["id"])
+        # ObtenerStockPartida trae todos los depósitos en una sola consulta.
+        fake = FakeBejermanClient(
+            deposit_records={
+                "": [
+                    {
+                        "Comprobante_ArtPartida": "SN-DIAG",
+                        "Comprobante_ArtDeposito": "VAL",
+                        "Comprobante_Art_CodGen": "ART-CPAP",
+                        "Stock": 1,
+                    }
+                ]
+            }
+        )
+
+        with _bejerman_settings():
+            diagnosis = diagnose_job_stock(job["id"], self.jefe.id, client=fake)
+
+        self.assertEqual(diagnosis["verdict"], "elsewhere")
+        self.assertEqual([option["action"] for option in diagnosis["options"]], ["move_from", "discard"])
+        self.assertEqual(diagnosis["options"][0]["deposit"], "VAL")
+        self.assertEqual(fake.movements, [])
+        stored = self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STL)
+        self.assertEqual(stored["status"], "blocked")
+        self.assertEqual(self._json_value(stored["response_payload"])["diagnosis"]["verdict"], "elsewhere")
+
+    def test_mover_desde_donde_esta_solo_si_bejerman_confirma_el_deposito(self):
+        ingreso_id = self._enqueue_job(serial="SN-MOVE")
+        job = self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STL)
+        self._block_job(job["id"])
+        fake = FakeBejermanClient(
+            deposit_records={
+                "": [
+                    {
+                        "Comprobante_ArtPartida": "SN-MOVE",
+                        "Comprobante_ArtDeposito": "VAL",
+                        "Comprobante_Art_CodGen": "ART-CPAP",
+                        "Stock": 1,
+                    }
+                ]
+            }
+        )
+
+        with _bejerman_settings():
+            with self.assertRaisesMessage(BejermanBlockedError, "no tiene la partida SN-MOVE en STC"):
+                change_job_source_deposit(job["id"], "STC", self.jefe.id, client=fake)
+            self.assertEqual(self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STL)["source_deposit"], job["source_deposit"])
+            result = change_job_source_deposit(job["id"], "val", self.jefe.id, client=fake)
+
+        self.assertEqual(result["source_deposit"], "VAL")
+        updated = self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STL)
+        self.assertEqual(updated["source_deposit"], "VAL")
+        override = self._json_value(updated["request_payload"])["source_override"]
+        self.assertEqual(override["previousSourceDeposit"], str(job["source_deposit"]).upper())
+        self.assertEqual(override["actorUserId"], self.jefe.id)
+        self.assertEqual(fake.movements, [])
+
+    def test_reintentar_moviendo_desde_otro_deposito(self):
+        ingreso_id = self._enqueue_job(serial="SN-MOVE-VIEW")
+        job = self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STL)
+        self._block_job(job["id"])
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_token(self.jefe)}")
+
+        with (
+            patch(
+                "service.views.bejerman_views.change_job_source_deposit",
+                side_effect=BejermanBlockedError("Bejerman no tiene la partida SN-MOVE-VIEW en STC: no se cambió nada."),
+            ),
+            patch("service.views.bejerman_views.process_bejerman_jobs") as process,
+        ):
+            response = self.client.post(f"/api/bejerman/jobs/{job['id']}/retry/", {"move_from": "STC"}, format="json")
+        self.assertEqual(response.status_code, 409, response.data)
+        process.assert_not_called()
+        self.assertEqual(self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STL)["status"], "blocked")
+
+        with (
+            patch("service.views.bejerman_views.change_job_source_deposit") as change,
+            patch("service.views.bejerman_views.process_bejerman_jobs", return_value={"succeeded": 1}) as process,
+        ):
+            response = self.client.post(f"/api/bejerman/jobs/{job['id']}/retry/", {"move_from": "VAL"}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        change.assert_called_once_with(job["id"], "VAL", self.jefe.id)
+        process.assert_called_once_with(job_id=job["id"], actor_user_id=self.jefe.id)
+
+    def test_verificar_ris_en_revision_deja_los_comprobantes_encontrados(self):
+        ingreso_id = self._insert_ingreso(serial="SN-RIS-REV")
+        with connection.cursor() as cur:
+            cur.execute(
+                "INSERT INTO bejerman_ingreso_remitos (ingreso_id, status) VALUES (%s, 'failed_review') RETURNING id",
+                [ingreso_id],
+            )
+            process_id = int(cur.fetchone()[0])
+        found = {
+            "status": "ok",
+            "candidates": [
+                {
+                    "remitoNumber": "RIS R 00004-00005305",
+                    "type": "RIS",
+                    "letter": "R",
+                    "pointOfSale": "00004",
+                    "number": "00005305",
+                    "issueDate": "2026-10-08",
+                    "customerName": "Cliente Bejerman",
+                    "otherItemCount": 1,
+                }
+            ],
+        }
+
+        with patch("service.bejerman_remito_lookup.search_remitos_by_serial", return_value=found) as search:
+            result = search_ingreso_remito_in_bejerman(process_id, self.jefe.id)
+
+        search.assert_called_once()
+        self.assertEqual(search.call_args.kwargs["flow"], "ingress")
+        candidate = result["candidates"][0]
+        self.assertEqual(candidate["remitoNumber"], "RIS R 00004-00005305")
+        self.assertEqual(candidate["comprobanteNumero"], "00005305")
+        self.assertIn("1 equipo más en el mismo remito", candidate["mensaje"])
+        with connection.cursor() as cur:
+            cur.execute("SELECT status, response_payload FROM bejerman_ingreso_remitos WHERE id=%s", [process_id])
+            status, payload = cur.fetchone()
+        # Sólo deja anotado lo encontrado: adoptarlo sigue siendo decisión de una persona.
+        self.assertEqual(status, "failed_review")
+        self.assertEqual(self._json_value(payload)["verification"]["candidates"][0]["remitoNumber"], "RIS R 00004-00005305")
+
+    @override_settings(BEJERMAN_SYNC_ENABLED=True)
     def test_endpoints_listado_retry_y_mapeo(self):
         ingreso_id = self._enqueue_job(serial="SN-ENDPOINTS")
         job = self._job_row(ingreso_id, SYNC_TYPE_STOCK_STR_TO_STL)
@@ -4777,7 +5727,19 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(response.data["counters"]["blocked"], 1)
         self.assertEqual(response.data["items"][0]["id"], job["id"])
 
-        response = self.client.post(f"/api/bejerman/jobs/{job['id']}/retry/", {}, format="json")
+        # El panel filtra por grupos de estados: varios separados por coma.
+        problem_statuses = {"failed_review", "failed", "blocked"}
+        response = self.client.get("/api/bejerman/jobs/?status=failed_review,failed,blocked&q=SN-ENDPOINTS")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn(job["id"], [item["id"] for item in response.data["items"]])
+        self.assertTrue(all(item["status"] in problem_statuses for item in response.data["items"]))
+        response = self.client.get("/api/bejerman/jobs/?status=succeeded,generated&q=SN-ENDPOINTS")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertNotIn(job["id"], [item["id"] for item in response.data["items"]])
+
+        with patch("service.views.bejerman_views.process_bejerman_jobs", return_value={"succeeded": 0}) as process:
+            response = self.client.post(f"/api/bejerman/jobs/{job['id']}/retry/", {}, format="json")
+        process.assert_called_once_with(job_id=job["id"], actor_user_id=self.jefe.id)
 
         self.assertEqual(response.status_code, 200, response.data)
         self.assertEqual(response.data["status"], "pending")
@@ -5218,6 +6180,30 @@ class BejermanSyncTest(TestCase):
 
         self.assertEqual(response.status_code, 409, response.data)
         self.assertIn("NEXORA no emite ENT/RIS de ingreso", response.data["detail"])
+
+    def test_listado_bejerman_muestra_el_pase_a_des_trabado_de_una_os_en_baja(self):
+        # La baja es la que encola el pase a DES: esconderlo por el estado de su propia OS
+        # dejaba invisible cualquier pase a DES trabado (OS 29587, 09/2026). Otro job
+        # trabado de la misma OS sí queda viejo con la baja y sigue oculto.
+        ingreso_id = self._insert_ingreso(
+            serial="SN-BAJA-VISIBLE",
+            numero_interno="MG 7794",
+            customer_id=self.mg_customer_id,
+        )
+        baja = enqueue_stock_baja_for_ingreso(ingreso_id, actor_user_id=self.admin.id)
+        transfer = enqueue_stock_transfer_for_ingreso(ingreso_id, actor_user_id=self.admin.id)
+        with connection.cursor() as cur:
+            cur.execute("UPDATE ingresos SET estado='baja' WHERE id=%s", [ingreso_id])
+            cur.execute(
+                "UPDATE bejerman_sync_jobs SET status='blocked', last_error='trabado' WHERE id = ANY(%s)",
+                [[baja["id"], transfer["id"]]],
+            )
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {issue_token(self.jefe)}")
+        response = self.client.get("/api/bejerman/jobs/?q=SN-BAJA-VISIBLE")
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual([item["id"] for item in response.data["items"]], [baja["id"]])
 
     def test_listado_bejerman_filtra_y_muestra_empresa(self):
         sepid_ingreso_id = self._insert_ingreso(

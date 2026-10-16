@@ -1,4 +1,5 @@
-import { normalizeRole } from "./authz";
+// Extensión explícita: sin ella `node --test` no resuelve el módulo.
+import { normalizeRole } from "./authz.js";
 
 export const PERMISSION_CODES = {
   PAGE_HOME_SEARCH: "page.home_search",
@@ -29,9 +30,11 @@ export const PERMISSION_CODES = {
   ACTION_INGRESO_EDIT_LOCATION: "action.ingreso.edit_location",
   ACTION_INGRESO_EDIT_DELIVERY: "action.ingreso.edit_delivery",
   ACTION_INGRESO_REPAIR_TRANSITIONS: "action.ingreso.repair_transitions",
+  ACTION_INGRESO_DEVICE_SWAP: "action.ingreso.device_swap",
   ACTION_INGRESO_MANAGE_DERIVATIONS: "action.ingreso.manage_derivations",
   ACTION_INGRESO_BAJA_ALTA: "action.ingreso.baja_alta",
   ACTION_INGRESO_FORCE_HISTORICAL: "action.ingreso.force_historical",
+  ACTION_INGRESO_RESOLVE_OPEN_CONFLICT: "action.ingreso.resolve_open_conflict",
   ACTION_INGRESO_PRINT_EXIT_ORDER: "action.ingreso.print_exit_order",
   ACTION_INGRESO_EMIT_INGRESS_ORDER: "action.ingreso.emit_ingress_order",
   ACTION_INGRESO_FIX_RIS_PREFLIGHT: "action.ingreso.fix_ris_preflight",
@@ -45,6 +48,7 @@ export const PERMISSION_CODES = {
   ACTION_SPARE_PARTS_MANAGE: "action.spare_parts.manage",
   ACTION_SPARE_PARTS_MANAGE_24H_PERMISSIONS: "action.spare_parts.manage_24h_permissions",
   ACTION_DEVICES_PREVENTIVOS_MANAGE: "action.devices_preventivos.manage",
+  ACTION_DEVICES_PREVENTIVOS_CREATE: "action.devices_preventivos.create",
   ACTION_METRICS_CONFIGURE: "action.metrics.configure",
   ACTION_BEJERMAN_SYNC_MANAGE: "action.bejerman_sync.manage",
   ACTION_BEJERMAN_PURCHASE_ENTRIES_MANAGE: "action.bejerman_purchase_entries.manage",
@@ -63,9 +67,19 @@ export const PERMISSION_CODES = {
   ACTION_ROUTE_SHEET_POSTPONE: "action.route_sheet.postpone",
   ACTION_BILLING_VIEW: "action.billing.view",
   ACTION_BILLING_REGISTER_OS_INVOICE: "action.billing.register_os_invoice",
+  PAGE_WORK_DASHBOARD: "page.work_dashboard",
+  PAGE_CUSTOMER_CATALOG: "page.customer_catalog",
+  ACTION_INGRESO_AUTHORIZE_REPAIR: "action.ingreso.authorize_repair",
+  ACTION_INGRESO_UNCHECK_RENTAL: "action.ingreso.uncheck_rental",
+  ACTION_SPARE_PARTS_VIEW_COSTS: "action.spare_parts.view_costs",
+  ACTION_DEVICES_PREVENTIVOS_CREATE_OWN: "action.devices_preventivos.create_own",
+  ACTION_WORK_DASHBOARD_CONFIGURE: "action.work_dashboard.configure",
+  ACTION_BEJERMAN_SYNC_FORCE_STOCK_ENTRY: "action.bejerman_sync.force_stock_entry",
+  ACTION_DELIVERY_ORDER_EDIT_DISCOUNTS: "action.delivery_order.edit_discounts",
+  ACTION_DELIVERY_ORDER_SYNC_DRIVE: "action.delivery_order.sync_drive",
 };
 
-const ROLE_DEFAULT_PERMISSIONS = {
+export const ROLE_DEFAULT_PERMISSIONS = {
   tecnico: new Set([
     PERMISSION_CODES.PAGE_HOME_SEARCH,
     PERMISSION_CODES.PAGE_GENERAL_CLIENTE,
@@ -83,6 +97,8 @@ const ROLE_DEFAULT_PERMISSIONS = {
     PERMISSION_CODES.ACTION_INGRESO_PRINT_BARCODE,
     PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE,
     PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_MANAGE,
+    PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_CREATE_OWN,
+    PERMISSION_CODES.PAGE_WORK_DASHBOARD,
   ]),
   admin: new Set([
     PERMISSION_CODES.PAGE_HOME_SEARCH,
@@ -106,6 +122,7 @@ const ROLE_DEFAULT_PERMISSIONS = {
     PERMISSION_CODES.ACTION_INGRESO_EDIT_LOCATION,
     PERMISSION_CODES.ACTION_INGRESO_EDIT_DELIVERY,
     PERMISSION_CODES.ACTION_INGRESO_REPAIR_TRANSITIONS,
+    PERMISSION_CODES.ACTION_INGRESO_DEVICE_SWAP,
     PERMISSION_CODES.ACTION_INGRESO_MANAGE_DERIVATIONS,
     PERMISSION_CODES.ACTION_INGRESO_BAJA_ALTA,
     PERMISSION_CODES.ACTION_INGRESO_FORCE_HISTORICAL,
@@ -125,6 +142,14 @@ const ROLE_DEFAULT_PERMISSIONS = {
     PERMISSION_CODES.ACTION_DELIVERY_ORDER_UPDATE_REMITO_LOCATION,
     PERMISSION_CODES.ACTION_ROUTE_SHEET_MANAGE,
     PERMISSION_CODES.ACTION_ROUTE_SHEET_COMPLETE,
+    PERMISSION_CODES.ACTION_INGRESO_RESOLVE_OPEN_CONFLICT,
+    PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_CREATE_OWN,
+    PERMISSION_CODES.PAGE_WORK_DASHBOARD,
+    PERMISSION_CODES.PAGE_CUSTOMER_CATALOG,
+    PERMISSION_CODES.ACTION_WORK_DASHBOARD_CONFIGURE,
+    PERMISSION_CODES.ACTION_SPARE_PARTS_VIEW_COSTS,
+    PERMISSION_CODES.ACTION_DELIVERY_ORDER_EDIT_DISCOUNTS,
+    PERMISSION_CODES.ACTION_DELIVERY_ORDER_SYNC_DRIVE,
   ]),
   ventas: new Set([
     PERMISSION_CODES.PAGE_HOME_SEARCH,
@@ -170,6 +195,12 @@ const ROLE_DEFAULT_PERMISSIONS = {
     PERMISSION_CODES.ACTION_DELIVERY_ORDER_GENERATE_BEJERMAN_REMITO,
     PERMISSION_CODES.ACTION_DELIVERY_ORDER_ASSIGN_ARTICLES,
     PERMISSION_CODES.ACTION_ROUTE_SHEET_MANAGE,
+    PERMISSION_CODES.ACTION_INGRESO_RESOLVE_OPEN_CONFLICT,
+    PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_CREATE_OWN,
+    PERMISSION_CODES.PAGE_WORK_DASHBOARD,
+    PERMISSION_CODES.PAGE_CUSTOMER_CATALOG,
+    PERMISSION_CODES.ACTION_DELIVERY_ORDER_EDIT_DISCOUNTS,
+    PERMISSION_CODES.ACTION_DELIVERY_ORDER_SYNC_DRIVE,
   ]),
   jefe_veedor: new Set([
     PERMISSION_CODES.PAGE_HOME_SEARCH,
@@ -198,6 +229,7 @@ const ROLE_DEFAULT_PERMISSIONS = {
     PERMISSION_CODES.ACTION_INGRESO_EDIT_LOCATION,
     PERMISSION_CODES.ACTION_INGRESO_EDIT_DELIVERY,
     PERMISSION_CODES.ACTION_INGRESO_REPAIR_TRANSITIONS,
+    PERMISSION_CODES.ACTION_INGRESO_DEVICE_SWAP,
     PERMISSION_CODES.ACTION_INGRESO_MANAGE_DERIVATIONS,
     PERMISSION_CODES.ACTION_INGRESO_BAJA_ALTA,
     PERMISSION_CODES.ACTION_INGRESO_FORCE_HISTORICAL,
@@ -223,6 +255,14 @@ const ROLE_DEFAULT_PERMISSIONS = {
     PERMISSION_CODES.ACTION_DELIVERY_ORDER_ASSIGN_ARTICLES,
     PERMISSION_CODES.ACTION_BILLING_VIEW,
     PERMISSION_CODES.ACTION_BILLING_REGISTER_OS_INVOICE,
+    PERMISSION_CODES.ACTION_INGRESO_RESOLVE_OPEN_CONFLICT,
+    PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_CREATE_OWN,
+    PERMISSION_CODES.PAGE_WORK_DASHBOARD,
+    PERMISSION_CODES.PAGE_CUSTOMER_CATALOG,
+    PERMISSION_CODES.ACTION_WORK_DASHBOARD_CONFIGURE,
+    PERMISSION_CODES.ACTION_SPARE_PARTS_VIEW_COSTS,
+    PERMISSION_CODES.ACTION_INGRESO_AUTHORIZE_REPAIR,
+    PERMISSION_CODES.ACTION_BEJERMAN_SYNC_FORCE_STOCK_ENTRY,
   ]),
   recepcion: new Set([
     PERMISSION_CODES.PAGE_HOME_SEARCH,
@@ -235,6 +275,9 @@ const ROLE_DEFAULT_PERMISSIONS = {
     PERMISSION_CODES.PAGE_ROUTE_SHEET,
     PERMISSION_CODES.PAGE_BEJERMAN_PURCHASE_ENTRIES,
     PERMISSION_CODES.ACTION_INGRESO_CREATE,
+    // Recepción registra el cambio de equipo desde el mostrador sin tener
+    // repair_transitions ni acceso a la pestaña de diagnóstico.
+    PERMISSION_CODES.ACTION_INGRESO_DEVICE_SWAP,
     PERMISSION_CODES.ACTION_INGRESO_EMIT_INGRESS_ORDER,
     PERMISSION_CODES.ACTION_INGRESO_FIX_RIS_PREFLIGHT,
     PERMISSION_CODES.ACTION_INGRESO_PRINT_BARCODE,
@@ -249,6 +292,12 @@ const ROLE_DEFAULT_PERMISSIONS = {
     PERMISSION_CODES.ACTION_DELIVERY_ORDER_ASSIGN_ARTICLES,
     PERMISSION_CODES.ACTION_ROUTE_SHEET_MANAGE,
     PERMISSION_CODES.ACTION_ROUTE_SHEET_COMPLETE,
+    // Estos tres ya los tenía recepción en el backend y faltaban acá.
+    PERMISSION_CODES.PAGE_DEVICES_PREVENTIVOS,
+    PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_CREATE,
+    PERMISSION_CODES.ACTION_INGRESO_RESOLVE_OPEN_CONFLICT,
+    PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_CREATE_OWN,
+    PERMISSION_CODES.PAGE_WORK_DASHBOARD,
   ]),
   cobranzas: new Set([
     PERMISSION_CODES.PAGE_DELIVERY_ORDERS,
@@ -257,6 +306,7 @@ const ROLE_DEFAULT_PERMISSIONS = {
     PERMISSION_CODES.ACTION_DELIVERY_ORDER_UPDATE_REMITO_LOCATION,
     PERMISSION_CODES.ACTION_BILLING_VIEW,
     PERMISSION_CODES.ACTION_BILLING_REGISTER_OS_INVOICE,
+    PERMISSION_CODES.PAGE_WORK_DASHBOARD,
   ]),
   logistica: new Set([
     PERMISSION_CODES.PAGE_ROUTE_SHEET,
@@ -272,7 +322,22 @@ ROLE_DEFAULT_PERMISSIONS.supervisor = new Set([
   ...ROLE_DEFAULT_PERMISSIONS.recepcion,
   PERMISSION_CODES.ACTION_ROUTE_SHEET_POSTPONE,
   PERMISSION_CODES.ACTION_DELIVERY_ORDER_CORRECT_COMMERCIAL_TERMS,
+  PERMISSION_CODES.ACTION_BEJERMAN_SYNC_FORCE_STOCK_ENTRY,
 ]);
+
+// jefe_suplente: todo menos la configuración de usuarios. Se define por resta y no
+// enumerando los 62 códigos, porque una lista escrita a mano se desincroniza del
+// backend en cuanto alguien agrega un permiso nuevo, y el síntoma sería una pantalla
+// que el suplente ve en el menú y que después le rebota.
+export const SUPLENTE_EXCLUDED_PERMISSIONS = new Set([
+  PERMISSION_CODES.PAGE_USERS,
+  PERMISSION_CODES.ACTION_USERS_MANAGE,
+  PERMISSION_CODES.ACTION_USERS_MANAGE_PERMISSIONS,
+]);
+
+ROLE_DEFAULT_PERMISSIONS.jefe_suplente = new Set(
+  Object.values(PERMISSION_CODES).filter((code) => !SUPLENTE_EXCLUDED_PERMISSIONS.has(code)),
+);
 
 export function normalizePermissionsMap(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
@@ -282,6 +347,47 @@ export function normalizePermissionsMap(raw) {
     out[String(code)] = !!value;
   });
   return out;
+}
+
+export function hasCustomPermissions(user) {
+  if (!user) return false;
+  const role = normalizeRole(user.rol);
+  if (!role || role === "jefe") return false;
+  const defaultSet = ROLE_DEFAULT_PERMISSIONS[role];
+  if (!defaultSet) return false;
+
+  // El backend manda el detalle en `custom_permissions` ({code: "allow" | "deny"}).
+  // Sólo un `allow` sobre un permiso que el rol no trae de fábrica amplía lo que el
+  // usuario puede abrir. Un `deny` le SACA una pantalla: contarlo como
+  // "personalizado" devolvía el menú completo justo cuando el usuario tiene menos
+  // permisos que el rol base, que es exactamente al revés.
+  const overrides =
+    user.custom_permissions && typeof user.custom_permissions === "object"
+      ? user.custom_permissions
+      : {};
+  const overrideCodes = Object.keys(overrides);
+  if (overrideCodes.length > 0) {
+    return overrideCodes.some(
+      (code) =>
+        String(overrides[code] ?? "").trim().toLowerCase() === "allow" && !defaultSet.has(code),
+    );
+  }
+
+  // Respuestas viejas que sólo traen el contador: no dicen si el override suma o
+  // resta, y sin ese dato el lado seguro es el menú completo.
+  if (user.has_custom_permissions) return true;
+  if (Number(user.permisos_personalizados || 0) > 0) return true;
+
+  // Último recurso: comparar el mapa efectivo contra el default del rol. Sólo cuenta
+  // lo que el usuario tiene DE MÁS; que le falte un permiso del rol no agranda el menú.
+  const userMap = normalizePermissionsMap(user.permissions);
+  for (const code of Object.values(PERMISSION_CODES)) {
+    if (defaultSet.has(code)) continue;
+    if (Object.prototype.hasOwnProperty.call(userMap, code) && Boolean(userMap[code])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function hasRoleFallbackPermission(user, code) {

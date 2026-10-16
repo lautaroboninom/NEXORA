@@ -8,7 +8,7 @@ import secrets
 from django.conf import settings
 from django.contrib.auth.hashers import make_password
 from django.core.mail import send_mail
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import permissions
 from rest_framework.decorators import api_view, permission_classes
@@ -31,7 +31,7 @@ from ..bejerman_user_credentials import (
 )
 from ..ip_utils import get_client_ip
 from ..models import User
-from ..permissions import resolve_effective_permissions
+from ..permissions import _fetch_overrides, resolve_effective_permissions
 from .helpers import (
     COOLDOWN_MIN,
     TOKEN_TTL_MIN,
@@ -71,16 +71,17 @@ def _record_successful_login(request, user_id: int) -> None:
         getattr(request, "META", {}).get("HTTP_USER_AGENT", "") or ""
     )[:512]
     try:
-        q(
-            """
-            UPDATE users
-               SET last_login_at = CURRENT_TIMESTAMP,
-                   last_login_ip = %s,
-                   last_login_user_agent = %s
-             WHERE id = %s
-            """,
-            [login_ip, user_agent or None, int(user_id)],
-        )
+        with transaction.atomic():
+            q(
+                """
+                UPDATE users
+                   SET last_login_at = CURRENT_TIMESTAMP,
+                       last_login_ip = %s,
+                       last_login_user_agent = %s
+                 WHERE id = %s
+                """,
+                [login_ip, user_agent or None, int(user_id)],
+            )
     except Exception:
         logger.exception(
             "No se pudo registrar el último acceso del usuario.",
@@ -123,22 +124,29 @@ def _bejerman_seller_code_status(user_id: int | None, role: str | None) -> dict:
 
 
 def _auth_user_payload(user, permissions_map=None) -> tuple[dict, dict]:
+    uid = getattr(user, "id", None)
+    role = getattr(user, "rol", "")
+    overrides = _fetch_overrides(uid) if uid else {}
     permissions_map = permissions_map if permissions_map is not None else resolve_effective_permissions(
-        user_id=getattr(user, "id", None),
-        role=getattr(user, "rol", ""),
+        user_id=uid,
+        role=role,
+        overrides=overrides,
     )
-    bejerman_credentials = user_bejerman_credentials_status(getattr(user, "id", None))
+    bejerman_credentials = user_bejerman_credentials_status(uid)
     bejerman_seller_code = _bejerman_seller_code_status(
-        getattr(user, "id", None),
-        getattr(user, "rol", ""),
+        uid,
+        role,
     )
     return (
         {
             "id": user.id,
             "nombre": getattr(user, "nombre", ""),
-            "rol": _normalize_role(getattr(user, "rol", "")),
+            "rol": _normalize_role(role),
             "email": getattr(user, "email", ""),
             "permissions": permissions_map,
+            "custom_permissions": overrides,
+            "has_custom_permissions": bool(overrides),
+            "permisos_personalizados": len(overrides),
             "bejermanCredentials": bejerman_credentials,
             "bejermanSellerCode": bejerman_seller_code,
         },

@@ -1,11 +1,14 @@
-﻿from django.db import connection, transaction
+from django.db import connection, transaction
+import re
 import time
 import json
 import logging
+from contextlib import nullcontext
 from types import SimpleNamespace
 from datetime import date, datetime, timedelta
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
+from django.utils.decorators import method_decorator
 from rest_framework import permissions
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
@@ -39,20 +42,39 @@ from .helpers import (
     money,
 )
 from .preventivos_sync import sync_plan_from_ingreso_fecha_servicio
+from .quotes_views import marcar_quote_no_aplica
 from .mg_state import is_mg_owner_device, normalize_mg, resolve_mg_flags
+from ..ingreso_duplicados import ingreso_es_de_hoy
+from ..mg_codes import normalize_mg_code, normalize_mg_input, sql_is_mg_code, sql_mg_key
+from ..release_gate import sql_presupuesto_bloquea_salida
 from ..rejected_budget import (
+    ensure_rejected_budget_charge_schema,
     get_rejected_quote_summary,
     get_stored_rejected_budget_fields,
     has_rejected_budget_charge_schema,
 )
+from ..derivations import (
+    active_derivation_block_payload,
+    attach_active_derivations,
+    get_active_derivation,
+)
 from ..bejerman_sync import (
     enqueue_client_ready_transfer_for_ingreso,
     enqueue_demo_ready_transfer_for_ingreso,
+    enqueue_location_transfer_for_ingreso,
     enqueue_stock_alta_for_ingreso,
     enqueue_stock_baja_for_ingreso,
     enqueue_stock_transfer_for_ingreso,
+    enqueue_stock_venta_for_ingreso,
     ingreso_is_demo_return,
     ingreso_is_internal_equipment,
+    ingreso_targets_rental_stock,
+)
+from ..constants import bejerman_deposit_for_location, canonical_location_name
+from ..rental_shelf import (
+    RENTAL_SHELF_LOCATION_NAME,
+    is_rental_shelf_location_name,
+    move_ingreso_to_rental_shelf,
 )
 from ..bejerman_sdk import (
     BejermanSDKClient,
@@ -76,7 +98,13 @@ from ..serializers import (
 )
 from ..permissions import require_any_permission, user_has_any_permission, user_has_permission
 from ..warranty import compute_warranty_from_sale_date
-from ..bejerman_sales import find_latest_sale_by_serial
+from ..bejerman_catalog_cache import (
+    article_descriptions,
+    deposit_response as cached_deposit_response,
+    last_good_deposit_response,
+    stock_rows as cached_stock_rows,
+)
+from ..bejerman_sales import find_latest_remito_by_serial, find_latest_sale_by_serial
 from ..bejerman_companies import require_company
 from ..bejerman_ris import (
     BejermanRisError,
@@ -92,22 +120,36 @@ from ..bejerman_ris import (
 from ..bejerman_rental_remito import (
     RentalRemitoError,
     execute_rental_remito_action,
+    fetch_rental_remito_pdf,
     get_rental_remito_state,
 )
+from ..bejerman_ingreso_conflicts import (
+    attach_remito_number as attach_conflict_remito_number,
+    record_conflict,
+)
 from ..notifications import (
+    filter_email_recipients_by_preference,
     notify_estado_patrimonial,
     notify_ingreso_asignado,
+    notify_ingreso_conflicto_abierto,
     notify_solicitud_asignacion,
     notify_solicitud_baja,
+    resolve_solicitud_asignacion,
+    solicitud_asignacion_email_recipients,
+    solicitud_asignacion_user_ids,
 )
 from ..patrimonial_notifications import notify_patrimonial_email
-from ..repair_ready_notifications import notify_repair_ready_for_remito
+from ..repair_ready_notifications import (
+    notify_no_se_repara_for_remito,
+    notify_repair_ready_for_remito,
+    resolve_presupuesto_rechazado_reparado,
+)
 
 
 SALE_TICKET_STATES = ("vendido_pendiente_entrega", "vendido_entregado")
 TECH_FINAL_REPAIR_STATES = ("reparado", "controlado_sin_defecto", "no_se_repara")
 REPAIR_CLOSE_STATES = ("liberado", "entregado", "alquilado", "baja", *SALE_TICKET_STATES)
-RESTOREABLE_REPAIR_STATES = ("diagnosticado", "presupuestado", "reparar", "derivado")
+RESTOREABLE_REPAIR_STATES = ("diagnosticado", "presupuestado", "reparar")
 
 
 def _compute_factory_warranty_from_bejerman_sale(
@@ -119,7 +161,12 @@ def _compute_factory_warranty_from_bejerman_sale(
     bejerman_sale_payload=None,
 ):
     serial = (numero_serie or "").strip()
-    sale_payload = find_latest_sale_by_serial(serial, company_key=company_key)
+    # La garantía de fábrica no depende de la empresa que factura la reparación: el mismo
+    # equipo puede haber salido por SEPID o por MG BIO (o por SEPID a MG BIO y de ahí al
+    # cliente final). Se busca la venta más reciente en todas las empresas; `company_key`
+    # queda sólo como dato de contexto para el meta de la respuesta.
+    sale_payload = find_latest_sale_by_serial(serial)
+    estimated = False
     if not sale_payload.get("found") and isinstance(bejerman_sale_payload, dict):
         payload_date = (
             bejerman_sale_payload.get("issueDate")
@@ -148,6 +195,16 @@ def _compute_factory_warranty_from_bejerman_sale(
                 "cacheSaleItemId": bejerman_sale_payload.get("cacheSaleItemId") or "",
                 "syncedAt": bejerman_sale_payload.get("syncedAt"),
             }
+
+    if not sale_payload.get("found"):
+        # Sin factura queda el remito de salida. No es la fecha de venta al cliente final
+        # (el equipo pudo pasar meses en el distribuidor), pero es anterior a ella: la
+        # garantía que sale de acá es la más corta posible, nunca una de más. Va marcada
+        # como estimada para que la decida una persona.
+        remito_payload = find_latest_remito_by_serial(serial)
+        if remito_payload.get("found"):
+            sale_payload = remito_payload
+            estimated = True
 
     if not sale_payload.get("found"):
         return {
@@ -184,6 +241,9 @@ def _compute_factory_warranty_from_bejerman_sale(
             "cacheSyncedAt": sale_payload.get("syncedAt"),
             "companyKey": sale_payload.get("companyKey") or company_key or "",
             "found": True,
+            "estimated": estimated,
+            "dateBasis": "remito" if estimated else "factura",
+            "documentType": sale_payload.get("documentType") or "",
         }
     )
     calc["meta"] = meta
@@ -265,21 +325,59 @@ def _equipolabel_row(r):
         return "-"
 
 
+def _mg_vendido(r) -> bool:
+    try:
+        mg_estado = (r.get("mg_estado") or "").strip().lower()
+        estado = (r.get("estado") or "").strip().lower()
+        return bool(r.get("mg_inactivo_venta")) or mg_estado == "inactivo_venta" or estado in SALE_TICKET_STATES
+    except Exception:
+        return False
+
+
 def _ns_label(r):
     try:
         interno = (r.get("numero_interno") or "").strip()
         serie = (r.get("numero_serie") or "").strip()
-        mg_estado = (r.get("mg_estado") or "").strip().lower()
-        estado = (r.get("estado") or "").strip().lower()
-        vendido = bool(r.get("mg_inactivo_venta")) or mg_estado == "inactivo_venta" or estado in SALE_TICKET_STATES
-        if vendido:
+        if _mg_vendido(r):
             return serie or interno or "-"
         return interno or serie or "-"
     except Exception:
         return "-"
 
 
+def _mg_label(r):
+    """MG para columnas de listado: el de un equipo vendido ya es histórico."""
+    try:
+        if _mg_vendido(r):
+            return "-"
+        return (r.get("numero_interno") or "").strip() or "-"
+    except Exception:
+        return "-"
+
+
+# Tipear "26" en vez de "2026" en el año da una fecha perfectamente parseable:
+# 0026-08-28. NEXORA la guardaba tal cual y después se la mandaba a Bejerman, que
+# contestaba "Se han detectado inconsistencias en el archivo de texto" — un mensaje
+# que no le dice a nadie que el problema es la fecha. Pasó con la OS 29664 (RDA de
+# ALCLA, 31/08/2026) y con la 29288. Ninguna fecha de este negocio cae fuera de esta
+# ventana, así que fuera de ella es un error de tipeo y hay que rechazarlo en la
+# puerta, no doce pasos más adelante.
+_MIN_PLAUSIBLE_YEAR = 1990
+_MAX_PLAUSIBLE_YEAR_AHEAD = 5
+
+
+def _year_is_plausible(year: int) -> bool:
+    return _MIN_PLAUSIBLE_YEAR <= int(year) <= timezone.localdate().year + _MAX_PLAUSIBLE_YEAR_AHEAD
+
+
 def _parse_datetime_or_date(value):
+    parsed = _parse_datetime_or_date_raw(value)
+    if parsed is not None and not _year_is_plausible(parsed.year):
+        return None
+    return parsed
+
+
+def _parse_datetime_or_date_raw(value):
     if value is None:
         return None
     if isinstance(value, datetime):
@@ -314,92 +412,95 @@ def _parse_datetime_or_date(value):
 
 def _has_mg_schema() -> bool:
     try:
-        if connection.vendor == "postgresql":
+        with (transaction.atomic() if connection.in_atomic_block else nullcontext()):
+            if connection.vendor == "postgresql":
+                row = q(
+                    """
+                    SELECT 1
+                      FROM information_schema.columns
+                     WHERE table_name='devices'
+                       AND column_name='mg_estado'
+                       AND table_schema = ANY(current_schemas(true))
+                     LIMIT 1
+                    """,
+                    one=True,
+                )
+                return bool(row)
             row = q(
                 """
                 SELECT 1
                   FROM information_schema.columns
                  WHERE table_name='devices'
                    AND column_name='mg_estado'
-                   AND table_schema = ANY(current_schemas(true))
                  LIMIT 1
                 """,
                 one=True,
             )
             return bool(row)
-        row = q(
-            """
-            SELECT 1
-              FROM information_schema.columns
-             WHERE table_name='devices'
-               AND column_name='mg_estado'
-             LIMIT 1
-            """,
-            one=True,
-        )
-        return bool(row)
     except Exception:
         return False
 
 
 def _has_table_column(table_name: str, column_name: str) -> bool:
     try:
-        if connection.vendor == "postgresql":
+        with (transaction.atomic() if connection.in_atomic_block else nullcontext()):
+            if connection.vendor == "postgresql":
+                row = q(
+                    """
+                    SELECT 1
+                      FROM information_schema.columns
+                     WHERE table_name=%s
+                       AND column_name=%s
+                       AND table_schema = ANY(current_schemas(true))
+                     LIMIT 1
+                    """,
+                    [table_name, column_name],
+                    one=True,
+                )
+                return bool(row)
             row = q(
                 """
                 SELECT 1
                   FROM information_schema.columns
                  WHERE table_name=%s
                    AND column_name=%s
-                   AND table_schema = ANY(current_schemas(true))
                  LIMIT 1
                 """,
                 [table_name, column_name],
                 one=True,
             )
             return bool(row)
-        row = q(
-            """
-            SELECT 1
-              FROM information_schema.columns
-             WHERE table_name=%s
-               AND column_name=%s
-             LIMIT 1
-            """,
-            [table_name, column_name],
-            one=True,
-        )
-        return bool(row)
     except Exception:
         return False
 
 
 def _has_table(table_name: str) -> bool:
     try:
-        if connection.vendor == "postgresql":
+        with (transaction.atomic() if connection.in_atomic_block else nullcontext()):
+            if connection.vendor == "postgresql":
+                row = q(
+                    """
+                    SELECT 1
+                      FROM information_schema.tables
+                     WHERE table_name=%s
+                       AND table_schema = ANY(current_schemas(true))
+                     LIMIT 1
+                    """,
+                    [table_name],
+                    one=True,
+                )
+                return bool(row)
             row = q(
                 """
                 SELECT 1
                   FROM information_schema.tables
                  WHERE table_name=%s
-                   AND table_schema = ANY(current_schemas(true))
                  LIMIT 1
                 """,
                 [table_name],
                 one=True,
             )
             return bool(row)
-        row = q(
-            """
-            SELECT 1
-              FROM information_schema.tables
-             WHERE table_name=%s
-             LIMIT 1
-            """,
-            [table_name],
-            one=True,
-        )
-        return bool(row)
     except Exception:
         return False
 
@@ -408,6 +509,161 @@ def _has_mg_sale_extended_schema() -> bool:
     return _has_table_column("devices", "mg_venta_customer_id") and _has_table_column(
         "devices", "mg_venta_numero_alternativo"
     )
+
+
+def _swap_list_select_sql(alias: str = "t") -> str:
+    """Columnas del cambio de equipo para los listados de ingresos.
+
+    Sin esto, el modal de salida abierto desde Reparados/Aprobados recibía
+    `serial_cambio === undefined` y dejaba el campo del cambio muerto.
+    """
+    if _has_table_column("ingresos", "serial_cambio"):
+        base = f"COALESCE({alias}.serial_cambio,'') AS serial_cambio,"
+    else:
+        base = "'' AS serial_cambio,"
+    if _has_device_swap_schema():
+        # `cambio_sin_entrega` no es opcional acá: una parte de pago no tiene equipo
+        # entregado, así que sin esta columna el listado la ve como "sin registrar" y el
+        # modal de salida bloquea la liberación pidiendo un cambio que ya está cargado.
+        return f"""
+          {base}
+          {alias}.device_cambio_id AS device_cambio_id,
+          COALESCE({alias}.cambio_destino_viejo,'') AS cambio_destino_viejo,
+          COALESCE({alias}.cambio_sin_entrega, FALSE) AS cambio_sin_entrega,
+        """
+    return f"""
+      {base}
+      NULL::int AS device_cambio_id,
+      '' AS cambio_destino_viejo,
+      FALSE AS cambio_sin_entrega,
+    """
+
+
+def _owner_list_select_sql(ingreso_alias: str = "t", device_alias: str = "d") -> str:
+    """Nombre del dueño real para los listados de ingresos.
+
+    'Particular' y 'MG BIO' son clientes contenedores: la columna Cliente de las
+    listas mostraba el contenedor y el operador no veía de quién es el equipo.
+    El dato vive en el ingreso y se replica al equipo, así que se toma el del
+    ingreso y se cae al del equipo para los ingresos viejos.
+    """
+    return f"{_owner_name_expr(ingreso_alias, device_alias)} AS propietario_nombre,"
+
+
+def _owner_name_expr(ingreso_alias: str = "t", device_alias: str = "d") -> str:
+    """La misma expresión, sin alias, para usar en WHERE y ORDER BY.
+
+    El listado mostraba el dueño pero se buscaba y se ordenaba por la razón social del
+    cliente contenedor: escribías en el buscador el nombre que estabas viendo en pantalla
+    y no aparecía nada.
+    """
+    parts = []
+    if _has_table_column("ingresos", "propietario_nombre"):
+        parts.append(f"NULLIF({ingreso_alias}.propietario_nombre,'')")
+    if _has_table_column("devices", "propietario_nombre"):
+        parts.append(f"NULLIF({device_alias}.propietario_nombre,'')")
+    if _has_table_column("ingresos", "cliente_original_id"):
+        # Último recurso, para el equipo que tomamos en parte de pago: su `customer_id` ya
+        # es MG BIO, y un cliente empresa no deja nombre en `propietario_nombre`. Va por
+        # subconsulta y no por JOIN para no tocar el FROM de cada listado.
+        parts.append(
+            "NULLIF((SELECT co.razon_social FROM customers co"
+            f" WHERE co.id = {ingreso_alias}.cliente_original_id), '')"
+        )
+    if not parts:
+        return "''"
+    return f"COALESCE({', '.join(parts)}, '')"
+
+
+# Estados en los que el equipo sigue en el taller. Una orden liberada que hoy está en uno de
+# éstos volvió atrás: la liberación se revirtió y el equipo nunca salió.
+_ESTADOS_EN_TALLER = (
+    "ingresado",
+    "diagnosticado",
+    "presupuestado",
+    "reparar",
+    "controlado_sin_defecto",
+    "no_se_repara",
+    "reparado",
+    "derivado",
+)
+
+
+def _salida_taller_lateral_sql(ingreso_alias: str = "t") -> str:
+    """JOIN que trae cuándo se liberó el ingreso, para acompañar a `_salida_taller_expr`.
+
+    El `liberado` de una orden que después volvió al taller no cuenta. El evento queda en el
+    historial aunque la liberación se revierta (limpieza del 14/07/2026, reversión del
+    09/09/2026), y contarlo como salida le regalaba garantía de reparación al equipo que
+    reingresaba: la OS 29875 la heredó del liberado revertido de la OS 27479, que quedaba
+    justo a 90 días.
+    """
+    en_taller = ", ".join(f"'{estado}'" for estado in _ESTADOS_EN_TALLER)
+    return f"""
+      LEFT JOIN LATERAL (
+        SELECT MAX(ev.ts) AS ts
+          FROM ingreso_events ev
+         WHERE ev.ingreso_id = {ingreso_alias}.id
+           AND ev.a_estado = 'liberado'
+           AND COALESCE({ingreso_alias}.estado::text, '') NOT IN ({en_taller})
+      ) {ingreso_alias}_lib ON TRUE
+    """
+
+
+def _salida_taller_expr(ingreso_alias: str = "t") -> str:
+    """Cuándo salió el equipo del taller.
+
+    `fecha_entrega` sólo se escribe cuando se emite el RSS o cuando alguien marca
+    entregado a mano; imprimir la orden de salida deja el ingreso en 'liberado' y
+    nada más (ver `reportes_views.RemitoSalidaPdfView`). Como la mayoría de las
+    entregas se cierran así, mirar sólo `fecha_entrega` daba por "nunca salido" a
+    casi todo lo liberado, y con eso se perdían la garantía de reparación automática
+    y los trabajos del último servicio.
+    """
+    return f"COALESCE({ingreso_alias}.fecha_entrega, {ingreso_alias}_lib.ts)"
+
+
+def _customer_search_expr(customer_alias: str = "c", ingreso_alias: str = "t", device_alias: str = "d") -> str:
+    """Lo que la columna Cliente muestra de verdad: el dueño si lo hay, si no el cliente.
+
+    Espeja `_ingreso_customer_label`, que es la que decide en Python. Se usa para buscar,
+    filtrar y ordenar, así que lo que se ve en pantalla es lo que se puede tipear.
+    """
+    owner = _owner_name_expr(ingreso_alias, device_alias)
+    if owner == "''":
+        return f"COALESCE({customer_alias}.razon_social,'')"
+    # El dueño sólo desplaza al cliente cuando el cliente es un contenedor ('Particular' /
+    # 'MG BIO'); para un cliente real la razón social sigue mandando.
+    # Con STRPOS y no con LIKE '%mg%': el '%' hay que escaparlo como '%%' para psycopg2 y
+    # esta expresión se interpola en consultas que a veces corren sin parámetros.
+    razon = f"LOWER(COALESCE({customer_alias}.razon_social,''))"
+    contenedor = (
+        f"(TRIM({razon}) = 'particular'"
+        f" OR (STRPOS({razon}, 'mg') > 0 AND STRPOS({razon}, 'bio') > 0))"
+    )
+    return (
+        f"CASE WHEN {contenedor} AND NULLIF({owner},'') IS NOT NULL"
+        f" THEN {owner} ELSE COALESCE({customer_alias}.razon_social,'') END"
+    )
+
+
+def _is_owner_display_customer(name: str) -> bool:
+    """'Particular' y 'MG BIO' son clientes contenedores, no el dueño del equipo."""
+    normalized = (name or "").strip().lower()
+    if not normalized:
+        return False
+    if normalized == "particular":
+        return True
+    return "mg" in normalized and "bio" in normalized
+
+
+def _ingreso_customer_label(row: dict) -> str:
+    """Nombre a mostrar en la columna Cliente de listados y exports."""
+    customer = (row.get("razon_social") or row.get("cliente") or "").strip()
+    owner = (row.get("propietario_nombre") or "").strip()
+    if owner and _is_owner_display_customer(customer):
+        return owner
+    return customer or owner
 
 
 def _mg_list_select_sql(alias: str = "d") -> str:
@@ -538,9 +794,6 @@ def _historico_deleted_row_matches(row: dict, filters: dict) -> bool:
         needle = txt(needle)
         return not needle or needle.lower() in low(value)
 
-    def no_space_upper(value) -> str:
-        return txt(value).replace(" ", "").upper()
-
     def date_value(value):
         if value is None:
             return None
@@ -583,9 +836,10 @@ def _historico_deleted_row_matches(row: dict, filters: dict) -> bool:
     if excluir_estados and estado in excluir_estados:
         return False
 
-    ubic = txt(filters.get("ubic"))
+    ubic = canonical_location_name(filters.get("ubic")) if filters.get("ubic") else ""
     ubic_id_raw = txt(filters.get("ubic_id_raw"))
-    if ubic and low(row.get("ubicacion_nombre")) != ubic.lower():
+    row_ubic_canonical = canonical_location_name(row.get("ubicacion_nombre")) if row.get("ubicacion_nombre") else ""
+    if ubic and row_ubic_canonical.lower() != ubic.lower():
         return False
     if not ubic and ubic_id_raw.isdigit() and int(row.get("ubicacion_id") or 0) != int(ubic_id_raw):
         return False
@@ -612,6 +866,9 @@ def _historico_deleted_row_matches(row: dict, filters: dict) -> bool:
         for key in (
             "id",
             "razon_social",
+            # El dueño real, por el mismo motivo que en el WHERE del SQL: es el nombre que
+            # muestra la columna Cliente.
+            "propietario_nombre",
             "marca",
             "modelo",
             "tipo_equipo",
@@ -625,11 +882,12 @@ def _historico_deleted_row_matches(row: dict, filters: dict) -> bool:
     )
     q_raw = txt(filters.get("q_raw"))
     if q_raw:
-        m_mg = _re.match(r"^MG\s*(\d{4})$", q_raw, _re.IGNORECASE)
+        # Criterio único de número interno (`mg_codes`): "MG1678", "MG 1678" y "MG 001678" son
+        # el mismo equipo.
+        mg_buscado = normalize_mg_code(q_raw)
         m_os = _re.match(r"^(?:OS\s*)?(\d+)$", q_raw, _re.IGNORECASE)
-        if m_mg:
-            mg_no_space = ("MG" + m_mg.group(1)).upper()
-            if mg_no_space not in (no_space_upper(row.get("numero_interno")), no_space_upper(row.get("numero_serie"))):
+        if mg_buscado:
+            if mg_buscado not in (normalize_mg_code(row.get("numero_interno")), normalize_mg_code(row.get("numero_serie"))):
                 return False
         elif m_os:
             if int(row.get("id") or 0) != int(m_os.group(1)):
@@ -646,8 +904,17 @@ def _historico_deleted_row_matches(row: dict, filters: dict) -> bool:
         elif not contains(str(row.get("id") or ""), os_raw):
             return False
 
+    # El filtro de la columna Cliente mira el dueño además de la razón social, igual que el
+    # WHERE del SQL: si no, una OS eliminada de un particular no se encuentra por el nombre
+    # que la propia columna muestra.
+    cliente_filtro = filters.get("cliente_raw")
+    if cliente_filtro and not (
+        contains(row.get("razon_social"), cliente_filtro)
+        or contains(row.get("propietario_nombre"), cliente_filtro)
+    ):
+        return False
+
     checks = [
-        ("razon_social", "cliente_raw"),
         ("tipo_equipo", "tipo_equipo_raw"),
         ("marca", "marca_raw"),
         ("modelo", "modelo_raw"),
@@ -665,7 +932,8 @@ def _historico_deleted_row_matches(row: dict, filters: dict) -> bool:
 def _historico_python_sort_value(row: dict, field: str):
     accessors = {
         "os": lambda item: int(item.get("id") or 0),
-        "cliente": lambda item: item.get("razon_social"),
+        # Mismo criterio que el ORDER BY del SQL: el nombre que muestra la columna.
+        "cliente": _ingreso_customer_label,
         "tipo": lambda item: item.get("tipo_equipo"),
         "marca": lambda item: item.get("marca"),
         "modelo": lambda item: item.get("modelo"),
@@ -1055,6 +1323,20 @@ def _service_release_remito_salida_for_ingreso(ingreso_id: int) -> str:
                    WHERE ({ingreso_match_sql})
                      AND o.delivery_type = 'service_release'
                      AND g.status IN ('generated', 'reconciled')
+                     AND (
+                       NOT EXISTS (
+                         SELECT 1 FROM delivery_order_remito_item_allocations AS allocation
+                          WHERE allocation.link_id = l.id
+                       )
+                       OR EXISTS (
+                         SELECT 1
+                           FROM delivery_order_remito_item_allocations AS allocation
+                           JOIN delivery_order_items AS assigned_item ON assigned_item.id = allocation.order_item_id
+                           LEFT JOIN delivery_order_item_partidas AS assigned_partida ON assigned_partida.id = allocation.order_item_partida_id
+                          WHERE allocation.link_id = l.id
+                            AND COALESCE(assigned_partida.ingreso_id, assigned_item.ingreso_id, o.ingreso_id) = target.ingreso_id
+                       )
+                     )
                      AND UPPER(COALESCE(
                            NULLIF(g.comprobante_tipo, ''),
                            NULLIF(g.response_summary -> 'profile' ->> 'type', ''),
@@ -1117,32 +1399,177 @@ def _service_release_remito_salida_for_ingreso(ingreso_id: int) -> str:
         return ""
 
 
+def _estado_actual_txt(ingreso_id: int) -> str:
+    """Estado actual de la OS en minúsculas, o '' si no se pudo leer."""
+    try:
+        row = q("SELECT estado::text AS estado FROM ingresos WHERE id=%s", [ingreso_id], one=True) or {}
+        return (row.get("estado") or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _presupuesto_estado_actual_txt(ingreso_id: int) -> str:
+    """Estado de presupuesto que quedó grabado, para no responder uno de fantasía.
+
+    Los cierres sin presupuesto respetan un presupuesto ya emitido o rechazado, así
+    que lo que quedó no siempre es 'no_aplica'.
+    """
+    try:
+        row = q(
+            "SELECT presupuesto_estado FROM ingresos WHERE id=%s",
+            [ingreso_id],
+            one=True,
+        ) or {}
+        return str(row.get("presupuesto_estado") or "").strip().lower()
+    except Exception:
+        return ""
+
+
+# Valores válidos del enum `ticket_state`. `de_estado` es informativo, así que cualquier
+# cosa fuera de esta lista (p. ej. el 'asignado' legacy, que nunca entró al enum) se
+# guarda como NULL en vez de hacer fallar el INSERT.
+TICKET_STATES = frozenset(
+    (
+        "ingresado", "diagnosticado", "presupuestado", "reparar", "controlado_sin_defecto",
+        "no_se_repara", "reparado", "entregado", "baja", "derivado", "liberado", "alquilado",
+        "vendido_pendiente_entrega", "vendido_entregado",
+    )
+)
+
+
+def registrar_ingreso_event(
+    ingreso_id: int,
+    a_estado: str,
+    *,
+    de_estado: str | None = None,
+    usuario_id=None,
+    comentario: str = "",
+) -> None:
+    """Deja la traza del cambio de estado en `ingreso_events`.
+
+    Los hitos del panel de la hoja de servicio y las métricas de tiempos se calculan
+    desde esta tabla, así que todo endpoint que mueva `ingresos.estado` tiene que
+    pasar por acá. La escritura va en su propio savepoint y nunca propaga el error:
+    perder la traza es feo, pero no puede tumbar la operación que sí se hizo.
+    """
+    if not _table_exists("ingreso_events"):
+        return
+    de_estado_txt = (de_estado or "").strip().lower()
+    if de_estado_txt not in TICKET_STATES:
+        de_estado_txt = ""
+    try:
+        with transaction.atomic():
+            exec_void(
+                """
+                INSERT INTO ingreso_events (ticket_id, de_estado, a_estado, usuario_id, comentario)
+                VALUES (%s, NULLIF(%s,'')::ticket_state, %s::ticket_state, %s, %s)
+                """,
+                [ingreso_id, de_estado_txt, a_estado, usuario_id, comentario or None],
+            )
+        return
+    except Exception:
+        pass
+    # Fallback para esquemas donde las columnas son TEXT (sin el enum `ticket_state`).
+    try:
+        with transaction.atomic():
+            exec_void(
+                """
+                INSERT INTO ingreso_events (ticket_id, a_estado, usuario_id, comentario)
+                VALUES (%s, %s, %s, %s)
+                """,
+                [ingreso_id, a_estado, usuario_id, comentario or None],
+            )
+    except Exception:
+        logger.exception(
+            "No se pudo registrar el evento de estado",
+            extra={"ingreso_id": ingreso_id, "a_estado": a_estado},
+        )
+
+
 def _ingreso_event_date_hitos(ingreso_id: int) -> dict:
     if not _table_exists("ingreso_events"):
         return {}
     where_parts = []
-    params = []
+    where_params = []
     if _has_table_column("ingreso_events", "ingreso_id"):
         where_parts.append("ingreso_id = %s")
-        params.append(ingreso_id)
+        where_params.append(ingreso_id)
     if _has_table_column("ingreso_events", "ticket_id"):
         where_parts.append("ticket_id = %s")
-        params.append(ingreso_id)
+        where_params.append(ingreso_id)
     if not where_parts:
         return {}
     try:
+        # La etapa de reparación cierra por cualquiera de los tres estados finales del
+        # técnico, igual que en la cola de Reparados: quedarse sólo con 'reparado' dejaba
+        # sin fecha a todo equipo controlado sin defecto o que no se repara.
+        # El placeholder de la lista de estados va primero: está en el SELECT, antes del WHERE.
         return q(
             f"""
             SELECT
-              MIN(CASE WHEN a_estado = 'diagnosticado' THEN ts END) AS fecha_diagnosticado,
-              MIN(CASE WHEN a_estado = 'reparado' THEN ts END) AS fecha_reparado,
-              MAX(CASE WHEN a_estado = 'liberado' THEN ts END) AS fecha_liberacion
+              MIN(CASE WHEN CAST(a_estado AS TEXT) = 'diagnosticado' THEN ts END) AS fecha_diagnosticado,
+              MIN(CASE WHEN CAST(a_estado AS TEXT) = ANY(%s) THEN ts END) AS fecha_reparado,
+              MAX(CASE WHEN CAST(a_estado AS TEXT) = 'liberado' THEN ts END) AS fecha_liberacion
               FROM ingreso_events
              WHERE {" OR ".join(where_parts)}
             """,
-            params,
+            [list(TECH_FINAL_REPAIR_STATES), *where_params],
             one=True,
         ) or {}
+    except Exception:
+        try:
+            transaction.set_rollback(False)
+        except Exception:
+            pass
+        return {}
+
+
+def _ingreso_quote_date_hitos(ingreso_id: int) -> dict:
+    """Fechas del presupuesto de la OS: cuándo se emitió, se aprobó y se rechazó.
+
+    Se toma el valor más reciente **de cada fecha** entre las versiones no anuladas, en
+    vez de las fechas de la última versión. El motivo: versionar un presupuesto clona la
+    fila con `fecha_emitido`, `fecha_aprobado` y `fecha_rechazado` en NULL
+    (`_clone_quote_version`), así que mirar sólo la última dejaba el hito "Presupuestado"
+    en blanco en toda OS re-versionada, como si nunca se hubiera presupuestado.
+
+    Si todas están anuladas se cae al mismo cálculo sobre todas las versiones, para no
+    perder el dato.
+    """
+    if not (
+        _has_table("quotes")
+        and _has_table_column("quotes", "ingreso_id")
+        and _has_table_column("quotes", "fecha_emitido")
+    ):
+        return {}
+    estado_ok = _has_table_column("quotes", "estado")
+    hitos_sql = """
+        SELECT MAX(fecha_emitido)   AS fecha_emitido,
+               MAX(fecha_aprobado)  AS fecha_aprobado,
+               MAX(fecha_rechazado) AS fecha_rechazado
+          FROM quotes
+         WHERE ingreso_id=%s
+    """
+    try:
+        row = None
+        if estado_ok:
+            row = q(
+                f"{hitos_sql} AND LOWER(COALESCE(estado::text,'')) <> 'anulado'",
+                [ingreso_id],
+                one=True,
+            )
+        # El agregado siempre devuelve una fila: si las versiones vivas no tienen ninguna
+        # fecha (todas anuladas, o ninguna emitida todavía) se reintenta sobre todas.
+        if not row or not any(
+            row.get(k) for k in ("fecha_emitido", "fecha_aprobado", "fecha_rechazado")
+        ):
+            row = q(hitos_sql, [ingreso_id], one=True)
+        row = row or {}
+        return {
+            "fecha_presupuestado": row.get("fecha_emitido"),
+            "fecha_presupuesto_aprobado": row.get("fecha_aprobado"),
+            "fecha_presupuesto_rechazado": row.get("fecha_rechazado"),
+        }
     except Exception:
         try:
             transaction.set_rollback(False)
@@ -1295,6 +1722,7 @@ class MisPendientesView(APIView):
     def get(self, request):
         require_roles(request, ["jefe", "tecnico", "jefe_veedor"])
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         with connection.cursor() as cur:
             _set_audit_user(request)
             cur.execute(
@@ -1304,6 +1732,7 @@ class MisPendientesView(APIView):
                        t.presupuesto_estado,
                        t.motivo,
                        c.razon_social,
+                       {owner_list_sql}
                        d.numero_serie,
                        COALESCE(d.numero_interno,'') AS numero_interno,
                        {mg_list_sql}
@@ -1345,6 +1774,7 @@ class MisPendientesView(APIView):
                 ],
             )
             data = _fetchall_dicts(cur)
+        attach_active_derivations(data)
         return Response(IngresoListItemSerializer(data, many=True).data)
 
 
@@ -1352,12 +1782,14 @@ class PendientesPresupuestoView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request):
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         with connection.cursor() as cur:
             _set_audit_user(request)
             cur.execute(
                 f"""
                 SELECT t.id, t.estado, t.presupuesto_estado,
                        c.razon_social,
+                       {owner_list_sql}
                        d.numero_serie,
                        COALESCE(d.numero_interno,'') AS numero_interno,
                        {mg_list_sql}
@@ -1365,9 +1797,12 @@ class PendientesPresupuestoView(APIView):
                        COALESCE(m.nombre,'') AS modelo,
                        COALESCE(m.tipo_equipo,'') AS tipo_equipo,
                        COALESCE(NULLIF(t.equipo_variante,''), NULLIF(d.variante,''), NULLIF(m.variante,'')) AS equipo_variante,
+                       t.motivo,
                        t.fecha_ingreso,
                        t.fecha_servicio,
-                       q.fecha_emitido AS presupuesto_fecha_emision
+                       q.fecha_emitido AS presupuesto_fecha_emision,
+                       t.ubicacion_id,
+                       COALESCE(loc.nombre,'') AS ubicacion_nombre
                 FROM ingresos t
                 JOIN devices d ON d.id=t.device_id
                 JOIN customers c ON c.id=d.customer_id
@@ -1381,13 +1816,26 @@ class PendientesPresupuestoView(APIView):
                 )
                 LEFT JOIN locations loc ON loc.id = t.ubicacion_id
                 WHERE COALESCE(t.presupuesto_estado, 'pendiente') = 'pendiente'
-                  AND LOWER(loc.nombre) = LOWER(%s)
-                  AND t.estado NOT IN ('ingresado','entregado','liberado','alquilado','baja','no_se_repara','vendido_pendiente_entrega','vendido_entregado')
+                  -- Al volver a alquilar un equipo propio, la OS que documenta la
+                  -- reparación puede pasar a estado "alquilado". Eso no resuelve el
+                  -- presupuesto por los daños del alquiler anterior: debe seguir en
+                  -- esta cola hasta que Comercial lo resuelva. Lo mismo si el equipo
+                  -- se da de baja. Las bajas que ya existían al cambiar la regla
+                  -- (15/09/2026) se pasaron a "no aplica" por script en sql/ops/.
+                  AND t.estado NOT IN ('ingresado','entregado','liberado','no_se_repara','vendido_pendiente_entrega','vendido_entregado')
+                  AND (
+                    t.estado <> 'alquilado'
+                    OR (
+                      {sql_is_mg_code('d.numero_interno')}
+                      AND LOWER(BTRIM(COALESCE(d.mg_estado,'activo'))) <> 'inactivo_venta'
+                    )
+                    OR LOWER(BTRIM(COALESCE(t.motivo::text,''))) IN ('baja alquiler','reparación alquiler','reparacion alquiler')
+                  )
                 ORDER BY COALESCE(t.fecha_servicio, t.fecha_ingreso) ASC;
-                """,
-                ["taller"],
+                """
             )
             data = _fetchall_dicts(cur)
+        attach_active_derivations(data)
         return Response(IngresoListItemSerializer(data, many=True).data)
 
 
@@ -1395,6 +1843,7 @@ class PresupuestadosView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request):
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         with connection.cursor() as cur:
             _set_audit_user(request)
             cur.execute(
@@ -1408,6 +1857,7 @@ class PresupuestadosView(APIView):
                     ELSE q.estado::text
                   END AS presupuesto_estado,
                   c.razon_social,
+                  {owner_list_sql}
                   d.numero_serie,
                   COALESCE(d.numero_interno,'') AS numero_interno,
                   {mg_list_sql}
@@ -1415,6 +1865,7 @@ class PresupuestadosView(APIView):
                   COALESCE(m.nombre,'') AS modelo,
                   COALESCE(m.tipo_equipo,'') AS tipo_equipo,
                   COALESCE(NULLIF(t.equipo_variante,''), NULLIF(d.variante,''), NULLIF(m.variante,'')) AS equipo_variante,
+                  t.motivo,
                   t.fecha_ingreso,
                   q.id AS presupuesto_id,
                   q.id AS presupuesto_numero,
@@ -1426,7 +1877,9 @@ class PresupuestadosView(APIView):
                   ), 0) AS presupuesto_monto,
                   COALESCE(q.moneda, 'ARS') AS presupuesto_moneda,
                   q.fecha_emitido AS presupuesto_fecha_emision,
-                  NULL AS presupuesto_fecha_envio 
+                  NULL AS presupuesto_fecha_envio,
+                  t.ubicacion_id,
+                  COALESCE(loc.nombre,'') AS ubicacion_nombre
                 FROM ingresos t
                 JOIN devices d ON d.id = t.device_id
                 JOIN customers c ON c.id = d.customer_id
@@ -1443,13 +1896,15 @@ class PresupuestadosView(APIView):
                         q.estado::text IN ('emitido','enviado','presupuestado')
                         OR t.presupuesto_estado = 'presupuestado'
                       )
-                  AND LOWER(loc.nombre) = LOWER(%s)
-                  AND t.estado NOT IN ('entregado','liberado','alquilado','baja','no_se_repara','vendido_pendiente_entrega','vendido_entregado')
+                  -- `no_se_repara` se muestra: un presupuesto emitido frena la salida aunque el
+                  -- equipo no se repare (`release_gate`), y si no figura acá nadie lo resuelve.
+                  AND t.estado NOT IN ('entregado','liberado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
                 ORDER BY COALESCE(q.fecha_emitido, t.fecha_ingreso) ASC;
-                """,
-                ["taller"],
+                """
             )
-            return Response(_fetchall_dicts(cur))
+            data = _fetchall_dicts(cur)
+        attach_active_derivations(data)
+        return Response(data)
 
 
 class PresupuestadosExportView(APIView):
@@ -1466,6 +1921,7 @@ class PresupuestadosExportView(APIView):
 
     def get(self, request):
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         ids_raw = (request.GET.get("ids") or "").strip()
         if not ids_raw:
             return Response({"detail": "Parámetro 'ids' requerido"}, status=400)
@@ -1487,6 +1943,7 @@ class PresupuestadosExportView(APIView):
                 SELECT
                   t.id,
                   c.razon_social AS cliente,
+                  {owner_list_sql}
                   COALESCE(b.nombre,'') AS marca,
                   COALESCE(m.nombre,'') AS modelo,
                   COALESCE(m.tipo_equipo,'') AS tipo_equipo,
@@ -1542,7 +1999,7 @@ class PresupuestadosExportView(APIView):
 
             ws.append([
                 os_txt,
-                r.get("cliente") or "-",
+                _ingreso_customer_label(r) or "-",
                 equipo,
                 ns_val,
                 float(monto) if (monto is not None) else None,
@@ -1634,68 +2091,39 @@ class MarcarReparadoView(APIView):
             _prev_estado = ""
             _prev_presu = ""
         _set_audit_user(request)
-        exec_void("UPDATE ingresos SET estado='reparado', resolucion='reparado' WHERE id=%s", [ingreso_id])
+        # El presupuesto rechazado manda sobre el resultado del trabajo. El equipo puede
+        # terminar armado y andando igual (se rechaza con la reparación ya hecha, o el
+        # técnico cierra después del rechazo), pero la OS no se resolvió reparando: pisar
+        # la resolución con 'reparado' hacía salir la orden de salida con "Resolución:
+        # Reparado" sobre un presupuesto que el cliente no aceptó, y de paso hacía que
+        # facturación y métricas tomaran el neto del presupuesto en vez del cobro pactado.
+        resolucion_set = (
+            "resolucion = CASE "
+            "WHEN LOWER(COALESCE(presupuesto_estado::text,'')) = 'rechazado' "
+            "THEN 'presupuesto_rechazado' ELSE 'reparado' END"
+        )
+        sets = sets_con_limpieza_de_cambio("estado='reparado'", resolucion_set)
+        exec_void(f"UPDATE ingresos SET {sets} WHERE id=%s", [ingreso_id])
+        if _prev_estado != "reparado":
+            registrar_ingreso_event(
+                ingreso_id,
+                "reparado",
+                de_estado=_prev_estado,
+                usuario_id=getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None),
+                comentario="Marcado como reparado",
+            )
 
-        # Movimiento automático a Estantería de Alquiler si el equipo es propio.
-        auto_moved = False
-        auto_moved_to = None
-        new_ubic_id = None
-        should_enqueue_stl = False
-        should_enqueue_demo_val = False
-        try:
-            # Leer números para detección de equipo MG y ubicación actual.
-            info = q(
-                """
-                SELECT COALESCE(d.numero_serie,'') AS numero_serie,
-                       COALESCE(d.numero_interno,'') AS numero_interno,
-                       t.ubicacion_id,
-                       COALESCE(loc.nombre,'') AS ubicacion_nombre
-                  FROM ingresos t
-                  LEFT JOIN devices d ON d.id = t.device_id
-                  LEFT JOIN locations loc ON loc.id = t.ubicacion_id
-                 WHERE t.id=%s
-                """,
-                [ingreso_id],
-                one=True,
-            ) or {}
-            if ingreso_is_internal_equipment(ingreso_id):
-                should_enqueue_stl = True
-                # Asegurar existencia de ubicaciones por defecto y buscar ID canónico.
-                try:
-                    ensure_default_locations()
-                except Exception:
-                    pass
-                target_name = "Estantería de Alquiler"
-                loc_row = q(
-                    "SELECT id, nombre FROM locations WHERE LOWER(nombre)=LOWER(%s) LIMIT 1",
-                    [target_name],
-                    one=True,
-                )
-                if loc_row:
-                    target_id = loc_row.get("id")
-                    cur_id = info.get("ubicacion_id")
-                    if target_id and int(cur_id or 0) != int(target_id):
-                        exec_void("UPDATE ingresos SET ubicacion_id=%s WHERE id=%s", [target_id, ingreso_id])
-                        auto_moved = True
-                        auto_moved_to = loc_row.get("nombre") or target_name
-                        new_ubic_id = target_id
-            elif ingreso_is_demo_return(ingreso_id):
-                should_enqueue_demo_val = True
-        except Exception:
-            # No bloquear el flujo por errores en movimiento automático.
-            pass
-        if should_enqueue_stl:
+        # El equipo propio que sale del taller vuelve al parque de alquiler: la estantería
+        # en NEXORA y el stock en STL son las dos mitades de "disponible para alquilar".
+        actor_user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
+        shelf = move_ingreso_to_rental_shelf(ingreso_id, actor_user_id=actor_user_id)
+        if not shelf.get("applies"):
             try:
-                user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
-                enqueue_stock_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
-            except Exception:
-                logger.exception("No se pudo encolar transferencia Bejerman STR a STL", extra={"ingreso_id": ingreso_id})
-        if should_enqueue_demo_val:
-            try:
-                user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
-                enqueue_demo_ready_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
+                if ingreso_is_demo_return(ingreso_id):
+                    enqueue_demo_ready_transfer_for_ingreso(ingreso_id, actor_user_id=actor_user_id)
             except Exception:
                 logger.exception("No se pudo encolar transferencia Bejerman STR a VAL", extra={"ingreso_id": ingreso_id})
+
         # Disparar aviso si pasó a 'reparado' y el presupuesto ya estaba aprobado.
         _should_send_mail = (_prev_estado != "reparado" and _prev_presu == "aprobado")
         if _should_send_mail:
@@ -1706,19 +2134,21 @@ class MarcarReparadoView(APIView):
                     actor_name=getattr(request.user, "nombre", ""),
                 )
             except Exception:
-                pass
+                logger.exception(
+                    "No se pudo avisar que la reparación quedó lista para remito",
+                    extra={"ingreso_id": ingreso_id},
+                )
 
         resp = {"ok": True}
-        try:
-            if auto_moved:
-                resp.update({
+        if shelf.get("moved"):
+            resp.update(
+                {
                     "auto_moved": True,
-                    "auto_moved_to": auto_moved_to or "Estantería de Alquiler",
-                    "ubicacion_id": new_ubic_id,
-                    "ubicacion_nombre": auto_moved_to or "Estantería de Alquiler",
-                })
-        except Exception:
-            pass
+                    "auto_moved_to": shelf.get("location_name") or RENTAL_SHELF_LOCATION_NAME,
+                    "ubicacion_id": shelf.get("location_id"),
+                    "ubicacion_nombre": shelf.get("location_name") or RENTAL_SHELF_LOCATION_NAME,
+                }
+            )
         return Response(resp)
 
 
@@ -1778,6 +2208,17 @@ class MarcarParaRepararView(APIView):
             )
         except Exception:
             exec_void("UPDATE ingresos SET estado='reparar' WHERE id=%s", [ingreso_id])
+
+        # El MTTR arranca acá. Sin este evento el JOIN de `metricas_views` contra
+        # `a_estado='reparar'` no matchea nada y la métrica queda en cero para siempre.
+        if estado_cur != "reparar":
+            registrar_ingreso_event(
+                ingreso_id,
+                "reparar",
+                de_estado=estado_cur,
+                usuario_id=getattr(getattr(request, "user", None), "id", None)
+                or getattr(request, "user_id", None),
+            )
 
         if presu_cur == "presupuestado":
             try:
@@ -1874,7 +2315,9 @@ class QuitarRepararView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, ingreso_id: int):
-        require_jefe(request)
+        # Pasa por la matriz (`action.ingreso.authorize_repair`); `require_jefe` la salteaba
+        # y el permiso no se podía dar ni quitar por usuario.
+        require_roles(request, ["jefe"])
         row = q(
             """
             SELECT
@@ -1895,29 +2338,40 @@ class QuitarRepararView(APIView):
 
         presupuesto_actual = row.get("presupuesto_estado")
         estado_next, estado_transition = _estado_previo_a_estado(ingreso_id, "reparar")
-        presupuesto_next = _presupuesto_previo_en_misma_transicion(
-            ingreso_id,
-            estado_transition,
-            presupuesto_actual,
+        presupuesto_ya_aprobado_en_quote = (
+            (presupuesto_actual or "").strip().lower() == "aprobado"
+            and _latest_quote_is_approved(ingreso_id)
         )
+        if presupuesto_ya_aprobado_en_quote:
+            # El presupuesto está aprobado de verdad en `quotes` (aprobación formal,
+            # no un efecto colateral de marcar "reparar" a mano): sólo "Anular
+            # presupuesto" puede tocar eso, "Quitar reparar" no debe des-aprobarlo.
+            presupuesto_next = presupuesto_actual
+        else:
+            presupuesto_next = _presupuesto_previo_en_misma_transicion(
+                ingreso_id,
+                estado_transition,
+                presupuesto_actual,
+            )
 
         _set_audit_user(request)
+        # Al anular la resolución hay que soltar también el cambio de equipo: si no, la OS
+        # queda arrastrando la serie de un cambio que ya no existe.
+        resolucion_next = resolucion_al_anular_estado_final(presupuesto_next)
         exec_void(
-            """
+            f"""
             UPDATE ingresos
-               SET estado=%s,
-                   resolucion=NULL,
-                   presupuesto_estado=%s
+               SET {sets_con_limpieza_de_cambio('estado=%s', 'resolucion=%s', 'presupuesto_estado=%s')}
              WHERE id=%s
             """,
-            [estado_next, presupuesto_next, ingreso_id],
+            [estado_next, resolucion_next, presupuesto_next, ingreso_id],
         )
         return Response(
             {
                 "ok": True,
                 "estado_anterior": "reparar",
                 "estado": estado_next,
-                "resolucion": None,
+                "resolucion": resolucion_next,
                 "presupuesto_estado": presupuesto_next,
             }
         )
@@ -1983,22 +2437,55 @@ class HabilitarReparacionCotizacionView(APIView):
         )
 
 
-def resolve_ingreso_entrega_estado(ingreso_id: int) -> dict:
+# Un remito de venta cierra la OS como vendida: el equipo salió por el circuito comercial
+# (RT), no por el de servicio técnico (RSS) ni por el de alquiler (RTA). El tipo va al
+# principio del número guardado ("RT R 00001-00024051"), y `\b` evita que RTA/RTN entren.
+_SALE_EXIT_REMITO_RE = re.compile(r"^\s*RT\b", re.IGNORECASE)
+# Lo que puede documentar una salida que el operador marcó como venta: el RT o el RTN. Los
+# aportes a NOVAMED salen con RTN, que no se factura (OS 29131, 14/09/2026). El RTN solo no
+# alcanza para reconocer una venta -también es la entrega en alquiler-, así que vale únicamente
+# junto con la marca explícita.
+_SALE_MARKED_REMITO_RE = re.compile(r"^\s*RTN?\b", re.IGNORECASE)
+
+
+def is_sale_exit_remito(remito) -> bool:
+    """¿El remito de salida es una venta (RT)?
+
+    Es el único dato que distingue una entrega de servicio de una venta: el equipo se
+    factura y sale por comercial, así que la OS no cierra como 'entregado' sino como
+    'vendido_entregado', y NEXORA no mueve stock (el RT ya lo movió en Bejerman).
+    """
+    return bool(_SALE_EXIT_REMITO_RE.match(str(remito or "")))
+
+
+def resolve_ingreso_entrega_estado(ingreso_id: int, remito_salida=None, *, venta: bool = False) -> dict:
     """Determina a que estado debe pasar un ingreso al entregarse.
 
     Replica la deteccion de alquiler/MG/venta pendiente que usa
     EntregarIngresoView, para que cualquier otro flujo que registre una
     entrega (p.ej. la sincronizacion desde ordenes de entrega) aplique
     exactamente las mismas reglas.
+
+    `remito_salida` es opcional para no romper a los llamadores que no lo tienen a mano;
+    cuando viene y es un RT manda por encima de la heurística de alquiler/MG. `venta` es la
+    marca explícita del operador ("salió vendido"), que también admite el RTN de un aporte.
     """
-    estado_to = "entregado"
+    # El tipo de comprobante no depende de la base: si la lectura de abajo falla, la venta
+    # tiene que seguir cerrando como venta y no caerse a 'entregado'.
+    es_venta = bool(venta) or is_sale_exit_remito(remito_salida)
+    estado_to = "vendido_entregado" if es_venta else "entregado"
     set_alquilado = False
-    clear_alquilado = False
+    clear_alquilado = es_venta
     try:
+        sin_entrega_sql = (
+            "COALESCE(t.cambio_sin_entrega, FALSE)" if _has_device_swap_schema() else "FALSE"
+        )
         info = q(
-            """
+            f"""
             SELECT t.alquilado,
                    t.estado,
+                   LOWER(COALESCE(t.resolucion,'')) AS resolucion,
+                   {sin_entrega_sql} AS cambio_sin_entrega,
                    COALESCE(d.numero_serie,'') AS numero_serie,
                    COALESCE(d.numero_interno,'') AS numero_interno,
                    COALESCE(d.mg_estado,'activo') AS mg_estado,
@@ -2011,9 +2498,20 @@ def resolve_ingreso_entrega_estado(ingreso_id: int) -> dict:
             [ingreso_id],
             one=True,
         ) or {}
+        # En un cambio de equipo el que queda acá es el equipo del cliente, no uno que se
+        # alquila. Si además se lo convirtió en MG, la heurística de abajo lo marcaría
+        # 'alquilado' y quedaría figurando en poder de un cliente que ya no lo tiene.
+        #
+        # La parte de pago se chequea por su marca y no por la resolución: al equipo tomado
+        # se lo repara, y ahí la resolución pasa a 'reparado'.
+        if (info.get("resolucion") or "") == "cambio" or info.get("cambio_sin_entrega"):
+            return {"estado_to": "entregado", "set_alquilado": False, "clear_alquilado": False}
+        # Una venta cierra la OS aunque el equipo sea MG o venga de la estantería: el RT ya
+        # lo sacó del patrimonio, así que no puede quedar marcado como alquilado.
+        if es_venta:
+            return {"estado_to": "vendido_entregado", "set_alquilado": False, "clear_alquilado": True}
         ns = (info.get("numero_serie") or "").strip()
         ni = (info.get("numero_interno") or "").strip()
-        import re
         pat = re.compile(r"\bMG \d{4}\b", re.IGNORECASE)
         is_mg = bool(pat.search(ns) or pat.search(ni)) or (
             ns.strip().upper().startswith("MG ") or ni.strip().upper().startswith("MG ")
@@ -2036,53 +2534,68 @@ def resolve_ingreso_entrega_estado(ingreso_id: int) -> dict:
 
 class EntregarIngresoView(APIView):
     permission_classes = [permissions.IsAuthenticated]
+    @transaction.atomic
     def post(self, request, ingreso_id: int):
         require_roles(request, ["jefe", "jefe_veedor", "admin", "recepcion"])
+        ingreso = q("SELECT id FROM ingresos WHERE id=%s FOR UPDATE", [ingreso_id], one=True)
+        if not ingreso:
+            return Response({"detail": "Ingreso no encontrado"}, status=404)
+        derivacion_activa = get_active_derivation(ingreso_id, for_update=True)
+        if derivacion_activa:
+            return Response(active_derivation_block_payload(derivacion_activa), status=409)
         data = request.data or {}
         remito = (data.get("remito_salida") or "").strip()
         if not remito:
             return Response({"detail": "remito_salida requerido"}, status=400)
+        # "El equipo salió vendido": la marca la pone el operador en la hoja de servicio, y
+        # entonces el comprobante puede ser un RT o el RTN de un aporte. Cualquier otro no
+        # documenta una venta.
+        marca_venta = _parse_bool_or_default(data.get("venta"), default=False)
+        if marca_venta and not _SALE_MARKED_REMITO_RE.match(remito):
+            return Response(
+                {"detail": "Para cerrar por venta el remito tiene que ser un RT o un RTN."},
+                status=400,
+            )
         factura = (data.get("factura_numero") or "").strip() or None
         fecha_entrega = data.get("fecha_entrega") or None
         retira_persona = (data.get("retira_persona") or "").strip()
         estado_to = "entregado"
         set_alquilado = False
         clear_alquilado = False
-        # Si es CAMBIO, verificar serie contra la cargada al cerrar
+        # Si es CAMBIO, verificar la serie contra el equipo vinculado al cerrar.
+        #
+        # Antes esto vivía dentro de un `try/except Exception: pass`, así que cualquier
+        # error de lectura dejaba pasar la entrega sin verificar nada: justo lo contrario
+        # de lo que la verificación existe para evitar (entregar el equipo equivocado).
         serial_confirm = (data.get("serial_confirm") or "").strip()
-        try:
-            if not _has_table_column("ingresos", "resolucion"):
-                raise RuntimeError("columna resolucion no disponible")
-            with connection.cursor() as cur:
-                cur.execute(
-                    "SELECT resolucion FROM ingresos WHERE id=%s",
-                    [ingreso_id],
-                )
-                row = cur.fetchone()
-                cur_resol = (row[0] if row else None) or ""
-                if cur_resol == "cambio":
-                    cur.execute(
-                        """
-                        SELECT 1 FROM information_schema.columns
-                         WHERE table_name='ingresos' AND column_name='serial_cambio'
-                           AND table_schema = ANY(current_schemas(true))
-                         LIMIT 1
-                        """
-                    )
-                    has_col = cur.fetchone() is not None
-                    if has_col:
-                        cur.execute("SELECT serial_cambio FROM ingresos WHERE id=%s", [ingreso_id])
-                        r2 = cur.fetchone()
-                        db_serial = ((r2[0] if r2 else None) or "").strip()
-                        if db_serial:
-                            if not serial_confirm:
-                                return Response({"detail": "serial_confirm requerido para entregar con resolucion 'cambio'"}, status=400)
-                            if (serial_confirm or "").strip().upper() != db_serial.upper():
-                                return Response({"detail": "La serie de confirmación no coincide con la Serie (Cambio)"}, status=409)
-        except Exception:
-            # fallback: no bloquear la entrega por errores de verificacion
-            pass
-        deteccion = resolve_ingreso_entrega_estado(ingreso_id)
+        es_cambio_de_equipo = False
+        if _has_table_column("ingresos", "resolucion"):
+            # El helper también reconoce la parte de pago, que sobrevive a que la
+            # resolución pase a 'reparado'. Si acá se mirara sólo `resolucion`, la entrega
+            # volvería a mover stock al cliente por un equipo que ya es nuestro.
+            es_cambio_de_equipo = ingreso_tiene_cambio_de_equipo(ingreso_id)
+            if es_cambio_de_equipo and _has_table_column("ingresos", "serial_cambio"):
+                swap = get_ingreso_device_swap(ingreso_id) or {}
+                db_serial = (swap.get("equipo_entregado") or "").strip()
+                if db_serial:
+                    if not serial_confirm:
+                        return Response(
+                            {"detail": "Verificá la serie del equipo que se entrega."},
+                            status=400,
+                        )
+                    # El snapshot puede venir como "NS | MG 0001": alcanza con que la serie
+                    # tipeada coincida con alguna de las dos partes.
+                    partes = {p.strip().upper() for p in db_serial.split("|") if p.strip()}
+                    if serial_confirm.upper() not in partes:
+                        return Response(
+                            {
+                                "detail": (
+                                    f"La serie no coincide con el equipo del cambio ({db_serial})."
+                                )
+                            },
+                            status=409,
+                        )
+        deteccion = resolve_ingreso_entrega_estado(ingreso_id, remito_salida=remito, venta=marca_venta)
         estado_to = deteccion["estado_to"]
         set_alquilado = deteccion["set_alquilado"]
         clear_alquilado = deteccion["clear_alquilado"]
@@ -2149,17 +2662,25 @@ class EntregarIngresoView(APIView):
         except Exception:
             # No bloquear la entrega si falla la auditoria de eventos
             pass
-        try:
-            with transaction.atomic():
-                user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
-                if ingreso_is_internal_equipment(ingreso_id):
-                    enqueue_stock_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
-                elif ingreso_is_demo_return(ingreso_id):
-                    enqueue_demo_ready_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
-                else:
-                    enqueue_client_ready_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
-        except Exception:
-            logger.exception("No se pudo encolar la transferencia Bejerman", extra={"ingreso_id": ingreso_id})
+        # En un cambio de equipo el que ingresó se queda en SEPID: no hay movimiento de
+        # stock hacia el cliente. El que se lleva sale por su propia orden de entrega.
+        #
+        # En una venta tampoco: el RT o el RTN los emitió comercial y ya movieron el stock en
+        # Bejerman. Encolar acá una transferencia más dejaría el depósito en negativo. Se decide
+        # por el estado al que cierra y no por el tipo del remito: una venta pendiente cerrada
+        # con un comprobante que no empieza con "RT" también es una venta.
+        if not es_cambio_de_equipo and estado_to != "vendido_entregado":
+            try:
+                with transaction.atomic():
+                    user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
+                    if ingreso_targets_rental_stock(ingreso_id):
+                        enqueue_stock_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
+                    elif ingreso_is_demo_return(ingreso_id):
+                        enqueue_demo_ready_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
+                    else:
+                        enqueue_client_ready_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
+            except Exception:
+                logger.exception("No se pudo encolar la transferencia Bejerman", extra={"ingreso_id": ingreso_id})
         return Response({"ok": True})
 
 
@@ -2322,6 +2843,96 @@ class DarAltaIngresoView(APIView):
         )
 
 
+def find_mg_numero_interno_conflict(device_id, numero_interno: str):
+    """Devuelve el device que ya ocupa ese número interno MG, o None.
+
+    El número se compara con la clave de `mg_codes`, para que 'MG 12', 'MG12' y 'MG 0012' no
+    convivan. La expresión anterior (con `LPAD('\2',4,'0')`) sí los dejaba convivir.
+    """
+    if connection.vendor == "postgresql":
+        return q(
+            f"""
+            SELECT id
+              FROM devices
+             WHERE id <> %s
+               AND {sql_is_mg_code('numero_interno')}
+               AND {sql_mg_key('numero_interno')} = {sql_mg_key('%s')}
+             LIMIT 1
+            """,
+            [device_id, numero_interno],
+            one=True,
+        )
+    return q(
+        "SELECT id FROM devices WHERE id <> %s AND numero_interno = %s LIMIT 1",
+        [device_id, numero_interno],
+        one=True,
+    )
+
+
+def convertir_device_a_propio_mg(
+    device_id: int, numero_interno: str, mg_owner_id: int, *, ingreso_id: int | None = None
+) -> None:
+    """Pasa un equipo al patrimonio de MG BIO.
+
+    Lo comparten la conversión manual desde la hoja de servicio
+    (`IngresoConvertirPropioMgView`) y el cambio de equipo, donde el equipo que trajo
+    el cliente queda para nosotros como parte de pago.
+
+    **El número interno es opcional**: lo que define el patrimonio es el `customer_id`, no
+    el código MG. `resolve_mg_flags` ya trata como propio a todo equipo del cliente MG BIO,
+    así que un equipo tomado en parte de pago queda como nuestro y habilita el circuito de
+    baja a Desguace aunque nunca se le asigne un MG.
+
+    Con `ingreso_id` se guarda antes quién era el dueño: los papeles de la OS resuelven el
+    cliente por `devices.customer_id`, así que sin ese snapshot la orden de salida que firma
+    el cliente pasaba a decir 'MG BIO S.R.L.'.
+
+    No valida el duplicado de número interno: eso lo hace el llamador con
+    `find_mg_numero_interno_conflict`, porque cada uno arma su propia respuesta de error.
+    """
+    if ingreso_id and _has_table_column("ingresos", "cliente_original_id"):
+        # Sólo si el equipo todavía no era nuestro, y sin pisar un snapshot anterior: una
+        # segunda conversión no puede reescribir al cliente que trajo el equipo.
+        exec_void(
+            """
+            UPDATE ingresos t
+               SET cliente_original_id = d.customer_id
+              FROM devices d
+             WHERE t.id = %s
+               AND d.id = %s
+               AND t.cliente_original_id IS NULL
+               AND d.customer_id IS DISTINCT FROM %s
+            """,
+            [ingreso_id, device_id, mg_owner_id],
+        )
+    sets = ["customer_id = %s"]
+    params = [mg_owner_id]
+    if (numero_interno or "").strip():
+        sets.append("numero_interno = %s")
+        params.append(numero_interno)
+    if _has_mg_schema():
+        sets.append("mg_estado = 'activo'")
+    if _has_table_column("devices", "mg_inactivo_desde"):
+        sets.append("mg_inactivo_desde = NULL")
+    for column_name in (
+        "mg_venta_fecha",
+        "mg_venta_factura_numero",
+        "mg_venta_remito_numero",
+        "mg_venta_observaciones",
+        "mg_venta_usuario_id",
+        "mg_venta_customer_id",
+        "mg_venta_numero_alternativo",
+    ):
+        if _has_table_column("devices", column_name):
+            sets.append(f"{column_name} = NULL")
+    if _has_table_column("devices", "alquilado"):
+        sets.append("alquilado = FALSE")
+    if _has_table_column("devices", "alquiler_a"):
+        sets.append("alquiler_a = NULL")
+    params.append(device_id)
+    exec_void(f"UPDATE devices SET {', '.join(sets)} WHERE id=%s", params)
+
+
 class IngresoConvertirPropioMgView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -2411,28 +3022,7 @@ class IngresoConvertirPropioMgView(APIView):
                 status=400,
             )
 
-        if connection.vendor == "postgresql":
-            conflict = q(
-                """
-                SELECT id
-                  FROM devices
-                 WHERE id <> %s
-                   AND numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$'
-                   AND UPPER(REGEXP_REPLACE(numero_interno,
-                       '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) =
-                       UPPER(REGEXP_REPLACE(%s,
-                       '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0')))
-                 LIMIT 1
-                """,
-                [device_id, numero_interno],
-                one=True,
-            )
-        else:
-            conflict = q(
-                "SELECT id FROM devices WHERE id <> %s AND numero_interno = %s LIMIT 1",
-                [device_id, numero_interno],
-                one=True,
-            )
+        conflict = find_mg_numero_interno_conflict(device_id, numero_interno)
         if conflict:
             return Response(
                 {
@@ -2444,35 +3034,7 @@ class IngresoConvertirPropioMgView(APIView):
                 status=400,
             )
 
-        sets = [
-            "customer_id = %s",
-            "numero_interno = %s",
-        ]
-        params = [mg_owner_id, numero_interno]
-        if has_mg_schema:
-            sets.append("mg_estado = 'activo'")
-        if _has_table_column("devices", "mg_inactivo_desde"):
-            sets.append("mg_inactivo_desde = NULL")
-        for column_name in (
-            "mg_venta_fecha",
-            "mg_venta_factura_numero",
-            "mg_venta_remito_numero",
-            "mg_venta_observaciones",
-            "mg_venta_usuario_id",
-            "mg_venta_customer_id",
-            "mg_venta_numero_alternativo",
-        ):
-            if _has_table_column("devices", column_name):
-                sets.append(f"{column_name} = NULL")
-        if _has_table_column("devices", "alquilado"):
-            sets.append("alquilado = FALSE")
-        if _has_table_column("devices", "alquiler_a"):
-            sets.append("alquiler_a = NULL")
-        params.append(device_id)
-        exec_void(
-            f"UPDATE devices SET {', '.join(sets)} WHERE id=%s",
-            params,
-        )
+        convertir_device_a_propio_mg(device_id, numero_interno, mg_owner_id, ingreso_id=ingreso_id)
 
         mg_estado_sql = "COALESCE(d.mg_estado,'activo') AS mg_estado," if _has_mg_schema() else "'activo' AS mg_estado,"
         row = q(
@@ -2511,12 +3073,898 @@ class IngresoConvertirPropioMgView(APIView):
         )
 
 
+# ---- Cambio de equipo (permuta / parte de pago) ----
+#
+# El cliente trae su equipo, se le entrega otro y el suyo queda para SEPID. Son dos
+# movimientos patrimoniales, no un campo de texto: `ingresos.device_id` sigue siendo el
+# equipo que INGRESÓ y `ingresos.device_cambio_id` es el que SALIÓ.
+#
+# Bajo esta OS no sale nada para el cliente: el equipo nuevo se factura por su propia
+# orden de entrega (remito RT) y el viejo se queda. Por eso el cambio corta el movimiento
+# de stock STR->STC y la emisión del remito RSS; ver `RemitoSalidaPdfView`.
+
+# Qué se hace con el equipo que el cliente deja. 'pendiente' es el único que NO define
+# nada: el resto son las razones por las que el equipo **pasa a propiedad de SEPID**, y se
+# diferencian en dónde termina la unidad en Bejerman.
+#
+#   pendiente -> sigue siendo del cliente hasta que alguien decida; no mueve nada.
+#   mg        -> propio de SEPID, queda en el parque (alquiler/uso interno). Sin movimiento.
+#   venta     -> propio de SEPID y se pone a la venta: se transfiere al depósito VAL.
+#   desguace  -> propio de SEPID y se desarma para repuestos: se transfiere a DES.
+DEVICE_SWAP_DESTINOS = ("pendiente", "mg", "venta", "desguace")
+
+# Los destinos que mueven patrimonio: pasan el equipo a nuestro nombre y, en 'venta' y
+# 'desguace', además mueven stock real en Bejerman. Piden más permiso que registrar el
+# cambio; recepción registra con 'pendiente' y jefatura define el destino.
+DEVICE_SWAP_DESTINOS_PATRIMONIALES = ("mg", "venta", "desguace")
+DEVICE_SWAP_DESTINO_PERMISOS = ("action.ingreso.baja_alta", "action.devices_preventivos.manage")
+
+# Destinos que además de pasar el equipo a nuestro patrimonio lo mueven de depósito en
+# Bejerman. El job se encola después de escribir el cambio, nunca antes.
+#
+# Se guarda el NOMBRE y no la función: el módulo la resuelve en el momento de usarla, así
+# `patch("...ingresos_views.enqueue_stock_baja_for_ingreso")` sigue interceptando la
+# llamada. Con la referencia directa el diccionario se quedaba con la función original y
+# los tests salían a Bejerman de verdad.
+DEVICE_SWAP_DESTINOS_CON_MOVIMIENTO = {
+    "venta": ("enqueue_stock_venta_for_ingreso", "Pase a Ventas (VAL)"),
+    "desguace": ("enqueue_stock_baja_for_ingreso", "Pase a Desguace"),
+}
+
+# Estados en los que la OS ya se cerró: ni se registra un cambio ni se deshace uno. El
+# `delete` no lo miraba y le borraba la resolución a una orden ya entregada.
+#
+# `vendido_pendiente_entrega` entra acá aunque la OS todavía no esté entregada: el corte por
+# cambio de `resolve_ingreso_entrega_estado` se evalúa **antes** que el de la venta, así que
+# registrar un cambio sobre una venta pendiente la cerraba como 'entregado' y le borraba el
+# ticket de venta.
+DEVICE_SWAP_ESTADOS_CERRADOS = (
+    "entregado",
+    "baja",
+    "vendido_entregado",
+    "vendido_pendiente_entrega",
+    "alquilado",
+)
+
+# Estados en los que el equipo está comprometido y no se puede entregar: o está dentro de
+# otra reparación abierta, o ya está en poder de un cliente, o fue dado de baja.
+DEVICE_SWAP_BLOCKING_STATES = (
+    "ingresado",
+    "diagnosticado",
+    "presupuestado",
+    "reparar",
+    "alquilado",
+    "vendido_pendiente_entrega",
+    "baja",
+)
+
+
+def _has_device_swap_schema() -> bool:
+    # Las dos columnas llegan juntas en `apply_device_swap_schema`: si falta alguna, el
+    # esquema está a medio aplicar y conviene decirlo con el 500 explicativo antes de
+    # que una consulta reviente por una columna inexistente.
+    return _has_table_column("ingresos", "device_cambio_id") and _has_table_column(
+        "ingresos", "cambio_sin_entrega"
+    )
+
+
+def _device_swap_schema_missing_response():
+    return Response(
+        {
+            "detail": (
+                "Schema de cambio de equipo no aplicado. "
+                "Ejecuta apply_device_swap_schema."
+            )
+        },
+        status=500,
+    )
+
+
+def _device_label(row) -> str:
+    """Etiqueta corta de un equipo: N/S y número interno, lo que haya."""
+    row = row or {}
+    ns = (row.get("numero_serie") or "").strip()
+    ni = (row.get("numero_interno") or "").strip()
+    if ns and ni:
+        return f"{ns} | {ni}"
+    return ns or ni or ""
+
+
+def _swap_equipment_article_prefix() -> str:
+    """Prefijo de los códigos de artículo que son equipos completos.
+
+    En Bejerman los equipos arrancan con '11'; el resto del maestro son repuestos,
+    accesorios e insumos, que no se entregan en un cambio.
+    """
+    return str(getattr(settings, "BEJERMAN_EQUIPMENT_ARTICLE_PREFIX", "") or "11").strip()
+
+
+def _swap_source_deposits() -> list[str]:
+    """Depósitos donde se busca el equipo que se entrega.
+
+    Por defecto VAL (el depósito de ventas, que es de donde sale un equipo vendido).
+    Configurable porque puede haber unidades entregables en otros depósitos.
+    """
+    raw = getattr(settings, "BEJERMAN_SWAP_SOURCE_DEPOSITS", "") or "VAL"
+    if isinstance(raw, (list, tuple)):
+        codes = list(raw)
+    else:
+        codes = str(raw).split(",")
+    out = [str(c).strip().upper() for c in codes if str(c).strip()]
+    return out or ["VAL"]
+
+
+def _swap_article_model_map(article_codes) -> dict:
+    """Artículo de Bejerman -> modelo de NEXORA, para poder fichar el equipo.
+
+    Si el artículo no está mapeado se devuelve vacío y el equipo se carga igual con lo
+    que sabe Bejerman: trabar el mostrador por un mapeo faltante sería peor.
+    """
+    codes = sorted({str(c).strip().upper() for c in (article_codes or []) if str(c).strip()})
+    if not codes:
+        return {}
+    rows = q(
+        """
+        SELECT
+          UPPER(TRIM(am.article_code)) AS article_code,
+          am.model_id,
+          COALESCE(am.variante,'')     AS variante,
+          COALESCE(m.nombre,'')        AS modelo,
+          COALESCE(m.tipo_equipo,'')   AS tipo_equipo,
+          m.marca_id,
+          COALESCE(b.nombre,'')        AS marca
+        FROM bejerman_article_mappings am
+        JOIN models m ON m.id = am.model_id
+        LEFT JOIN marcas b ON b.id = m.marca_id
+        WHERE UPPER(TRIM(am.article_code)) = ANY(%s)
+        """,
+        [codes],
+    ) or []
+    # Un artículo puede tener varias variantes mapeadas; alcanza con la primera para
+    # identificar marca/modelo/tipo, que es lo único que se usa para fichar el equipo.
+    out = {}
+    for row in rows:
+        out.setdefault(row["article_code"], row)
+    return out
+
+
+def _swap_known_devices(serials) -> dict:
+    """Serie normalizada -> device ya fichado en NEXORA.
+
+    Sirve para reusar la ficha existente en vez de crear un duplicado, con la misma
+    normalización que el índice único `uq_devices_ns_tipo_norm`.
+    """
+    keys = sorted({_norm_serial_key(s) for s in (serials or []) if _norm_serial_key(s)})
+    if not keys:
+        return {}
+    rows = q(
+        """
+        SELECT
+          UPPER(REPLACE(REPLACE(COALESCE(d.numero_serie,''), ' ', ''), '-', '')) AS clave,
+          d.id,
+          COALESCE(d.numero_serie,'')   AS numero_serie,
+          COALESCE(d.numero_interno,'') AS numero_interno,
+          COALESCE(d.tipo_equipo,'')    AS tipo_equipo,
+          COALESCE(d.alquilado,false)   AS alquilado,
+          COALESCE(ult.estado::text,'')       AS ultimo_estado,
+          COALESCE(ult.derivacion_activa, FALSE) AS derivacion_activa
+        FROM devices d
+        LEFT JOIN LATERAL (
+          SELECT i.estado::text AS estado,
+                 EXISTS (
+                   SELECT 1
+                     FROM equipos_derivados active_ed
+                    WHERE active_ed.ingreso_id = i.id
+                      AND active_ed.fecha_entrega IS NULL
+                      AND active_ed.estado IN ('derivado','en_servicio')
+                 ) AS derivacion_activa
+            FROM ingresos i
+           WHERE i.device_id = d.id
+           ORDER BY COALESCE(i.fecha_ingreso, i.fecha_creacion) DESC, i.id DESC
+           LIMIT 1
+        ) ult ON TRUE
+        WHERE UPPER(REPLACE(REPLACE(COALESCE(d.numero_serie,''), ' ', ''), '-', '')) = ANY(%s)
+        """,
+        [keys],
+    ) or []
+    out = {}
+    for row in rows:
+        out.setdefault(row["clave"], row)
+    return out
+
+
+def _norm_serial_key(value) -> str:
+    return (str(value or "")).upper().replace(" ", "").replace("-", "").strip()
+
+
+def _swap_stock_candidates(company_key: str, actor_user_id, depositos, term: str, limit: int = 40):
+    """Unidades entregables según el stock real de Bejerman.
+
+    Antes esto listaba la tabla `devices` de NEXORA, que es el registro local de equipos:
+    mostraba unidades de otros clientes y equipos en el taller, sin mirar disponibilidad.
+    Un cambio entrega un equipo **vendido**, así que la fuente correcta es el stock del
+    depósito de ventas, filtrado a artículos de equipo.
+    """
+    prefix = _swap_equipment_article_prefix()
+    needle = (term or "").strip().lower()
+
+    client = BejermanSDKClient(company_key=company_key, actor_user_id=actor_user_id)
+    filas = []
+    for deposito in depositos:
+        for row in cached_stock_rows(client, company_key, deposito) or []:
+            article_code = as_string(row.get("articleCode")).strip()
+            partida = as_string(row.get("partida")).strip()
+            if not partida or not article_code.upper().startswith(prefix.upper()):
+                continue
+            disponible = row.get("availableQuantity")
+            if disponible is None:
+                disponible = row.get("realQuantity")
+            if disponible is None or disponible <= 0:
+                continue
+            filas.append(
+                {
+                    "article_code": article_code,
+                    "partida": partida,
+                    "deposito": as_string(row.get("depositCode")).strip().upper() or deposito,
+                    "cantidad": disponible,
+                }
+            )
+
+    descripciones = {}
+    try:
+        descripciones = article_descriptions(
+            client, [f["article_code"] for f in filas], company_key
+        ) or {}
+    except Exception:
+        # `article_descriptions` no levanta por diseño, pero el catálogo es opcional:
+        # sin él la fila se muestra igual con el código.
+        logger.exception("No se pudieron leer las descripciones de artículos")
+
+    mapeos = _swap_article_model_map([f["article_code"] for f in filas])
+    fichados = _swap_known_devices([f["partida"] for f in filas])
+
+    salida = []
+    for fila in filas:
+        code_key = fila["article_code"].upper()
+        mapeo = mapeos.get(code_key) or {}
+        ficha = fichados.get(_norm_serial_key(fila["partida"])) or {}
+        descripcion = (descripciones.get(fila["article_code"]) or "").strip()
+        item = {
+            **fila,
+            "descripcion": descripcion,
+            "marca": mapeo.get("marca") or "",
+            "modelo": mapeo.get("modelo") or "",
+            "tipo_equipo": mapeo.get("tipo_equipo") or ficha.get("tipo_equipo") or "",
+            "model_id": mapeo.get("model_id"),
+            "mapeado": bool(mapeo),
+            # Si la unidad ya tiene ficha en NEXORA se reusa en vez de duplicarla.
+            "device_id": ficha.get("id"),
+            "numero_interno": ficha.get("numero_interno") or "",
+        }
+        # Bejerman puede tener stock de una unidad que en NEXORA está dentro de otra OS
+        # abierta o figura alquilada. Se avisa acá y no al confirmar, que es donde el
+        # backend la rechaza.
+        estado_local = (ficha.get("ultimo_estado") or "").strip().lower()
+        if ficha.get("alquilado"):
+            item["motivo_no_disponible"] = "En NEXORA figura alquilado a un cliente"
+        elif ficha.get("derivacion_activa"):
+            item["motivo_no_disponible"] = "En NEXORA figura como derivado"
+        elif estado_local in DEVICE_SWAP_BLOCKING_STATES:
+            item["motivo_no_disponible"] = f"En NEXORA tiene un ingreso en estado {estado_local}"
+        else:
+            item["motivo_no_disponible"] = ""
+        item["disponible"] = not item["motivo_no_disponible"]
+        if needle:
+            blob = " ".join(
+                [
+                    item["partida"],
+                    item["article_code"],
+                    descripcion,
+                    item["marca"],
+                    item["modelo"],
+                    item["numero_interno"],
+                ]
+            ).lower()
+            if needle not in blob:
+                continue
+        salida.append(item)
+
+    salida.sort(key=lambda i: (not i["mapeado"], i["article_code"], i["partida"]))
+    return salida[:limit]
+
+
+def _fichar_device_desde_stock(*, partida: str, article_code: str, customer_id) -> int:
+    """Devuelve el `devices.id` de una unidad de stock, fichándola si hace falta.
+
+    En Bejerman la unidad es una partida (la serie); en NEXORA hace falta una fila en
+    `devices` porque el cambio la referencia por FK. Si el artículo no está mapeado a un
+    modelo, el equipo se ficha igual con la serie: trabar el mostrador por un mapeo
+    faltante sería peor que una ficha incompleta, que después se completa desde Equipos.
+    """
+    serie = (partida or "").strip()
+    if not serie:
+        raise ValidationError("Falta la partida del equipo que se entrega.")
+
+    mapeo = (_swap_article_model_map([article_code]) or {}).get((article_code or "").strip().upper()) or {}
+    tipo_equipo = (mapeo.get("tipo_equipo") or "").strip()
+
+    # La identidad del equipo es serie + tipo (ver uq_devices_ns_tipo_norm).
+    existente = q(
+        """
+        SELECT id FROM devices
+         WHERE UPPER(REPLACE(REPLACE(COALESCE(numero_serie,''), ' ', ''), '-', '')) = %s
+           AND LOWER(COALESCE(TRIM(tipo_equipo),'')) = LOWER(%s)
+         LIMIT 1
+        """,
+        [_norm_serial_key(serie), tipo_equipo],
+        one=True,
+    )
+    if existente:
+        return int(existente["id"])
+
+    if not customer_id:
+        raise ValidationError("El ingreso no tiene cliente: no se puede fichar el equipo entregado.")
+
+    creado = q(
+        """
+        INSERT INTO devices (customer_id, marca_id, model_id, numero_serie, tipo_equipo)
+        VALUES (%s, %s, %s, %s, NULLIF(%s,''))
+        RETURNING id
+        """,
+        [customer_id, mapeo.get("marca_id"), mapeo.get("model_id"), serie, tipo_equipo],
+        one=True,
+    )
+    return int(creado["id"])
+
+
+def _load_swap_target_device(device_id: int):
+    return q(
+        """
+        SELECT
+          d.id,
+          COALESCE(d.numero_serie,'')   AS numero_serie,
+          COALESCE(d.numero_interno,'') AS numero_interno,
+          COALESCE(d.alquilado,false)   AS alquilado,
+          COALESCE(ult.estado::text,'')       AS ultimo_estado,
+          COALESCE(ult.derivacion_activa, FALSE) AS derivacion_activa
+        FROM devices d
+        LEFT JOIN LATERAL (
+          SELECT i.estado::text AS estado,
+                 EXISTS (
+                   SELECT 1
+                     FROM equipos_derivados active_ed
+                    WHERE active_ed.ingreso_id = i.id
+                      AND active_ed.fecha_entrega IS NULL
+                      AND active_ed.estado IN ('derivado','en_servicio')
+                 ) AS derivacion_activa
+            FROM ingresos i
+           WHERE i.device_id = d.id
+           ORDER BY COALESCE(i.fecha_ingreso, i.fecha_creacion) DESC, i.id DESC
+           LIMIT 1
+        ) ult ON TRUE
+        WHERE d.id = %s
+        """,
+        [device_id],
+        one=True,
+    )
+
+
+def get_ingreso_device_swap(ingreso_id: int):
+    """Datos del cambio de equipo de una OS, o None si no tiene.
+
+    Lo usan la vista de detalle, el PDF de la orden de salida y los cortes de stock.
+    """
+    if not _has_device_swap_schema():
+        return None
+    row = q(
+        """
+        SELECT
+          i.device_cambio_id,
+          COALESCE(i.serial_cambio,'')          AS serial_cambio,
+          COALESCE(i.cambio_destino_viejo,'')   AS destino_viejo,
+          COALESCE(i.cambio_sin_entrega, FALSE) AS sin_entrega,
+          i.cambio_fecha,
+          COALESCE(u.nombre,'')                 AS registrado_por,
+          COALESCE(d.numero_serie,'')           AS numero_serie,
+          COALESCE(d.numero_interno,'')         AS numero_interno,
+          COALESCE(b.nombre,'')                 AS marca,
+          COALESCE(m.nombre,'')                 AS modelo
+        FROM ingresos i
+        LEFT JOIN devices d ON d.id = i.device_cambio_id
+        LEFT JOIN marcas b  ON b.id = d.marca_id
+        LEFT JOIN models m  ON m.id = d.model_id
+        LEFT JOIN users u   ON u.id = i.cambio_registrado_por
+        WHERE i.id = %s
+          AND (LOWER(COALESCE(i.resolucion,'')) = 'cambio'
+               OR COALESCE(i.cambio_sin_entrega, FALSE))
+        """,
+        [ingreso_id],
+        one=True,
+    )
+    if not row:
+        return None
+    # Los cambios anteriores a la FK sólo tienen el texto; se devuelven igual para que la
+    # pantalla y el PDF los sigan mostrando.
+    row["equipo_entregado"] = _device_label(row) or (row.get("serial_cambio") or "")
+    row["vinculado"] = bool(row.get("device_cambio_id"))
+    # En una parte de pago sin permuta no sale ningún equipo: `equipo_entregado` queda
+    # vacío a propósito y esta marca es lo que la distingue de un cambio a medio cargar.
+    row["sin_entrega"] = bool(row.get("sin_entrega"))
+    return row
+
+
+def ingreso_tiene_cambio_de_equipo(ingreso_id: int) -> bool:
+    """True si la OS se resolvió con un cambio de equipo o una parte de pago.
+
+    Corta el movimiento de stock al cliente y la emisión del remito RSS: bajo una OS así
+    no sale nada para el cliente (si hay equipo de reemplazo, va por su propia venta) y el
+    equipo que trajo queda en SEPID. Vale igual para la parte de pago sin permuta, donde
+    directamente no se entrega nada.
+
+    **La parte de pago no depende de `resolucion`.** Tomar el equipo es un hecho
+    patrimonial, no un resultado de la reparación: al equipo tomado se lo repara igual, y
+    marcar 'reparado' pisa la resolución. Si el corte dependiera sólo de `resolucion`, esa
+    OS volvería a mover stock al cliente y a emitir un RSS por un equipo que es nuestro.
+    """
+    try:
+        sin_entrega_sql = (
+            "COALESCE(cambio_sin_entrega, FALSE)" if _has_device_swap_schema() else "FALSE"
+        )
+        row = q(
+            f"""
+            SELECT LOWER(COALESCE(resolucion,'')) AS resolucion,
+                   {sin_entrega_sql} AS sin_entrega
+              FROM ingresos WHERE id=%s
+            """,
+            [ingreso_id],
+            one=True,
+        )
+        if not row:
+            return False
+        return (row.get("resolucion") or "") == "cambio" or bool(row.get("sin_entrega"))
+    except Exception:
+        logger.exception("No se pudo leer la resolución del ingreso", extra={"ingreso_id": ingreso_id})
+        return False
+
+
+def clear_device_swap_sql_sets(preservar_parte_de_pago: bool = True) -> list[str]:
+    """Fragmentos SET para limpiar el cambio cuando se pisa o se anula la resolución.
+
+    Sin esto queda una OS 'reparada' arrastrando la serie de un cambio que ya no existe.
+
+    `preservar_parte_de_pago` es el modo por defecto para las vistas que **pisan** la
+    resolución (marcar reparado / no se repara / controlado sin defecto): una parte de pago
+    no es un resultado de la reparación, así que reparar el equipo tomado no puede borrar
+    el registro de que lo tomamos —y menos dejar sueltos el pase a MG BIO y el movimiento a
+    Desguace, que no se revierten—. El deshacer explícito pasa `False` y limpia todo.
+    """
+    tiene_swap = _has_device_swap_schema()
+    columnas = ["serial_cambio"] if _has_table_column("ingresos", "serial_cambio") else []
+    if not tiene_swap:
+        return [f"{col} = NULL" for col in columnas]
+    columnas += ["device_cambio_id", "cambio_destino_viejo", "cambio_fecha", "cambio_registrado_por"]
+    if not preservar_parte_de_pago:
+        return [f"{col} = NULL" for col in columnas] + ["cambio_sin_entrega = FALSE"]
+    guarda = "COALESCE(cambio_sin_entrega, FALSE)"
+    return [f"{col} = CASE WHEN {guarda} THEN {col} ELSE NULL END" for col in columnas]
+
+
+def sets_con_limpieza_de_cambio(*sets: str) -> str:
+    """Arma la cláusula SET sumándole la limpieza del cambio de equipo.
+
+    Lo usan las vistas que pisan o anulan `resolucion`. Los fragmentos que recibe no
+    llevan parámetros propios más allá de los que ya pasa el llamador: la limpieza son
+    todos `= NULL` o `CASE` sin placeholders, así que no altera su orden.
+
+    La parte de pago se conserva: ver `clear_device_swap_sql_sets`.
+    """
+    return ", ".join([*sets, *clear_device_swap_sql_sets()])
+
+
+def resolucion_al_anular_estado_final(presupuesto_estado) -> str | None:
+    """Resolución que queda al deshacer un estado final de reparación.
+
+    Quitar el "reparado" deshace el resultado del trabajo, no la respuesta del cliente:
+    con el presupuesto rechazado la OS sigue resuelta por ese lado y tiene que seguir
+    saliendo como "Presupuesto rechazado". Volverla a "sin definir" obligaba a elegir la
+    resolución de nuevo a mano en cada salida, con el riesgo de que saliera otra cosa.
+
+    Devuelve None cuando no hay nada que preservar (el caso normal: se limpia).
+    """
+    if (presupuesto_estado or "").strip().lower() == "rechazado":
+        return "presupuesto_rechazado"
+    return None
+
+
+class IngresoCambioEquipoCandidatosView(APIView):
+    """Unidades entregables, tomadas del stock real de Bejerman.
+
+    No alcanza con `DevicesListView`: pide `page.devices_preventivos` (que recepción no
+    tiene) y además lista el parque local de equipos, sin mirar stock ni disponibilidad.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, ingreso_id: int):
+        require_permission(request, "action.ingreso.device_swap")
+        term = (request.GET.get("q") or "").strip()
+
+        row = q(
+            "SELECT empresa_bejerman, empresa_facturar FROM ingresos WHERE id=%s",
+            [ingreso_id],
+            one=True,
+        )
+        if not row:
+            return Response({"detail": "Ingreso no encontrado"}, status=404)
+        try:
+            company_key = require_company(
+                row.get("empresa_bejerman") or row.get("empresa_facturar") or "SEPID"
+            ).key
+        except ValueError:
+            return Response({"detail": "Empresa Bejerman no válida"}, status=400)
+
+        disponibles = _swap_source_deposits()
+        pedido = (request.GET.get("deposito") or "").strip().upper()
+        depositos = [pedido] if pedido else disponibles
+
+        actor_user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
+        try:
+            items = _swap_stock_candidates(company_key, actor_user_id, depositos, term)
+        except (BejermanSdkConfigError, BejermanSdkUnavailable, BejermanSdkResponseError) as exc:
+            # Sin Bejerman no hay lista posible: se dice por qué, en vez de mostrar vacío.
+            return Response({"detail": str(exc), "conflict_type": "BEJERMAN_UNAVAILABLE"}, status=502)
+
+        return Response(
+            {
+                "items": items,
+                "depositos": disponibles,
+                "deposito": depositos[0] if len(depositos) == 1 else "",
+                "prefijo_articulo": _swap_equipment_article_prefix(),
+            }
+        )
+
+
+class IngresoCambioEquipoView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, ingreso_id: int):
+        require_permission(request, "action.ingreso.device_swap")
+        return Response(get_ingreso_device_swap(ingreso_id) or {})
+
+    @transaction.atomic
+    def post(self, request, ingreso_id: int):
+        require_permission(request, "action.ingreso.device_swap")
+        if not _has_device_swap_schema():
+            return _device_swap_schema_missing_response()
+        _set_audit_user(request)
+
+        data = request.data or {}
+        destino = (data.get("destino_viejo") or "pendiente").strip().lower()
+        if destino not in DEVICE_SWAP_DESTINOS:
+            return Response(
+                {"detail": f"destino_viejo inválido: {', '.join(DEVICE_SWAP_DESTINOS)}"},
+                status=400,
+            )
+        # Registrar el cambio es del mostrador, pero decidir el destino firme no: 'mg' pasa el
+        # equipo al patrimonio de MG BIO y 'desguace' además mueve stock real en Bejerman.
+        # Esa misma conversión, por su endpoint propio (`IngresoConvertirPropioMgView`), exige
+        # estos permisos; sin este chequeo el cambio de equipo era la puerta de atrás.
+        # Recepción registra con 'pendiente' y el destino lo define después quien puede.
+        if destino in DEVICE_SWAP_DESTINOS_PATRIMONIALES:
+            require_any_permission(request, list(DEVICE_SWAP_DESTINO_PERMISOS))
+
+        ingreso = q(
+            """
+            SELECT i.id,
+                   i.device_id,
+                   i.estado::text AS estado,
+                   d.customer_id,
+                   COALESCE(d.numero_serie,'')   AS numero_serie,
+                   COALESCE(d.numero_interno,'') AS numero_interno
+              FROM ingresos i
+              LEFT JOIN devices d ON d.id = i.device_id
+             WHERE i.id = %s
+            """,
+            [ingreso_id],
+            one=True,
+        )
+        if not ingreso:
+            return Response({"detail": "Ingreso no encontrado"}, status=404)
+        estado_actual = (ingreso.get("estado") or "").strip().lower()
+        if estado_actual in DEVICE_SWAP_ESTADOS_CERRADOS:
+            return Response(
+                {
+                    "detail": (
+                        f"La orden ya está en estado {estado_actual}: no se puede registrar "
+                        "un cambio de equipo."
+                    )
+                },
+                status=400,
+            )
+
+        # Parte de pago sin permuta: tomamos el equipo del cliente y no entregamos ninguno.
+        # Es explícito y no se deduce de que falte el equipo, porque "no vino el device_id"
+        # también es lo que pasa cuando la pantalla se olvidó de mandarlo.
+        sin_entrega = bool(data.get("sin_entrega"))
+
+        device_id = data.get("device_id")
+        try:
+            device_id = int(device_id) if device_id not in (None, "") else 0
+        except (TypeError, ValueError):
+            return Response({"detail": "device_id inválido"}, status=400)
+
+        target = None
+        if sin_entrega:
+            if device_id or (data.get("partida") or "").strip():
+                return Response(
+                    {
+                        "detail": (
+                            "Una parte de pago sin entrega no lleva equipo de salida: "
+                            "sacá el equipo elegido o destildá la opción."
+                        )
+                    },
+                    status=400,
+                )
+            device_id = 0
+        else:
+            # El equipo se elige del stock de Bejerman, donde la unidad es una partida y puede
+            # no tener ficha en NEXORA todavía. Si no vino un device_id, se ficha acá.
+            partida = (data.get("partida") or "").strip()
+            if not device_id and partida:
+                try:
+                    device_id = _fichar_device_desde_stock(
+                        partida=partida,
+                        article_code=(data.get("article_code") or "").strip(),
+                        customer_id=ingreso.get("customer_id"),
+                    )
+                except ValidationError as exc:
+                    return Response({"detail": str(exc.detail[0] if isinstance(exc.detail, list) else exc.detail)}, status=400)
+
+            if not device_id:
+                return Response({"detail": "Elegí el equipo que se entrega."}, status=400)
+            if device_id == ingreso.get("device_id"):
+                return Response(
+                    {"detail": "El equipo que se entrega tiene que ser distinto al que ingresó."},
+                    status=400,
+                )
+
+            target = _load_swap_target_device(device_id)
+            if not target:
+                return Response({"detail": "El equipo elegido no existe."}, status=404)
+            target_estado = (target.get("ultimo_estado") or "").strip().lower()
+            if target.get("alquilado"):
+                return Response(
+                    {"detail": "El equipo elegido figura alquilado a un cliente."}, status=400
+                )
+            if target.get("derivacion_activa"):
+                return Response(
+                    {"detail": "El equipo elegido continúa derivado."}, status=409
+                )
+            if target_estado in DEVICE_SWAP_BLOCKING_STATES:
+                return Response(
+                    {"detail": f"El equipo elegido tiene un ingreso en estado {target_estado}."},
+                    status=400,
+                )
+
+        # Los destinos que pasan el equipo a nuestro patrimonio se validan antes de escribir
+        # nada, para no dejar el cambio a medias.
+        numero_interno_mg = ""
+        mg_owner_id = None
+        if destino in DEVICE_SWAP_DESTINOS_PATRIMONIALES:
+            mg_owner_id = _mg_owner_customer_id()
+            if not mg_owner_id:
+                return Response(
+                    {
+                        "detail": "No existe el cliente base 'MG BIO'.",
+                        "conflict_type": "MG_OWNER_CUSTOMER_MISSING",
+                    },
+                    status=404,
+                )
+
+        if destino == "mg":
+            # El número interno es OPCIONAL: un equipo tomado en parte de pago es de MG BIO
+            # aunque nunca se le asigne un MG. Si viene, tiene que ser válido y único.
+            numero_interno_raw = (data.get("numero_interno_mg") or "").strip()
+            if numero_interno_raw:
+                numero_interno_mg = normalize_mg(numero_interno_raw)
+                if not numero_interno_mg:
+                    return Response(
+                        {
+                            "detail": "El número interno debe tener formato MG 0001.",
+                            "conflict_type": "MG_NUMERO_INTERNO_INVALIDO",
+                        },
+                        status=400,
+                    )
+                conflict = find_mg_numero_interno_conflict(
+                    ingreso.get("device_id"), numero_interno_mg
+                )
+                if conflict:
+                    return Response(
+                        {
+                            "detail": "El número interno MG ya está asignado a otro equipo.",
+                            "conflict_type": "MG_DUPLICATE",
+                            "conflict_device_id": conflict.get("id"),
+                            "numero_interno_input": numero_interno_mg,
+                        },
+                        status=400,
+                    )
+
+        actor_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
+        serial_snapshot = _device_label(target) if target else ""
+
+        exec_void(
+            """
+            UPDATE ingresos
+               SET resolucion = 'cambio',
+                   device_cambio_id = %s,
+                   serial_cambio = %s,
+                   cambio_destino_viejo = %s,
+                   cambio_fecha = now(),
+                   cambio_registrado_por = %s,
+                   cambio_sin_entrega = %s
+             WHERE id = %s
+            """,
+            [
+                device_id or None,
+                serial_snapshot or None,
+                destino,
+                actor_id,
+                sin_entrega,
+                ingreso_id,
+            ],
+        )
+
+        # Los dos destinos "firmes" pasan el equipo al patrimonio de MG BIO. Lo que define
+        # la propiedad es el cliente, no el código MG: `resolve_mg_flags` ya trata como
+        # propio a todo equipo de MG BIO, así que a partir de acá el equipo habilita el
+        # circuito de baja/alta aunque no tenga número interno.
+        patrimonial_email = None
+        bejerman_sync_job = None
+        if destino in DEVICE_SWAP_DESTINOS_PATRIMONIALES:
+            convertir_device_a_propio_mg(
+                ingreso.get("device_id"), numero_interno_mg, mg_owner_id, ingreso_id=ingreso_id
+            )
+            patrimonial_email = _notify_estado_patrimonial(request, ingreso_id, "alta_mg")
+
+        if destino == "venta":
+            # El equipo tomado como parte de pago ya es propio aunque no reciba un número
+            # MG. VAL es su depósito físico en Bejerman y "Sepid" su proyección local para
+            # que quede visible como disponible para venta, no mezclado con alquiler.
+            ensure_default_locations()
+            sepid = q(
+                "SELECT id FROM locations WHERE LOWER(nombre)=LOWER(%s) LIMIT 1",
+                ["Sepid"],
+                one=True,
+            )
+            if not sepid:
+                raise ValidationError("No se pudo preparar la ubicación Sepid (VAL).")
+            exec_void("UPDATE ingresos SET ubicacion_id=%s WHERE id=%s", [sepid["id"], ingreso_id])
+
+        encolar = DEVICE_SWAP_DESTINOS_CON_MOVIMIENTO.get(destino)
+        if encolar:
+            # El equipo sale de su depósito actual y va al que corresponde al destino: VAL
+            # si se pone a la venta, Desguace si se desarma. Es el mismo mecanismo que la
+            # baja de un MG. No se toca el estado de la OS: tiene que poder liberarse y
+            # entregarse igual, porque el cliente se lleva el equipo del cambio y necesita
+            # su orden de salida.
+            enqueue_name, etiqueta = encolar
+            try:
+                with transaction.atomic():
+                    bejerman_sync_job = globals()[enqueue_name](
+                        ingreso_id, actor_user_id=actor_id
+                    )
+            except Exception as exc:
+                logger.exception(
+                    "No se pudo encolar el movimiento de stock del cambio",
+                    extra={"ingreso_id": ingreso_id, "destino": destino},
+                )
+                bejerman_sync_job = {
+                    "status": "not_queued",
+                    "detail": f"No se pudo encolar el movimiento en Bejerman ({etiqueta}).",
+                    "error": str(exc),
+                }
+
+        recibido = _device_label(ingreso) or "equipo del cliente"
+        try:
+            # Savepoint propio: si la traza falla, Postgres deja la transacción abortada y
+            # se perdería el cambio que sí se registró bien.
+            #
+            # `a_estado` es NOT NULL y el cambio no mueve el estado de la OS, así que se
+            # repite el actual en vez de inventar una transición. Sin cast explícito: la
+            # columna puede ser el enum `ticket_state` o TEXT según la base.
+            with transaction.atomic():
+                exec_void(
+                    """
+                    INSERT INTO ingreso_events (ticket_id, de_estado, a_estado, usuario_id, comentario)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    [
+                        ingreso_id,
+                        estado_actual,
+                        estado_actual,
+                        actor_id,
+                        (
+                            f"Parte de pago: queda en SEPID {recibido}, sin entrega de otro "
+                            f"equipo (destino: {destino})"
+                            if sin_entrega
+                            else f"Cambio de equipo: se entrega {serial_snapshot}, queda en "
+                            f"SEPID {recibido} (destino: {destino})"
+                        ),
+                    ],
+                )
+        except Exception:
+            # El cambio ya quedó registrado; no bloquearlo por la traza de eventos.
+            logger.exception("No se pudo registrar el evento del cambio", extra={"ingreso_id": ingreso_id})
+
+        return Response(
+            {
+                "ok": True,
+                "cambio": get_ingreso_device_swap(ingreso_id),
+                "patrimonial_email": patrimonial_email,
+                "bejerman_sync_job": bejerman_sync_job,
+                # Cómo llamar al movimiento en la pantalla. Viaja desde acá porque el
+                # destino decide a qué depósito va: el front lo tenía escrito como
+                # "Pase a Desguace" y con 'venta' habría mentido.
+                "bejerman_sync_label": encolar[1] if encolar else "",
+            }
+        )
+
+    @transaction.atomic
+    def delete(self, request, ingreso_id: int):
+        """Deshace el cambio.
+
+        Sólo suelta el vínculo y la resolución. **No revierte** el pase del equipo viejo al
+        patrimonio de MG BIO ni el movimiento a Desguace: eso se deshace desde Equipos (dar
+        de alta / reasignar cliente), con su propio circuito y su propia auditoría.
+        """
+        require_permission(request, "action.ingreso.device_swap")
+        if not _has_device_swap_schema():
+            return _device_swap_schema_missing_response()
+        _set_audit_user(request)
+
+        # Acotado a las OS resueltas como cambio: si no, deshacer sobre una OS resuelta de
+        # otra forma le borraría la resolución sin que nadie lo haya pedido.
+        if not ingreso_tiene_cambio_de_equipo(ingreso_id):
+            return Response(
+                {"detail": "La orden no tiene un cambio de equipo registrado."}, status=400
+            )
+
+        # Misma guarda que el `post`: una OS ya cerrada no se toca. Sin esto, deshacer sobre
+        # una orden entregada le borraba la resolución con la que se entregó y la dejaba sin
+        # el dato que explica por qué no salió un RSS.
+        estado_row = q("SELECT estado::text AS estado FROM ingresos WHERE id = %s", [ingreso_id], one=True)
+        estado_actual = ((estado_row or {}).get("estado") or "").strip().lower()
+        if estado_actual in DEVICE_SWAP_ESTADOS_CERRADOS:
+            return Response(
+                {
+                    "detail": (
+                        f"La orden ya está en estado {estado_actual}: no se puede deshacer "
+                        "el cambio de equipo."
+                    )
+                },
+                status=400,
+            )
+
+        # La resolución sólo se suelta si era el cambio: una parte de pago puede convivir
+        # con 'reparado', y borrar esa resolución dejaría la OS sin resultado de taller.
+        sets = [
+            "resolucion = CASE WHEN LOWER(COALESCE(resolucion,'')) = 'cambio' THEN NULL ELSE resolucion END"
+        ] + clear_device_swap_sql_sets(preservar_parte_de_pago=False)
+        exec_void(f"UPDATE ingresos SET {', '.join(sets)} WHERE id = %s", [ingreso_id])
+        return Response({"ok": True})
+
+
 class IngresoCorreccionesHistoricasView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     @transaction.atomic
     def post(self, request, ingreso_id: int):
-        require_permission(request, "action.ingreso.force_historical")
+        # La resolución de un conflicto de ingreso abierto entra por acá con la autorización
+        # ya chequeada por su propia vista (que además exige la prueba en Bejerman), igual que
+        # `_skip_ris_preflight` en el alta por lote. Sin ese permiso propio, sigue pidiendo
+        # el de correcciones históricas.
+        if not getattr(request, "_historical_correction_authorized", False):
+            require_permission(request, "action.ingreso.force_historical")
         _set_audit_user(request)
 
         if not _has_historical_corrections_schema():
@@ -2843,6 +4291,8 @@ class ListosParaRetiroView(APIView):
     def get(self, request):
         require_permission(request, "page.liberados")
         mg_list_sql = _mg_list_select_sql()
+        swap_list_sql = _swap_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         with connection.cursor() as cur:
             _set_audit_user(request)
             # Fallback sin vista: equipos en 'taller' con estado 'liberado'.
@@ -2856,7 +4306,9 @@ class ListosParaRetiroView(APIView):
                   t.estado,
                   t.presupuesto_estado,
                   t.resolucion,
+                  {swap_list_sql}
                   c.razon_social,
+                  {owner_list_sql}
                   d.numero_serie,
                   COALESCE(d.numero_interno,'') AS numero_interno,
                   {mg_list_sql}
@@ -2885,13 +4337,18 @@ class ListosParaRetiroView(APIView):
                 """,
                 ["taller"],
             )
-            return Response(_fetchall_dicts(cur))
+            rows = _fetchall_dicts(cur)
+        # Sin esto la fila no trae `derivacion_activa` y la marca de derivado del
+        # listado no aparece nunca, sin ningún error que lo delate.
+        attach_active_derivations(rows)
+        return Response(rows)
 
 
 class GeneralPorClienteView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request, customer_id):
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         with connection.cursor() as cur:
             _set_audit_user(request)
             cur.execute(
@@ -2901,6 +4358,7 @@ class GeneralPorClienteView(APIView):
                   q.fecha_emitido AS presupuesto_fecha_emision,
                   COALESCE(loc.nombre,'') AS ubicacion_nombre,
                   c.id AS customer_id, c.razon_social,
+                  {owner_list_sql}
                   d.numero_serie,
                   COALESCE(d.numero_interno,'') AS numero_interno,
                   {mg_list_sql}
@@ -2927,7 +4385,9 @@ class GeneralPorClienteView(APIView):
                 """,
                 [customer_id, "taller"],
             )
-            return Response(_fetchall_dicts(cur))
+            rows = _fetchall_dicts(cur)
+        attach_active_derivations(rows)
+        return Response(rows)
 
 
 class GeneralPorClienteExportView(APIView):
@@ -2945,6 +4405,7 @@ class GeneralPorClienteExportView(APIView):
 
     def get(self, request, customer_id):
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         ids_raw = (request.GET.get("ids") or "").strip()
         ids = None
         if ids_raw:
@@ -2962,6 +4423,7 @@ class GeneralPorClienteExportView(APIView):
                     SELECT
                       t.id,
                       c.razon_social AS cliente,
+                      {owner_list_sql}
                       COALESCE(b.nombre,'') AS marca,
                       COALESCE(m.nombre,'') AS modelo,
                       COALESCE(m.tipo_equipo,'') AS tipo_equipo,
@@ -2992,6 +4454,7 @@ class GeneralPorClienteExportView(APIView):
                     SELECT
                       t.id,
                       c.razon_social AS cliente,
+                      {owner_list_sql}
                       COALESCE(b.nombre,'') AS marca,
                       COALESCE(m.nombre,'') AS modelo,
                       COALESCE(m.tipo_equipo,'') AS tipo_equipo,
@@ -3040,24 +4503,43 @@ class GeneralPorClienteExportView(APIView):
                 return "No aplica"
             return s[:1].upper() + s[1:]
 
+        def _fecha_ingreso_label(v):
+            if not v:
+                return "-"
+            try:
+                if isinstance(v, datetime):
+                    if timezone.is_aware(v):
+                        v = timezone.localtime(v)
+                    return v.strftime("%d-%m-%y")
+                if isinstance(v, date):
+                    return v.strftime("%d-%m-%y")
+                if isinstance(v, str):
+                    s = v.strip()
+                    if not s:
+                        return "-"
+                    parsed = parse_datetime(s) or parse_date(s)
+                    if isinstance(parsed, datetime):
+                        if timezone.is_aware(parsed):
+                            parsed = timezone.localtime(parsed)
+                        return parsed.strftime("%d-%m-%y")
+                    if isinstance(parsed, date):
+                        return parsed.strftime("%d-%m-%y")
+                    return s
+                return v.strftime("%d-%m-%y")
+            except Exception:
+                return str(v)
+
         for r in rows:
             os_txt = os_label(r.get("id"))
             equipo = _equipolabel_row(r)
             ns_val = _ns_label(r)
             estado = (r.get("estado") or "-")
             presu = _presu_label(r.get("presupuesto_estado"))
-            fecha = r.get("fecha_ingreso")
-            if fecha is not None:
-                try:
-                    fecha_txt = fecha.strftime("%Y-%m-%d %H:%M")
-                except Exception:
-                    fecha_txt = str(fecha)
-            else:
-                fecha_txt = "-"
+            fecha_txt = _fecha_ingreso_label(r.get("fecha_ingreso"))
 
             ws.append([
                 os_txt,
-                r.get("cliente") or "-",
+                _ingreso_customer_label(r) or "-",
                 equipo,
                 ns_val,
                 estado,
@@ -3091,6 +4573,7 @@ class AprobadosParaRepararView(APIView):
     def get(self, request):
         has_permite_reparacion = _ingresos_has_permite_reparacion_col()
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         filtro_cotizacion = ""
         if has_permite_reparacion:
             filtro_cotizacion = """
@@ -3107,7 +4590,9 @@ class AprobadosParaRepararView(APIView):
                   t.id,
                   t.estado,
                   t.presupuesto_estado,
+                  COALESCE(t.resolucion, '') AS resolucion,
                   c.razon_social,
+                  {owner_list_sql}
                   d.numero_serie,
                   COALESCE(d.numero_interno,'') AS numero_interno,
                   {mg_list_sql}
@@ -3116,7 +4601,9 @@ class AprobadosParaRepararView(APIView):
                   COALESCE(m.tipo_equipo,'') AS tipo_equipo,
                   COALESCE(NULLIF(t.equipo_variante,''), NULLIF(d.variante,''), NULLIF(m.variante,'')) AS equipo_variante,
                   t.fecha_ingreso,
-                  q.fecha_aprobado AS fecha_aprobacion
+                  -- El serializer declara `fecha_aprobado`: con el alias viejo
+                  -- (`fecha_aprobacion`) la columna se descartaba en silencio.
+                  q.fecha_aprobado AS fecha_aprobado
                 FROM ingresos t
                 JOIN devices d ON d.id=t.device_id
                 JOIN customers c ON c.id=d.customer_id
@@ -3132,16 +4619,17 @@ class AprobadosParaRepararView(APIView):
                 WHERE LOWER(loc.nombre) = LOWER(%s)
                   AND (
                         (t.presupuesto_estado = 'aprobado'
-                        AND t.estado NOT IN ('reparado','controlado_sin_defecto','no_se_repara','entregado','derivado','liberado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado'))
+                        AND t.estado NOT IN ('reparado','controlado_sin_defecto','no_se_repara','entregado','liberado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado'))
                         OR t.estado = 'reparar'
                       )
-                  AND t.estado NOT IN ('reparado','controlado_sin_defecto','no_se_repara','entregado','derivado','liberado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
+                  AND t.estado NOT IN ('reparado','controlado_sin_defecto','no_se_repara','entregado','liberado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
                   {filtro_cotizacion}
                 ORDER BY COALESCE(q.fecha_aprobado, t.fecha_ingreso) ASC;
             """,
                 ["taller"],
             )
             data = _fetchall_dicts(cur)
+        attach_active_derivations(data)
         return Response(IngresoListItemSerializer(data, many=True).data)
 
 
@@ -3149,13 +4637,18 @@ class AprobadosYReparadosView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request):
         mg_list_sql = _mg_list_select_sql()
+        swap_list_sql = _swap_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
+        gate_presupuesto_sql = sql_presupuesto_bloquea_salida("t", "d")
         with connection.cursor() as cur:
             _set_audit_user(request)
             cur.execute(
                 f"""
               SELECT t.id, t.estado, t.presupuesto_estado,
                      COALESCE(t.resolucion, '') AS resolucion,
+                     {swap_list_sql}
                      c.razon_social,
+                     {owner_list_sql}
                      d.numero_serie,
                      COALESCE(d.numero_interno,'') AS numero_interno,
                      {mg_list_sql}
@@ -3163,6 +4656,12 @@ class AprobadosYReparadosView(APIView):
                      COALESCE(m.nombre,'') AS modelo,
                      COALESCE(m.tipo_equipo,'') AS tipo_equipo,
                      COALESCE(NULLIF(t.equipo_variante,''), NULLIF(d.variante,''), NULLIF(m.variante,'')) AS equipo_variante,
+                     t.motivo,
+                     -- El front repite el mismo corte de presupuesto antes de habilitar el
+                     -- botón (release-flow.js), y sin las garantías no puede distinguir la
+                     -- reparación que se cobra de la que no.
+                     COALESCE(t.garantia_fabrica, FALSE) AS garantia_fabrica,
+                     COALESCE(t.garantia_reparacion, FALSE) AS garantia_reparacion,
                      t.fecha_ingreso,
                      ev.fecha_reparado
               FROM ingresos t
@@ -3179,11 +4678,18 @@ class AprobadosYReparadosView(APIView):
               ) ev ON ev.ingreso_id = t.id
               WHERE LOWER(loc.nombre) = LOWER(%s)
                 AND t.estado IN ('reparado','controlado_sin_defecto','no_se_repara')
+                -- Nada del cliente sale sin la plata definida: ni el presupuesto emitido y
+                -- sin respuesta, ni -desde 09/09/2026- la reparación cobrable que nunca se
+                -- presupuestó. Primero se debe resolver el presupuesto: emitirlo y
+                -- aprobarlo, rechazarlo o registrar explícitamente que no aplica.
+                -- La regla completa, con sus excepciones, está en `service/release_gate.py`.
+                AND NOT {gate_presupuesto_sql}
               ORDER BY (ev.fecha_reparado IS NULL) ASC, ev.fecha_reparado ASC, t.fecha_ingreso ASC;
             """,
                 ["taller"],
             )
             data = _fetchall_dicts(cur)
+        attach_active_derivations(data)
         return Response(IngresoListItemSerializer(data, many=True).data)
 
 
@@ -3192,6 +4698,8 @@ class AprobadosView(APIView):
 
     def get(self, request):
         mg_list_sql = _mg_list_select_sql()
+        swap_list_sql = _swap_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         with connection.cursor() as cur:
             _set_audit_user(request)
             cur.execute(
@@ -3199,7 +4707,10 @@ class AprobadosView(APIView):
                 SELECT
                   t.id, t.estado, t.presupuesto_estado,
                   COALESCE(t.resolucion, '') AS resolucion,
-                  c.razon_social, d.numero_serie,
+                  {swap_list_sql}
+                  c.razon_social,
+                  {owner_list_sql}
+                  d.numero_serie,
                   COALESCE(d.numero_interno,'') AS numero_interno,
                   {mg_list_sql}
                   COALESCE(b.nombre,'') AS marca,
@@ -3231,6 +4742,7 @@ class AprobadosView(APIView):
                 ["taller"],
             )
             data = _fetchall_dicts(cur)
+        attach_active_derivations(data)
         return Response(IngresoListItemSerializer(data, many=True).data)
 
 class LiberadosView(APIView):
@@ -3238,6 +4750,7 @@ class LiberadosView(APIView):
     def get(self, request):
         require_permission(request, "page.liberados")
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         with connection.cursor() as cur:
             _set_audit_user(request)
             cur.execute(
@@ -3247,6 +4760,7 @@ class LiberadosView(APIView):
                   t.estado,
                   t.presupuesto_estado,
                   c.razon_social,
+                  {owner_list_sql}
                   d.numero_serie,
                   COALESCE(d.numero_interno,'') AS numero_interno,
                   {mg_list_sql}
@@ -3268,7 +4782,9 @@ class LiberadosView(APIView):
                 """,
                 ["taller"],
             )
-            return Response(_fetchall_dicts(cur))
+            rows = _fetchall_dicts(cur)
+        attach_active_derivations(rows)
+        return Response(rows)
 
 
 class GeneralEquiposView(APIView):
@@ -3321,7 +4837,7 @@ class GeneralEquiposView(APIView):
             # cota superior razonable
             page_size = min(page_size, 500)
         historico_filter_ctx = {
-            "ubic": ubic,
+            "ubic": canonical_location_name(ubic) if ubic else "",
             "ubic_id_raw": ubic_id_raw,
             "estados": estados,
             "excluir_estados": excluir_estados,
@@ -3347,6 +4863,7 @@ class GeneralEquiposView(APIView):
         }
 
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         has_mg_sale_extended = _has_mg_sale_extended_schema()
         with connection.cursor() as cur:
             _set_audit_user(request)
@@ -3378,7 +4895,7 @@ class GeneralEquiposView(APIView):
                     params.append(f"%{value}%")
             if ubic:
                 wh.append("LOWER(loc.nombre) = LOWER(%s)")
-                params.append(ubic)
+                params.append(canonical_location_name(ubic))
             else:
                 # Compat: permitir filtrar por ubicacion_id (numérico)
                 try:
@@ -3406,18 +4923,19 @@ class GeneralEquiposView(APIView):
                 if needle:
                     needle_ns = needle.replace(" ", "").upper()
                     import re as _re
-                    m_mg = _re.match(r"^MG\s*(\d{4})$", needle, _re.IGNORECASE)
+                    es_codigo_mg = normalize_mg_code(needle) is not None
                     m_os = _re.match(r"^(?:OS\s*)?(\d+)$", needle, _re.IGNORECASE)
-                    if m_mg:
-                        mg_no_space = ("MG" + m_mg.group(1)).upper()
+                    if es_codigo_mg:
+                        # Criterio único de número interno (`mg_codes`): "MG1678", "MG 1678" y
+                        # "MG 001678" traen el mismo equipo, esté guardado de la forma que esté.
                         clauses = [
-                            "REPLACE(UPPER(COALESCE(d.numero_interno,'')),' ','') = %s",
-                            "REPLACE(UPPER(COALESCE(d.numero_serie,'')),' ','') = %s",
+                            f"{sql_mg_key('d.numero_interno')} = {sql_mg_key('%s')}",
+                            f"{sql_mg_key('d.numero_serie')} = {sql_mg_key('%s')}",
                         ]
                         if has_mg_sale_extended:
-                            clauses.append("REPLACE(UPPER(COALESCE(d.mg_venta_numero_alternativo,'')),' ','') = %s")
+                            clauses.append(f"{sql_mg_key('d.mg_venta_numero_alternativo')} = {sql_mg_key('%s')}")
                         wh.append("(" + " OR ".join(clauses) + ")")
-                        params.extend([mg_no_space] * len(clauses))
+                        params.extend([needle] * len(clauses))
                     else:
                         like = f"%{needle}%"
                         like_ns = f"%{needle_ns}%"
@@ -3428,6 +4946,9 @@ class GeneralEquiposView(APIView):
                         clauses.extend([
                             "t.id::text ILIKE %s",
                             "COALESCE(c.razon_social,'') ILIKE %s",
+                            # El dueño va además de la razón social, no en su lugar: el
+                            # contenedor sigue siendo buscable para quien lo busca a propósito.
+                            f"{_owner_name_expr()} ILIKE %s",
                             *(["COALESCE(c.alias_interno,'') ILIKE %s"] if has_customer_alias else []),
                             "COALESCE(b.nombre,'') ILIKE %s",
                             "COALESCE(m.nombre,'') ILIKE %s",
@@ -3448,7 +4969,7 @@ class GeneralEquiposView(APIView):
                         wh.append("(" + " OR ".join(clauses) + ")")
                         if m_os:
                             params.append(int(m_os.group(1)))
-                        params.extend([like] * (10 + (1 if has_customer_alias else 0)) + [like_ns, like_ns])
+                        params.extend([like] * (11 + (1 if has_customer_alias else 0)) + [like_ns, like_ns])
                         if has_mg_sale_extended:
                             params.extend([like, like_ns])
 
@@ -3464,11 +4985,14 @@ class GeneralEquiposView(APIView):
                 else:
                     wh.append("t.id::text ILIKE %s")
                     params.append(f"%{os_raw}%")
-            if _has_table_column("customers", "alias_interno") and cliente_raw:
-                wh.append("(COALESCE(c.razon_social,'') ILIKE %s OR COALESCE(c.alias_interno,'') ILIKE %s)")
-                params.extend([f"%{cliente_raw}%", f"%{cliente_raw}%"])
-            else:
-                _apply_ilike("COALESCE(c.razon_social,'')", cliente_raw)
+            if cliente_raw:
+                # El filtro de la columna Cliente busca por lo que la columna muestra: el
+                # dueño real, y también el contenedor y el alias.
+                partes = ["COALESCE(c.razon_social,'') ILIKE %s", f"{_owner_name_expr()} ILIKE %s"]
+                if _has_table_column("customers", "alias_interno"):
+                    partes.append("COALESCE(c.alias_interno,'') ILIKE %s")
+                wh.append("(" + " OR ".join(partes) + ")")
+                params.extend([f"%{cliente_raw}%"] * len(partes))
             _apply_ilike("COALESCE(m.tipo_equipo,'')", tipo_equipo_raw)
             _apply_ilike("COALESCE(b.nombre,'')", marca_raw)
             _apply_ilike("COALESCE(m.nombre,'')", modelo_raw)
@@ -3494,7 +5018,8 @@ class GeneralEquiposView(APIView):
             sort_direction = "DESC" if sort_raw.startswith("-") else "ASC"
             sort_map = {
                 "os": "t.id",
-                "cliente": "NULLIF(LOWER(COALESCE(c.razon_social,'')), '')",
+                # Ordena por el nombre que se ve en la columna, no por el del contenedor.
+                "cliente": f"NULLIF(LOWER({_customer_search_expr()}), '')",
                 "tipo": "NULLIF(LOWER(COALESCE(m.tipo_equipo,'')), '')",
                 "marca": "NULLIF(LOWER(COALESCE(b.nombre,'')), '')",
                 "modelo": "NULLIF(LOWER(COALESCE(m.nombre,'')), '')",
@@ -3528,6 +5053,7 @@ class GeneralEquiposView(APIView):
                   q.fecha_emitido AS presupuesto_fecha_emision,
                   COALESCE(loc.nombre,'') AS ubicacion_nombre,
                   c.id AS customer_id, c.razon_social,
+                  {owner_list_sql}
                   d.numero_serie,
                   COALESCE(d.numero_interno,'') AS numero_interno,
                   {mg_list_sql}
@@ -3566,6 +5092,9 @@ class GeneralEquiposView(APIView):
         for row in rows:
             row.update(resolve_mg_flags(row, mg_owner_id))
             row["es_cliente_mg_owner"] = bool(row.get("es_propietario_mg"))
+        # Antes de paginar: las filas borradas del histórico no tienen ingreso vivo y
+        # el helper las deja en `derivacion_activa=False` sin romper.
+        attach_active_derivations(rows)
         # compat: si no hay paginación pedida, seguir devolviendo lista
         if page_size == 0:
             return Response(rows)
@@ -3620,7 +5149,7 @@ class GeneralEquiposExportView(APIView):
         solo_taller = solo_taller_raw in ("1", "true", "yes", "y", "t")
         delivered = delivered_raw in ("1", "true", "yes", "y", "t")
         historico_filter_ctx = {
-            "ubic": ubic,
+            "ubic": canonical_location_name(ubic) if ubic else "",
             "ubic_id_raw": ubic_id_raw,
             "estados": estados,
             "excluir_estados": excluir_estados,
@@ -3646,6 +5175,7 @@ class GeneralEquiposExportView(APIView):
         }
 
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
         has_mg_sale_extended = _has_mg_sale_extended_schema()
         with connection.cursor() as cur:
             _set_audit_user(request)
@@ -3679,7 +5209,7 @@ class GeneralEquiposExportView(APIView):
 
             if ubic:
                 wh.append("LOWER(loc.nombre) = LOWER(%s)")
-                params.append(ubic)
+                params.append(canonical_location_name(ubic))
             else:
                 try:
                     if ubic_id_raw and str(int(ubic_id_raw)) == ubic_id_raw:
@@ -3707,18 +5237,19 @@ class GeneralEquiposExportView(APIView):
                 if needle:
                     needle_ns = needle.replace(" ", "").upper()
                     import re as _re
-                    m_mg = _re.match(r"^MG\s*(\d{4})$", needle, _re.IGNORECASE)
+                    es_codigo_mg = normalize_mg_code(needle) is not None
                     m_os = _re.match(r"^(?:OS\s*)?(\d+)$", needle, _re.IGNORECASE)
-                    if m_mg:
-                        mg_no_space = ("MG" + m_mg.group(1)).upper()
+                    if es_codigo_mg:
+                        # Criterio único de número interno (`mg_codes`): "MG1678", "MG 1678" y
+                        # "MG 001678" traen el mismo equipo, esté guardado de la forma que esté.
                         clauses = [
-                            "REPLACE(UPPER(COALESCE(d.numero_interno,'')),' ','') = %s",
-                            "REPLACE(UPPER(COALESCE(d.numero_serie,'')),' ','') = %s",
+                            f"{sql_mg_key('d.numero_interno')} = {sql_mg_key('%s')}",
+                            f"{sql_mg_key('d.numero_serie')} = {sql_mg_key('%s')}",
                         ]
                         if has_mg_sale_extended:
-                            clauses.append("REPLACE(UPPER(COALESCE(d.mg_venta_numero_alternativo,'')),' ','') = %s")
+                            clauses.append(f"{sql_mg_key('d.mg_venta_numero_alternativo')} = {sql_mg_key('%s')}")
                         wh.append("(" + " OR ".join(clauses) + ")")
-                        params.extend([mg_no_space] * len(clauses))
+                        params.extend([needle] * len(clauses))
                     else:
                         like = f"%{needle}%"
                         like_ns = f"%{needle_ns}%"
@@ -3729,6 +5260,9 @@ class GeneralEquiposExportView(APIView):
                         clauses.extend([
                             "t.id::text ILIKE %s",
                             "COALESCE(c.razon_social,'') ILIKE %s",
+                            # El dueño va además de la razón social, no en su lugar: el
+                            # contenedor sigue siendo buscable para quien lo busca a propósito.
+                            f"{_owner_name_expr()} ILIKE %s",
                             *(["COALESCE(c.alias_interno,'') ILIKE %s"] if has_customer_alias else []),
                             "COALESCE(b.nombre,'') ILIKE %s",
                             "COALESCE(m.nombre,'') ILIKE %s",
@@ -3749,7 +5283,7 @@ class GeneralEquiposExportView(APIView):
                         wh.append("(" + " OR ".join(clauses) + ")")
                         if m_os:
                             params.append(int(m_os.group(1)))
-                        params.extend([like] * (10 + (1 if has_customer_alias else 0)) + [like_ns, like_ns])
+                        params.extend([like] * (11 + (1 if has_customer_alias else 0)) + [like_ns, like_ns])
                         if has_mg_sale_extended:
                             params.extend([like, like_ns])
 
@@ -3766,11 +5300,14 @@ class GeneralEquiposExportView(APIView):
                     wh.append("t.id::text ILIKE %s")
                     params.append(f"%{os_raw}%")
 
-            if _has_table_column("customers", "alias_interno") and cliente_raw:
-                wh.append("(COALESCE(c.razon_social,'') ILIKE %s OR COALESCE(c.alias_interno,'') ILIKE %s)")
-                params.extend([f"%{cliente_raw}%", f"%{cliente_raw}%"])
-            else:
-                _apply_ilike("COALESCE(c.razon_social,'')", cliente_raw)
+            if cliente_raw:
+                # El filtro de la columna Cliente busca por lo que la columna muestra: el
+                # dueño real, y también el contenedor y el alias.
+                partes = ["COALESCE(c.razon_social,'') ILIKE %s", f"{_owner_name_expr()} ILIKE %s"]
+                if _has_table_column("customers", "alias_interno"):
+                    partes.append("COALESCE(c.alias_interno,'') ILIKE %s")
+                wh.append("(" + " OR ".join(partes) + ")")
+                params.extend([f"%{cliente_raw}%"] * len(partes))
             _apply_ilike("COALESCE(m.tipo_equipo,'')", tipo_equipo_raw)
             _apply_ilike("COALESCE(b.nombre,'')", marca_raw)
             _apply_ilike("COALESCE(m.nombre,'')", modelo_raw)
@@ -3796,6 +5333,7 @@ class GeneralEquiposExportView(APIView):
                   t.id, t.estado, t.presupuesto_estado, t.fecha_ingreso, ev_lib.fecha_liberacion, t.fecha_entrega, t.ubicacion_id,
                   COALESCE(loc.nombre,'') AS ubicacion_nombre,
                   c.id AS customer_id, c.razon_social,
+                  {owner_list_sql}
                   d.numero_serie,
                   COALESCE(d.numero_interno,'') AS numero_interno,
                   {mg_list_sql}
@@ -3852,14 +5390,14 @@ class GeneralEquiposExportView(APIView):
         for r in rows:
             ws.append([
                 os_label(r.get("id")),
-                r.get("razon_social") or "-",
+                _ingreso_customer_label(r) or "-",
                 r.get("tipo_equipo") or "-",
                 r.get("marca") or "-",
                 r.get("modelo") or "-",
                 r.get("equipo_variante") or "-",
                 r.get("estado") or "-",
                 r.get("numero_serie") or "-",
-                r.get("numero_interno") or "-",
+                _mg_label(r),
                 _dt_txt(r.get("fecha_ingreso")),
                 _dt_txt(r.get("fecha_liberacion")),
                 _dt_txt(r.get("fecha_entrega")),
@@ -3892,7 +5430,7 @@ class IngresoAsignarTecnicoView(APIView):
         tecnico_id = request.data.get("tecnico_id")
         if tecnico_id is None:
             return Response({"detail": "tecnico_id requerido"}, status=400)
-        ok = q("SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe')",
+        ok = q("SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe','jefe_suplente')",
                 [tecnico_id], one=True)
         if not ok:
             return Response({"detail": "técnico inválido"}, status=400)
@@ -3919,7 +5457,9 @@ class IngresoAsignarTecnicoView(APIView):
             logger.info(f"[AsignarTecnico] ingreso={ingreso_id} after_update={post and post.get('asignado_a')}")
         except Exception:
             logger.warning(f"[AsignarTecnico] ingreso={ingreso_id} could not read asignado_a after update")
-        # Marcar solicitud aceptada si existe la tabla auxiliar (aislado en savepoint)
+        # Cerrar los pedidos de asignación del ingreso (aislado en savepoint): se
+        # acepta el del técnico elegido y se cancelan los de los demás, que antes
+        # quedaban pendientes para siempre y le escondían el botón al resto.
         if _table_exists("ingreso_assignment_requests"):
             try:
                 with transaction.atomic():
@@ -3934,9 +5474,27 @@ class IngresoAsignarTecnicoView(APIView):
                         """,
                         [ingreso_id, tecnico_id],
                     )
+                    exec_void(
+                        """
+                        UPDATE ingreso_assignment_requests
+                           SET canceled_at = now(), status = 'cancelado'
+                         WHERE ingreso_id = %s
+                           AND usuario_id <> %s
+                           AND accepted_at IS NULL
+                           AND canceled_at IS NULL
+                        """,
+                        [ingreso_id, tecnico_id],
+                    )
             except Exception:
                 # si falla, no romper la transacción principal
                 pass
+        try:
+            resolve_solicitud_asignacion(ingreso_id)
+        except Exception:
+            logger.exception(
+                "No se pudo cerrar el aviso de solicitud de asignación",
+                extra={"ingreso_id": ingreso_id},
+            )
         try:
             who = q("SELECT COALESCE(nombre,'') AS nombre, COALESCE(email,'') AS email FROM users WHERE id=%s", [tecnico_id], one=True)
             nombre = (who and who.get("nombre")) or ""
@@ -4153,6 +5711,7 @@ class IngresoSolicitarAsignacionView(APIView):
 
         # Enviar notificación por email (reportar éxito/fracaso)
         email_sent = False
+        notified = 0
         email_debug = {}
         try:
             # Datos del ingreso para el cuerpo
@@ -4206,18 +5765,24 @@ class IngresoSolicitarAsignacionView(APIView):
                 body = _email_append_footer_text(body)
             except Exception:
                 pass
-            # Destinatarios: primero los configurados, luego fallback a correos de la empresa
-            recips = getattr(settings, "ASSIGNMENT_REQUEST_RECIPIENTS", []) or []
-            if not isinstance(recips, (list, tuple)):
-                recips = [str(recips)] if recips else []
-            if not recips:
-                fallback1 = getattr(settings, "COMPANY_FOOTER_EMAIL_2", None)
-                fallback2 = getattr(settings, "COMPANY_FOOTER_EMAIL", None)
-                recips = [x for x in [fallback1, fallback2] if x]
+            # La campana va a la jefatura suscripta al aviso y el correo a quien
+            # tenga el Mail prendido (más la lista de entorno). Antes la lista de
+            # correo ya filtrada era también la audiencia de la campana: apagar
+            # el Mail dejaba a jefatura sin ningún aviso.
+            recips = solicitud_asignacion_email_recipients(actor_user_id=uid)
             try:
-                notify_solicitud_asignacion(ingreso_id, uid, tecnico_nombre=tech_name, emails=recips)
+                notified = notify_solicitud_asignacion(
+                    ingreso_id,
+                    uid,
+                    tecnico_nombre=tech_name,
+                    user_ids=solicitud_asignacion_user_ids(actor_user_id=uid),
+                    solicitud_id=solicitud_row.get("id") if solicitud_row else None,
+                )
             except Exception:
-                pass
+                logger.exception(
+                    "No se pudo crear la notificación de solicitud de asignación",
+                    extra={"ingreso_id": ingreso_id, "tecnico_id": uid},
+                )
 
             # Debug info (sin secretos)
             try:
@@ -4273,6 +5838,9 @@ class IngresoSolicitarAsignacionView(APIView):
         resp = {
             "ok": True,
             "email_sent": bool(email_sent),
+            # Avisos de campana/push creados: el front los cuenta como aviso aunque
+            # jefatura tenga el Mail apagado.
+            "notified": int(notified or 0),
             "solicitud_id": solicitud_row.get("id") if solicitud_row else None,
             "solicitud_fecha": solicitud_row.get("created_at") if solicitud_row else None,
         }
@@ -4438,16 +6006,22 @@ class IngresoSolicitarBajaView(APIView):
                 SELECT DISTINCT LOWER(TRIM(CAST(email AS TEXT))) AS email
                   FROM users
                  WHERE COALESCE(activo, TRUE) = TRUE
-                   AND LOWER(COALESCE(rol, '')) = 'jefe'
+                   AND LOWER(COALESCE(rol, '')) IN ('jefe', 'jefe_suplente')
                    AND NULLIF(TRIM(CAST(email AS TEXT)), '') IS NOT NULL
                  ORDER BY 1
                 """
             ) or []
-            recips = [str(r.get("email") or "").strip() for r in rec_rows if str(r.get("email") or "").strip()]
+            campana = [str(r.get("email") or "").strip() for r in rec_rows if str(r.get("email") or "").strip()]
+            # La campana usa la lista completa de jefes; el correo, sólo los que
+            # dejaron prendido el canal Mail en el centro de notificaciones.
+            recips = filter_email_recipients_by_preference("solicitud_baja", campana)
             try:
-                notify_solicitud_baja(ingreso_id, solicitante_id=uid, motivo=motivo, emails=recips)
+                notify_solicitud_baja(ingreso_id, solicitante_id=uid, motivo=motivo, emails=campana)
             except Exception:
-                pass
+                logger.exception(
+                    "No se pudo crear la notificación de solicitud de baja",
+                    extra={"ingreso_id": ingreso_id, "solicitante_id": uid},
+                )
             try:
                 email_debug.update(
                     {
@@ -4559,6 +6133,7 @@ class PendientesGeneralView(APIView):
         tecnico_raw = (request.GET.get("tecnico_id") or "").strip()
         tecnico_filter = tecnico_raw.lower()
         mg_list_sql = _mg_list_select_sql()
+        owner_list_sql = _owner_list_select_sql()
 
         with connection.cursor() as cur:
             _set_audit_user(request)
@@ -4571,6 +6146,7 @@ class PendientesGeneralView(APIView):
                        t.presupuesto_estado,
                        t.motivo,
                        c.razon_social,
+                       {owner_list_sql}
                        d.numero_serie,
                        COALESCE(d.numero_interno,'') AS numero_interno,
                        {mg_list_sql}
@@ -4599,7 +6175,7 @@ class PendientesGeneralView(APIView):
                 ) ed ON ed.ingreso_id = t.id AND ed.rn = 1
                 WHERE LOWER(loc.nombre) = LOWER(%s)
                   AND t.estado NOT IN ('liberado','entregado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
-            """.format(mg_list_sql=mg_list_sql)
+            """.format(mg_list_sql=mg_list_sql, owner_list_sql=owner_list_sql)
             params = ["taller"]
             if tecnico_raw.isdigit():
                 sql += " AND t.asignado_a = %s"
@@ -4621,6 +6197,7 @@ class PendientesGeneralView(APIView):
             row.update(resolve_mg_flags(row, mg_owner_id))
             row["es_cliente_mg_owner"] = bool(row.get("es_propietario_mg"))
 
+        attach_active_derivations(rows)
         return Response(IngresoListItemSerializer(rows, many=True).data)
 
 
@@ -5051,7 +6628,7 @@ class CerrarReparacionView(APIView):
                 (request.data or {}).get("presupuesto_rechazado_cobro_neto"),
                 required=False,
             )
-            if has_rejected_budget_charge_schema():
+            if ensure_rejected_budget_charge_schema():
                 stored_fields = get_stored_rejected_budget_fields(ingreso_id)
                 if presupuesto_rechazado_cobro_neto is None:
                     presupuesto_rechazado_cobro_neto = stored_fields.get("presupuesto_rechazado_cobro_neto")
@@ -5116,6 +6693,58 @@ class CerrarReparacionView(APIView):
         return Response({"ok": True})
 
 
+# El tipo de equipo forma parte de la identidad del equipo, no es sólo una etiqueta: un CPAP
+# y el calentador humidificador que lo acompaña comparten el número de serie (el humidificador
+# no trae uno propio), y sin el tipo son indistinguibles. Ver
+# apply_devices_ns_tipo_unique_schema y su par apply_models_tipo_equipo_unique_schema.
+def _tipo_equipo_de_modelo(modelo_id) -> str:
+    try:
+        model_id = int(modelo_id)
+    except (TypeError, ValueError):
+        return ""
+    row = q("SELECT COALESCE(tipo_equipo,'') AS tipo_equipo FROM models WHERE id=%s", [model_id], one=True)
+    return ((row or {}).get("tipo_equipo") or "").strip()
+
+
+def _ingreso_duplicado_hoy_response(dup, *, numero_serie: str, numero_interno: str, tipo_equipo: str):
+    """La OS que choca es de hoy: esto no es un conflicto, es el mismo remito cargado dos veces.
+
+    Con una OS vieja todavía abierta el ingreso se crea igual y el choque queda anotado, porque
+    el cliente está esperando el remito. Acá no: no se crea nada y se nombra la OS que ya
+    existe, para que recepción la abra en vez de volver a cargar el equipo. El lote tampoco
+    puede saltearlo con ``_allow_open_duplicate``, que es justo por donde entraban las OS
+    gemelas del mismo día.
+    """
+
+    existing_id = dup["id"]
+    fecha_val = dup.get("fecha_ingreso") or dup.get("fecha_creacion")
+    try:
+        fecha_iso = fecha_val.isoformat()
+    except AttributeError:
+        fecha_iso = fecha_val
+    identificador = (numero_serie or "").strip() or (numero_interno or "").strip()
+    sujeto = f"El equipo {identificador}" if identificador else "Este equipo"
+    return Response(
+        {
+            "detail": (
+                f"{sujeto} ya se ingresó hoy en la OS {os_label(existing_id)}. "
+                "No se puede ingresar dos veces el mismo día: abrí esa orden, o dala de baja "
+                "si quedó mal cargada, antes de emitir un remito nuevo."
+            ),
+            "conflict_type": "INGRESO_DUPLICADO_HOY",
+            "payload": {
+                "ingreso_id": existing_id,
+                "os": os_label(existing_id),
+                "fecha_ingreso": fecha_iso,
+                "numero_serie": (numero_serie or "").strip(),
+                "numero_interno": (numero_interno or "").strip(),
+                "tipo_equipo": (tipo_equipo or "").strip(),
+            },
+        },
+        status=409,
+    )
+
+
 class NuevoIngresoView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -5166,9 +6795,10 @@ class NuevoIngresoView(APIView):
             motivo = motivo_label_raw
         permite_reparacion_default = not _motivo_is_cotizacion_equipo(motivo)
 
-        numero_interno = (equipo.get("numero_interno") or "").strip()
-        if numero_interno and not numero_interno.upper().startswith(("MG", "NM", "NV", "CE")):
-            numero_interno = "MG " + numero_interno
+        # El número interno no distingue mayúsculas (regla del 14/10/2026): "mg 7359" es el
+        # MG 7359. Guardarlo tal cual se tipeó dejó la OS 29098 en una ficha nueva, al lado de
+        # la que ya tenía ese MG y su N/S.
+        numero_interno = normalize_mg_input(equipo.get("numero_interno"))
         has_mg_schema = _has_mg_schema()
         mg_owner_id = _mg_owner_customer_id()
 
@@ -5267,6 +6897,19 @@ class NuevoIngresoView(APIView):
 
         numero_serie = (equipo.get("numero_serie") or "").strip()
         ns_key = (numero_serie or "").replace(" ", "").replace("-", "").upper()
+        # El tipo sale del modelo elegido, que es la fuente de verdad del catálogo. El que
+        # manda la pantalla queda de respaldo para los modelos que todavía no lo tienen
+        # cargado: sin tipo, dos equipos que comparten serie vuelven a ser indistinguibles.
+        tipo_equipo = _tipo_equipo_de_modelo(equipo.get("modelo_id")) or (equipo.get("tipo_equipo") or "").strip()
+        tipo_key = tipo_equipo.strip().lower()
+        # El operador declaró en la pantalla que este equipo comparte el número con otro que
+        # ya está en la base (el humidificador que entra con la serie del CPAP).
+        otro_equipo_mismo_ns = bool(equipo.get("otro_equipo_mismo_ns"))
+        # El lote crea los ingresos uno por uno dentro de una misma transacción, así que los
+        # chequeos de duplicado ven lo que acaban de crear los equipos anteriores. Con el tipo
+        # en la clave, el humidificador ya no choca contra el CPAP con el que vino.
+        allow_open_duplicate = bool(getattr(request, "_allow_open_duplicate", False))
+        open_conflict = None
         # Cálculo preliminar de garantía de fábrica desde ventas Bejerman.
         try:
             wcalc = _compute_factory_warranty_from_bejerman_sale(
@@ -5313,11 +6956,8 @@ class NuevoIngresoView(APIView):
                   {mg_state_sql}
                   {mg_sale_sql}
                 FROM devices d
-                WHERE d.numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{{1,4}}$'
-                  AND UPPER(REGEXP_REPLACE(d.numero_interno,
-                      '^(MG|NM|NV|CE)\\s*(\\d{{1,4}})$', '\\1 ' || LPAD('\\2',4,'0'))) =
-                      UPPER(REGEXP_REPLACE(%s,
-                      '^(MG|NM|NV|CE)\\s*(\\d{{1,4}})$', '\\1 ' || LPAD('\\2',4,'0')))
+                WHERE {sql_is_mg_code('d.numero_interno')}
+                  AND {sql_mg_key('d.numero_interno')} = {sql_mg_key('%s')}
                 LIMIT 1
                 """,
                 [numero_interno],
@@ -5345,40 +6985,48 @@ class NuevoIngresoView(APIView):
                     )
 
             dup_mg = q(
-                """
+                f"""
                 SELECT t.id,
                        COALESCE(t.fecha_ingreso, t.fecha_creacion) AS fecha_ingreso,
                        t.fecha_creacion
                   FROM ingresos t
                   JOIN devices d ON d.id = t.device_id
-                 WHERE d.numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$'
-                   AND UPPER(REGEXP_REPLACE(d.numero_interno,
-                       '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) =
-                       UPPER(REGEXP_REPLACE(%s,
-                       '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0')))
+                  LEFT JOIN models m ON m.id = d.model_id
+                 WHERE {sql_is_mg_code('d.numero_interno')}
+                   AND {sql_mg_key('d.numero_interno')} = {sql_mg_key('%s')}
+                   AND LOWER(TRIM(COALESCE(NULLIF(d.tipo_equipo,''), m.tipo_equipo, ''))) = %s
                    AND t.estado NOT IN ('entregado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
                  ORDER BY t.id DESC
                  LIMIT 1
                 """,
-                [numero_interno],
+                [numero_interno, tipo_key],
                 one=True,
             )
             if dup_mg:
-                existing_id = dup_mg["id"]
-                fecha_ingreso_val = dup_mg.get("fecha_ingreso") or dup_mg.get("fecha_creacion")
-                try:
-                    fecha_ingreso_iso = fecha_ingreso_val.isoformat()
-                except Exception:
-                    fecha_ingreso_iso = fecha_ingreso_val
-                return Response({
-                    "ok": True,
-                    "ingreso_id": existing_id,
-                    "os": os_label(existing_id),
-                    "existing": True,
-                    "fecha_ingreso": fecha_ingreso_iso,
-                })
+                if ingreso_es_de_hoy(dup_mg):
+                    return _ingreso_duplicado_hoy_response(
+                        dup_mg,
+                        numero_serie=numero_serie,
+                        numero_interno=numero_interno,
+                        tipo_equipo=tipo_equipo,
+                    )
+                if not allow_open_duplicate:
+                    existing_id = dup_mg["id"]
+                    fecha_ingreso_val = dup_mg.get("fecha_ingreso") or dup_mg.get("fecha_creacion")
+                    try:
+                        fecha_ingreso_iso = fecha_ingreso_val.isoformat()
+                    except Exception:
+                        fecha_ingreso_iso = fecha_ingreso_val
+                    return Response({
+                        "ok": True,
+                        "ingreso_id": existing_id,
+                        "os": os_label(existing_id),
+                        "existing": True,
+                        "fecha_ingreso": fecha_ingreso_iso,
+                    })
+                open_conflict = dup_mg
 
-        if ns_key:
+        if ns_key and not open_conflict:
             dup = q(
                 """
                 SELECT t.id,
@@ -5386,28 +7034,39 @@ class NuevoIngresoView(APIView):
                        t.fecha_creacion
                   FROM ingresos t
                   JOIN devices d ON d.id = t.device_id
+                  LEFT JOIN models m ON m.id = d.model_id
                  WHERE REPLACE(REPLACE(UPPER(d.numero_serie),' ',''),'-','') = %s
+                   AND LOWER(TRIM(COALESCE(NULLIF(d.tipo_equipo,''), m.tipo_equipo, ''))) = %s
                    AND t.estado NOT IN ('entregado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
                  ORDER BY t.id DESC
                  LIMIT 1
                 """,
-                [ns_key],
+                [ns_key, tipo_key],
                 one=True,
             )
             if dup:
-                existing_id = dup["id"]
-                fecha_ingreso_val = dup.get("fecha_ingreso") or dup.get("fecha_creacion")
-                try:
-                    fecha_ingreso_iso = fecha_ingreso_val.isoformat()
-                except Exception:
-                    fecha_ingreso_iso = fecha_ingreso_val
-                return Response({
-                    "ok": True,
-                    "ingreso_id": existing_id,
-                    "os": os_label(existing_id),
-                    "existing": True,
-                    "fecha_ingreso": fecha_ingreso_iso,
-                })
+                if ingreso_es_de_hoy(dup):
+                    return _ingreso_duplicado_hoy_response(
+                        dup,
+                        numero_serie=numero_serie,
+                        numero_interno=numero_interno,
+                        tipo_equipo=tipo_equipo,
+                    )
+                if not allow_open_duplicate:
+                    existing_id = dup["id"]
+                    fecha_ingreso_val = dup.get("fecha_ingreso") or dup.get("fecha_creacion")
+                    try:
+                        fecha_ingreso_iso = fecha_ingreso_val.isoformat()
+                    except Exception:
+                        fecha_ingreso_iso = fecha_ingreso_val
+                    return Response({
+                        "ok": True,
+                        "ingreso_id": existing_id,
+                        "os": os_label(existing_id),
+                        "existing": True,
+                        "fecha_ingreso": fecha_ingreso_iso,
+                    })
+                open_conflict = dup
 
         # Auto-chequeo de garantía de fábrica por N/S si el usuario no la marcó
         # no auto-calculo de garantia de fabrica por ahora (se toma del payload)
@@ -5421,11 +7080,32 @@ class NuevoIngresoView(APIView):
                 SELECT id, COALESCE(numero_serie,'') AS numero_serie, COALESCE(numero_interno,'') AS numero_interno
                   FROM devices
                  WHERE REPLACE(REPLACE(UPPER(numero_serie),' ',''),'-','') = %s
+                   AND LOWER(TRIM(COALESCE(tipo_equipo,''))) = %s
                  LIMIT 1
                 """,
-                [ns_key],
+                [ns_key, tipo_key],
                 one=True,
             )
+            if not dev_ns and not otro_equipo_mismo_ns:
+                # Adopción de equipos anteriores al índice por tipo: si hay exactamente uno con
+                # esta serie y sin tipo cargado, es el mismo equipo y se lo adopta estampándole
+                # el tipo. Crear uno nuevo en su lugar partiría el historial en dos.
+                #
+                # Salvo que el operador haya dicho lo contrario: cuando declara que está
+                # cargando el otro equipo que comparte el número, adoptar sería convertir el
+                # CPAP de la base en su humidificador y llevarse su historial puesto.
+                legacy = q(
+                    """
+                    SELECT id, COALESCE(numero_serie,'') AS numero_serie, COALESCE(numero_interno,'') AS numero_interno
+                      FROM devices
+                     WHERE REPLACE(REPLACE(UPPER(numero_serie),' ',''),'-','') = %s
+                       AND COALESCE(TRIM(tipo_equipo),'') = ''
+                     LIMIT 2
+                    """,
+                    [ns_key],
+                )
+                if len(legacy or []) == 1:
+                    dev_ns = legacy[0]
         if numero_interno:
             # Intento exacto primero
             dev_mg = q(
@@ -5441,14 +7121,11 @@ class NuevoIngresoView(APIView):
             if not dev_mg:
                 # Búsqueda por número interno normalizado (MG|NM|NV|CE ####)
                 dev_mg = q(
-                    """
+                    f"""
                     SELECT id, COALESCE(numero_serie,'') AS numero_serie, COALESCE(numero_interno,'') AS numero_interno
                       FROM devices
-                     WHERE numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$'
-                       AND UPPER(REGEXP_REPLACE(numero_interno,
-                           '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) =
-                           UPPER(REGEXP_REPLACE(%s,
-                           '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0')))
+                     WHERE {sql_is_mg_code('numero_interno')}
+                       AND {sql_mg_key('numero_interno')} = {sql_mg_key('%s')}
                      LIMIT 1
                     """,
                     [numero_interno],
@@ -5461,6 +7138,25 @@ class NuevoIngresoView(APIView):
             "device_ns": dev_ns,
             "device_mg": dev_mg,
         }
+
+        # El número interno identifica una sola máquina. Si el operador declaró que éste es
+        # otro equipo con el mismo número de serie y aun así vino un MG que ya está tomado,
+        # ese MG es del equipo anterior: sin este corte el ingreso se colgaba del device
+        # equivocado y le reescribía marca, modelo y tipo.
+        if otro_equipo_mismo_ns and dev_mg and (not dev_ns or dev_ns["id"] != dev_mg["id"]):
+            logger.warning("MG tomado por otro equipo con la misma serie: %s", conflict_payload)
+            return Response(
+                {
+                    "detail": (
+                        "El número interno ingresado ya está asignado a otro equipo. "
+                        "El equipo que comparte el número de serie debe entrar sin ese número "
+                        "interno o con el suyo propio."
+                    ),
+                    "conflict_type": "MG_LINKED_TO_OTHER_NS",
+                    "payload": conflict_payload,
+                },
+                status=400,
+            )
 
         # Clasificar conflictos NS/MG
         if dev_ns and dev_mg and dev_ns["id"] != dev_mg["id"]:
@@ -5505,16 +7201,18 @@ class NuevoIngresoView(APIView):
         elif dev_mg:
             device_id = dev_mg["id"]
         else:
-            # No existe device; crear uno nuevo respetando constraints
+            # No existe device; crear uno nuevo respetando constraints.
+            # tipo_equipo va en el INSERT porque forma parte de la identidad: es la columna
+            # que el índice único usa junto al número de serie.
             if connection.vendor == "postgresql":
                 device_id = exec_returning(
                     """
-                    INSERT INTO devices (customer_id, marca_id, model_id, numero_serie, numero_interno)
-                    VALUES (%s, %s, %s, %s, NULLIF(%s,''))
+                    INSERT INTO devices (customer_id, marca_id, model_id, numero_serie, numero_interno, tipo_equipo)
+                    VALUES (%s, %s, %s, %s, NULLIF(%s,''), NULLIF(%s,''))
                     ON CONFLICT DO NOTHING
                     RETURNING id
                     """,
-                    [customer_id, equipo["marca_id"], equipo["modelo_id"], numero_serie, numero_interno],
+                    [customer_id, equipo["marca_id"], equipo["modelo_id"], numero_serie, numero_interno, tipo_equipo],
                 )
                 if not device_id and ns_key:
                     row_dev = None
@@ -5523,9 +7221,10 @@ class NuevoIngresoView(APIView):
                             """
                             SELECT id FROM devices
                              WHERE REPLACE(REPLACE(UPPER(numero_serie),' ',''),'-','') = %s
+                               AND LOWER(TRIM(COALESCE(tipo_equipo,''))) = %s
                              LIMIT 1
                             """,
-                            [ns_key],
+                            [ns_key, tipo_key],
                             one=True,
                         )
                         if row_dev:
@@ -5535,43 +7234,57 @@ class NuevoIngresoView(APIView):
             else:
                 exec_void(
                     """
-                    INSERT INTO devices (customer_id, marca_id, model_id, numero_serie, numero_interno)
-                    VALUES (%s, %s, %s, %s, NULLIF(%s,''))
+                    INSERT INTO devices (customer_id, marca_id, model_id, numero_serie, numero_interno, tipo_equipo)
+                    VALUES (%s, %s, %s, %s, NULLIF(%s,''), NULLIF(%s,''))
                     """,
-                    [customer_id, equipo["marca_id"], equipo["modelo_id"], numero_serie, numero_interno],
+                    [customer_id, equipo["marca_id"], equipo["modelo_id"], numero_serie, numero_interno, tipo_equipo],
                 )
                 device_id = last_insert_id()
         # Blindaje: siempre alinear marca/modelo del device con la selección actual.
         # Evita órdenes con cruces (marca de un lado y modelo de otra marca).
+        # El tipo se estampa junto con el modelo: es lo que le da identidad al device frente a
+        # otro con la misma serie, y lo que deja adoptado de verdad a un device legacy sin tipo.
         if device_id:
             exec_void(
-                "UPDATE devices SET marca_id=%s, model_id=%s WHERE id=%s",
-                [equipo["marca_id"], equipo["modelo_id"], device_id],
+                "UPDATE devices SET marca_id=%s, model_id=%s, tipo_equipo=COALESCE(NULLIF(%s,''), tipo_equipo) WHERE id=%s",
+                [equipo["marca_id"], equipo["modelo_id"], tipo_equipo, device_id],
             )
         # Actualizar snapshot de cliente del device al del ingreso actual
         if device_id and customer_id:
             try:
-                exec_void("UPDATE devices SET customer_id=%s WHERE id=%s", [customer_id, device_id])
+                with (transaction.atomic() if connection.in_atomic_block else nullcontext()):
+                    exec_void("UPDATE devices SET customer_id=%s WHERE id=%s", [customer_id, device_id])
             except Exception:
-                pass
+                logger.exception(
+                    "No se pudo actualizar el cliente del equipo durante el ingreso",
+                    extra={"device_id": device_id, "customer_id": customer_id},
+                )
         # Actualizar fecha de vencimiento de garantía en el device según venta Bejerman.
         if device_id and _has_table_column("devices", "garantia_vence"):
             try:
-                vence = wcalc.get("vence_el") if isinstance(wcalc, dict) else None
-                if vence is None:
-                    exec_void("UPDATE devices SET garantia_vence = NULL WHERE id=%s", [device_id])
-                else:
-                    exec_void("UPDATE devices SET garantia_vence = %s WHERE id=%s", [vence, device_id])
+                with (transaction.atomic() if connection.in_atomic_block else nullcontext()):
+                    vence = wcalc.get("vence_el") if isinstance(wcalc, dict) else None
+                    if vence is None:
+                        exec_void("UPDATE devices SET garantia_vence = NULL WHERE id=%s", [device_id])
+                    else:
+                        exec_void("UPDATE devices SET garantia_vence = %s WHERE id=%s", [vence, device_id])
             except Exception:
-                pass
+                logger.exception(
+                    "No se pudo actualizar el vencimiento de garantía del equipo",
+                    extra={"device_id": device_id},
+                )
         if numero_interno and device_id:
             try:
-                exec_void(
-                    "UPDATE devices SET numero_interno = NULLIF(%s,'') WHERE id=%s",
-                    [numero_interno, device_id],
-                )
+                with (transaction.atomic() if connection.in_atomic_block else nullcontext()):
+                    exec_void(
+                        "UPDATE devices SET numero_interno = NULLIF(%s,'') WHERE id=%s",
+                        [numero_interno, device_id],
+                    )
             except Exception as e:
                 # Seguridad adicional: capturar violaciones de índice único y devolver error entendible
+                # sin confirmar ninguna de las escrituras previas de este alta.
+                if connection.in_atomic_block:
+                    transaction.set_rollback(True)
                 msg = (
                     "No se pudo asignar el número interno al equipo porque ya está "
                     "en uso por otro dispositivo. Revise el MG ingresado."
@@ -5588,14 +7301,17 @@ class NuevoIngresoView(APIView):
 
         auto_gar_rep = False
         last_out_candidates = []
+        salida_expr = _salida_taller_expr("t")
+        salida_join = _salida_taller_lateral_sql("t")
         if numero_serie:
             row_last_ns = q(
-                """
-                SELECT MAX(t.fecha_entrega) AS last_out
+                f"""
+                SELECT MAX({salida_expr}) AS last_out
                   FROM ingresos t
                   JOIN devices d ON d.id = t.device_id
+                  {salida_join}
                  WHERE d.numero_serie = %s
-                   AND t.fecha_entrega IS NOT NULL
+                   AND {salida_expr} IS NOT NULL
                 """,
                 [numero_serie],
                 one=True,
@@ -5605,12 +7321,13 @@ class NuevoIngresoView(APIView):
                 last_out_candidates.append(last_ns)
         if numero_interno:
             row_mg = q(
-                """
-                SELECT MAX(t.fecha_entrega) AS last_out
+                f"""
+                SELECT MAX({salida_expr}) AS last_out
                   FROM ingresos t
                   JOIN devices d ON d.id = t.device_id
+                  {salida_join}
                  WHERE d.numero_interno = %s
-                   AND t.fecha_entrega IS NOT NULL
+                   AND {salida_expr} IS NOT NULL
                 """,
                 [numero_interno],
                 one=True,
@@ -5636,7 +7353,7 @@ class NuevoIngresoView(APIView):
             tmarca = q("SELECT tecnico_id FROM marcas WHERE id=%s", [equipo["marca_id"]], one=True)
             tecnico_id = (tmarca or {}).get("tecnico_id")
         if tecnico_id:
-            tech = q("SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe')",
+            tech = q("SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe','jefe_suplente')",
                      [tecnico_id], one=True)
             if not tech:
                 return Response({"detail": "Técnico inválido o inactivo"}, status=400)
@@ -5687,20 +7404,23 @@ class NuevoIngresoView(APIView):
 
         # Setear empresa Bejerman/branding si las columnas existen en la base.
         try:
-            company_sets = []
-            company_params = []
-            if _has_table_column("ingresos", "empresa_bejerman"):
-                company_sets.append("empresa_bejerman=%s")
-                company_params.append(empresa_bejerman)
-            if _has_table_column("ingresos", "empresa_facturar"):
-                company_sets.append("empresa_facturar=%s")
-                company_params.append(empresa_facturar)
-            if company_sets:
-                company_params.append(ingreso_id)
-                exec_void(f"UPDATE ingresos SET {', '.join(company_sets)} WHERE id=%s", company_params)
+            with (transaction.atomic() if connection.in_atomic_block else nullcontext()):
+                company_sets = []
+                company_params = []
+                if _has_table_column("ingresos", "empresa_bejerman"):
+                    company_sets.append("empresa_bejerman=%s")
+                    company_params.append(empresa_bejerman)
+                if _has_table_column("ingresos", "empresa_facturar"):
+                    company_sets.append("empresa_facturar=%s")
+                    company_params.append(empresa_facturar)
+                if company_sets:
+                    company_params.append(ingreso_id)
+                    exec_void(f"UPDATE ingresos SET {', '.join(company_sets)} WHERE id=%s", company_params)
         except Exception:
-            # Mejor no romper si no existe la columna.
-            pass
+            logger.exception(
+                "No se pudo guardar la empresa Bejerman del ingreso",
+                extra={"ingreso_id": ingreso_id, "empresa_bejerman": empresa_bejerman},
+            )
 
         sets, params = [], []
         if remito_ingreso:
@@ -5731,7 +7451,24 @@ class NuevoIngresoView(APIView):
               [ingreso_id, acc_id, ref, desc]
             )
 
-        return Response({"ok": True, "ingreso_id": ingreso_id, "os": os_label(ingreso_id)}, status=201)
+        payload = {"ok": True, "ingreso_id": ingreso_id, "os": os_label(ingreso_id)}
+        if open_conflict:
+            # El ingreso se creó igual (lo pidió el lote con `_allow_open_duplicate`), pero
+            # arrastra un conflicto: el equipo ya tenía una OS abierta. Quien llamó decide qué
+            # hacer con el dato; acá sólo se informa.
+            fecha_conflicto = open_conflict.get("fecha_ingreso") or open_conflict.get("fecha_creacion")
+            try:
+                fecha_conflicto = fecha_conflicto.isoformat()
+            except Exception:
+                pass
+            payload["open_conflict"] = {
+                "conflicting_ingreso_id": open_conflict["id"],
+                "conflicting_os": os_label(open_conflict["id"]),
+                "conflicting_fecha_ingreso": fecha_conflicto,
+                "numero_serie": numero_serie,
+                "tipo_equipo": tipo_equipo,
+            }
+        return Response(payload, status=201)
 
 
 class NuevoIngresoLoteError(Exception):
@@ -5742,7 +7479,7 @@ class NuevoIngresoLoteError(Exception):
         self.item_index = item_index
 
 
-def _child_ingreso_request(request, payload):
+def _child_ingreso_request(request, payload, **flags):
     user = getattr(request, "user", None)
     child = SimpleNamespace(
         data=payload,
@@ -5751,6 +7488,7 @@ def _child_ingreso_request(request, payload):
         user_obj=getattr(request, "user_obj", None) or user,
         user_role=getattr(request, "user_role", None) or getattr(user, "rol", ""),
         _skip_ris_preflight=True,
+        **flags,
     )
     cached_permissions = getattr(request, "_effective_permissions_v2", None)
     if isinstance(cached_permissions, dict):
@@ -5758,13 +7496,144 @@ def _child_ingreso_request(request, payload):
     return child
 
 
-def _ris_lote_urls(first_ingreso_id):
+def _register_ingreso_conflicts(conflicts, request):
+    """Anota los conflictos del lote y avisa al jefe. Nunca corta la emisión.
+
+    Si esto falla, el remito igual tiene que salir: el precio de perder el aviso es mucho
+    menor que el de dejar al cliente sin comprobante.
+    """
+
+    if not conflicts:
+        return []
+    user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
+    registered = []
+    for conflict in conflicts:
+        try:
+            conflict_id = record_conflict(
+                conflict["ingreso_id"],
+                conflict["conflicting_ingreso_id"],
+                numero_serie=conflict.get("numero_serie") or "",
+                tipo_equipo=conflict.get("tipo_equipo") or "",
+                user_id=user_id,
+            )
+        except Exception:
+            logger.exception(
+                "ingreso_open_conflict_record_failed",
+                extra={"ingreso_id": conflict.get("ingreso_id")},
+            )
+            continue
+        registered.append({**conflict, "conflict_id": conflict_id})
+        try:
+            notify_ingreso_conflicto_abierto(
+                conflict["ingreso_id"],
+                conflict["conflicting_ingreso_id"],
+            )
+        except Exception:
+            logger.exception(
+                "ingreso_open_conflict_notify_failed",
+                extra={"ingreso_id": conflict.get("ingreso_id")},
+            )
+    return registered
+
+
+def _ris_lote_urls(first_ingreso_id, remitos=None):
+    representatives = [
+        item.get("ingreso_id")
+        for item in (remitos or [])
+        if isinstance(item, dict) and item.get("ingreso_id")
+    ]
+    if len(representatives) > 1:
+        raw_ids = ",".join(str(item) for item in representatives)
+        return {
+            "pdf_url": f"/api/ingresos/ris/lote/pdf/?ids={raw_ids}",
+            "print_url": f"/api/ingresos/ris/lote/print/?ids={raw_ids}",
+        }
     return {
         "pdf_url": f"/api/ingresos/{first_ingreso_id}/ris/pdf/",
         "print_url": f"/api/ingresos/{first_ingreso_id}/ris/print/",
     }
 
 
+def _ris_lote_remitos(ingreso_ids, batch_result=None):
+    raw_entries = batch_result.get("remitos") if isinstance(batch_result, dict) else None
+    entries = []
+    for raw in raw_entries if isinstance(raw_entries, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        raw_ids = raw.get("ingreso_ids") or raw.get("ingresoIds") or []
+        clean_ids = []
+        for value in raw_ids if isinstance(raw_ids, (list, tuple)) else []:
+            try:
+                ingreso_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if ingreso_id > 0 and ingreso_id not in clean_ids:
+                clean_ids.append(ingreso_id)
+        if not clean_ids:
+            try:
+                ingreso_id = int(raw.get("ingreso_id") or raw.get("ingresoId") or 0)
+            except (TypeError, ValueError):
+                ingreso_id = 0
+            if ingreso_id > 0:
+                clean_ids.append(ingreso_id)
+        remito_number = str(raw.get("remito_number") or raw.get("remitoNumber") or "").strip()
+        if not clean_ids or not remito_number:
+            continue
+        representative_id = clean_ids[0]
+        entries.append(
+            {
+                "ingreso_id": representative_id,
+                "ingreso_ids": clean_ids,
+                "remito_number": remito_number,
+                "comprobante_tipo": raw.get("comprobante_tipo") or "RIS",
+                "line_count": raw.get("line_count") or raw.get("lineCount") or 0,
+                "equipment_count": len(clean_ids),
+                "pdf_status": raw.get("pdf_status") or "pending",
+                "pdf_url": f"/api/ingresos/{representative_id}/ris/pdf/",
+                "print_url": f"/api/ingresos/{representative_id}/ris/print/",
+            }
+        )
+    if entries:
+        return entries
+
+    grouped = {}
+    for ingreso_id in ingreso_ids:
+        status = get_ris_status_for_ingreso(ingreso_id)
+        remito_number = str(status.get("remito_number") or "").strip()
+        if not remito_number:
+            continue
+        entry = grouped.setdefault(
+            remito_number,
+            {
+                "ingreso_id": ingreso_id,
+                "ingreso_ids": [],
+                "remito_number": remito_number,
+                "comprobante_tipo": status.get("comprobante_tipo") or "RIS",
+                "line_count": 0,
+                "equipment_count": 0,
+                "pdf_status": status.get("pdf_status") or "pending",
+                "pdf_url": f"/api/ingresos/{ingreso_id}/ris/pdf/",
+                "print_url": f"/api/ingresos/{ingreso_id}/ris/print/",
+            },
+        )
+        entry["ingreso_ids"].append(ingreso_id)
+        entry["equipment_count"] = len(entry["ingreso_ids"])
+    return list(grouped.values())
+
+
+def _ris_lote_result_fields(ingreso_ids, first_ingreso_id, batch_result=None):
+    remitos = _ris_lote_remitos(ingreso_ids, batch_result)
+    remito_numbers = [item["remito_number"] for item in remitos]
+    return {
+        "multiple": len(remito_numbers) > 1,
+        "remitos": remitos,
+        "remito_numbers": remito_numbers,
+        "remitoNumbers": remito_numbers,
+        **_ris_lote_urls(first_ingreso_id, remitos),
+    }
+
+
+@method_decorator(transaction.non_atomic_requests, name="dispatch")
 class NuevoIngresoLoteView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -5796,6 +7665,7 @@ class NuevoIngresoLoteView(APIView):
         )
         ingreso_view = NuevoIngresoView()
         ingresos = []
+        conflicts = []
         try:
             with transaction.atomic():
                 for index, item in enumerate(raw_items):
@@ -5805,18 +7675,20 @@ class NuevoIngresoLoteView(APIView):
                     for key in shared_keys:
                         if key in data and key not in payload:
                             payload[key] = data.get(key)
-                    child_response = ingreso_view.post(_child_ingreso_request(request, payload))
+                    # Un equipo con la OS anterior todavía abierta ya no frena el lote: el
+                    # cliente está esperando el remito y el resto de los equipos no tienen la
+                    # culpa. Se crea igual y el conflicto queda anotado para resolverlo después.
+                    child_response = ingreso_view.post(
+                        _child_ingreso_request(request, payload, _allow_open_duplicate=True)
+                    )
                     body = getattr(child_response, "data", None) or {}
                     status_code = getattr(child_response, "status_code", 500)
                     if status_code >= 400:
                         raise NuevoIngresoLoteError(body, status_code, index)
-                    if isinstance(body, dict) and body.get("existing") is True:
-                        duplicate_payload = {
-                            **body,
-                            "detail": "El equipo ya tiene un ingreso abierto.",
-                        }
-                        raise NuevoIngresoLoteError(duplicate_payload, 409, index)
                     ingresos.append(dict(body))
+                    conflict = body.get("open_conflict") if isinstance(body, dict) else None
+                    if conflict and body.get("ingreso_id"):
+                        conflicts.append({**conflict, "ingreso_id": body["ingreso_id"], "item_index": index})
         except NuevoIngresoLoteError as exc:
             payload = {**exc.payload, "item_index": exc.item_index}
             return Response(payload, status=exc.status_code)
@@ -5826,7 +7698,10 @@ class NuevoIngresoLoteView(APIView):
         if not first_ingreso_id:
             return Response({"detail": "No se pudo identificar el primer ingreso creado."}, status=500)
 
-        urls = _ris_lote_urls(first_ingreso_id)
+        # Antes de emitir: los conflictos tienen que estar anotados, porque de esa tabla sale
+        # la decisión de imprimir el renglón sin número de OS.
+        conflicts = _register_ingreso_conflicts(conflicts, request)
+
         user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
         is_register_mode = ris_mode == RIS_DOCUMENT_MODE_REGISTER
         try:
@@ -5836,7 +7711,22 @@ class NuevoIngresoLoteView(APIView):
                 else emit_or_get_ris_batch(ingreso_ids, user_id=user_id)
             )
             ris = get_ris_status_for_ingreso(first_ingreso_id)
-            remito_number = ris.get("remito_number") or row.get("remito_number") or ""
+            lote_result = _ris_lote_result_fields(ingreso_ids, first_ingreso_id, row)
+            remito_number = (
+                (lote_result.get("remito_numbers") or [""])[0]
+                or ris.get("remito_number")
+                or row.get("remito_number")
+                or ""
+            )
+            if conflicts and remito_number:
+                # Deja rastro de en qué remito salió el equipo trabado, para poder ubicarlo
+                # cuando alguien vaya a resolver el conflicto.
+                try:
+                    attach_conflict_remito_number(
+                        [item["ingreso_id"] for item in conflicts], remito_number
+                    )
+                except Exception:
+                    logger.exception("ingreso_open_conflict_attach_remito_failed")
             response_payload = {
                 "ok": True,
                 "ingresos": ingresos,
@@ -5845,6 +7735,12 @@ class NuevoIngresoLoteView(APIView):
                 "ris": ris,
                 "document_mode": ris.get("document_mode") or ris_mode,
                 "pdf_status": ris.get("pdf_status") or ("not_applicable" if is_register_mode else "pending"),
+                "open_conflicts": conflicts,
+                **{
+                    key: value
+                    for key, value in lote_result.items()
+                    if not is_register_mode or key not in {"pdf_url", "print_url"}
+                },
             }
             if is_register_mode:
                 response_payload["detail"] = (
@@ -5853,13 +7749,14 @@ class NuevoIngresoLoteView(APIView):
                     else "Ingresos creados y remito registrado en Bejerman."
                 )
             else:
-                response_payload.update({"retry_after_ms": 2500, **urls})
+                response_payload["retry_after_ms"] = 2500
             return Response(
                 response_payload,
                 status=201,
             )
         except BejermanRisPreflightError as exc:
             ris = get_ris_status_for_ingreso(first_ingreso_id)
+            lote_result = _ris_lote_result_fields(ingreso_ids, first_ingreso_id)
             response_payload = {
                 "ok": True,
                 "ingresos": ingresos,
@@ -5868,13 +7765,20 @@ class NuevoIngresoLoteView(APIView):
                 "ris": ris,
                 "document_mode": ris.get("document_mode") or ris_mode,
                 "pdf_status": ris.get("pdf_status") or ("not_applicable" if is_register_mode else "pending"),
+                "open_conflicts": conflicts,
+                **{
+                    key: value
+                    for key, value in lote_result.items()
+                    if not is_register_mode or key not in {"pdf_url", "print_url"}
+                },
                 **exc.payload,
             }
             if not is_register_mode:
-                response_payload.update({"retry_after_ms": 2500, **urls})
+                response_payload["retry_after_ms"] = 2500
             return Response(response_payload, status=409)
         except BejermanRisError as exc:
             ris = get_ris_status_for_ingreso(first_ingreso_id)
+            lote_result = _ris_lote_result_fields(ingreso_ids, first_ingreso_id)
             action = "registrar remito" if is_register_mode else "emitir RIS"
             response_payload = {
                 "ok": True,
@@ -5884,10 +7788,16 @@ class NuevoIngresoLoteView(APIView):
                 "ris": ris,
                 "document_mode": ris.get("document_mode") or ris_mode,
                 "pdf_status": ris.get("pdf_status") or ("not_applicable" if is_register_mode else "pending"),
+                "open_conflicts": conflicts,
+                **{
+                    key: value
+                    for key, value in lote_result.items()
+                    if not is_register_mode or key not in {"pdf_url", "print_url"}
+                },
                 "detail": f"Ingresos creados. No se pudo {action}: {exc}",
             }
             if not is_register_mode:
-                response_payload.update({"retry_after_ms": 2500, **urls})
+                response_payload["retry_after_ms"] = 2500
             return Response(response_payload, status=201)
 
 
@@ -5895,23 +7805,41 @@ class GarantiaReparacionCheckView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request):
         ns = (request.GET.get("numero_serie") or "").strip()
-        mg = (request.GET.get("numero_interno") or request.GET.get("mg") or "").strip()
-        if mg and not mg.upper().startswith(("MG", "NM", "NV", "CE")):
-            mg = "MG " + mg
+        # Normalizado igual que se guarda: con "mg 7359" la comparación exacta de abajo no
+        # encontraba la ficha "MG 7359" y la garantía de reparación no saltaba.
+        mg = normalize_mg_input(request.GET.get("numero_interno") or request.GET.get("mg"))
+        # El tipo de equipo desempata los equipos que comparten número de serie: el
+        # humidificador entra con la serie del CPAP y no hereda su garantía de reparación.
+        # Es opcional: sin tipo el chequeo se comporta como antes.
+        tipo_key = (request.GET.get("tipo_equipo") or "").strip().lower()
         if not ns and not mg:
             return Response({"within_90_days": False, "last_ingreso": None})
 
+        # Los equipos anteriores al índice por tipo pueden no tenerlo cargado: esos siguen
+        # contando, porque descartarlos sería inventar que no hay garantía.
+        tipo_filter_sql = """
+                   AND (
+                        %s = ''
+                     OR LOWER(TRIM(COALESCE(NULLIF(d.tipo_equipo,''), m.tipo_equipo, ''))) IN ('', %s)
+                   )
+        """
+
         last_out_candidates = []
+        salida_expr = _salida_taller_expr("t")
+        salida_join = _salida_taller_lateral_sql("t")
         if ns:
             row_ns = q(
-                """
-                SELECT MAX(t.fecha_entrega) AS last_out
+                f"""
+                SELECT MAX({salida_expr}) AS last_out
                   FROM ingresos t
                   JOIN devices d ON d.id = t.device_id
+                  LEFT JOIN models m ON m.id = d.model_id
+                  {salida_join}
                  WHERE d.numero_serie = %s
-                   AND t.fecha_entrega IS NOT NULL
+                   AND {salida_expr} IS NOT NULL
+                   {tipo_filter_sql}
                 """,
-                [ns],
+                [ns, tipo_key, tipo_key],
                 one=True,
             )
             last_ns = row_ns and row_ns.get("last_out")
@@ -5920,14 +7848,17 @@ class GarantiaReparacionCheckView(APIView):
 
         if mg:
             row_mg = q(
-                """
-                SELECT MAX(t.fecha_entrega) AS last_out
+                f"""
+                SELECT MAX({salida_expr}) AS last_out
                   FROM ingresos t
                   JOIN devices d ON d.id = t.device_id
+                  LEFT JOIN models m ON m.id = d.model_id
+                  {salida_join}
                  WHERE d.numero_interno = %s
-                   AND t.fecha_entrega IS NOT NULL
+                   AND {salida_expr} IS NOT NULL
+                   {tipo_filter_sql}
                 """,
-                [mg],
+                [mg, tipo_key, tipo_key],
                 one=True,
             )
             last_mg = row_mg and row_mg.get("last_out")
@@ -5946,9 +7877,7 @@ class GarantiaFabricaCheckView(APIView):
     def get(self, request):
         # Cálculo basado en venta Bejerman cacheada.
         ns = (request.GET.get("numero_serie") or "").strip()
-        mg = (request.GET.get("numero_interno") or request.GET.get("mg") or "").strip()
-        if mg and not mg.upper().startswith(("MG", "NM", "NV", "CE")):
-            mg = "MG " + mg
+        mg = normalize_mg_input(request.GET.get("numero_interno") or request.GET.get("mg"))
 
         if not ns and not mg:
             return Response({"within_365_days": None, "fecha_venta": None, "found": False})
@@ -5991,6 +7920,9 @@ class GarantiaFabricaCheckView(APIView):
                 company_key=request.GET.get("company_key") or request.GET.get("empresa_bejerman") or None,
             )
         except Exception:
+            # Sin este log un error de cálculo se ve idéntico a "no hay venta": las dos
+            # cosas devuelven garantía nula y el operador no tiene cómo distinguirlas.
+            logger.warning("garantia_fabrica_check_failed", exc_info=True, extra={"numeroSerie": numero_serie})
             calc = {"garantia": None, "fecha_venta": None, "vence_el": None, "meta": {}}
 
         en_garantia = calc.get("garantia")
@@ -6005,6 +7937,9 @@ class GarantiaFabricaCheckView(APIView):
             "days": calc.get("days"),
             "warranty_days": calc.get("days"),
             "found": bool(fecha_venta),
+            # La fecha sale de un remito, no de una factura: quien la consuma tiene que
+            # mostrarla como estimada y no dar la garantía por cierta.
+            "estimated": bool(meta.get("estimated")),
             "source": "bejerman_sale",
             "meta": meta,
         })
@@ -6027,9 +7962,11 @@ def _can_read_ingreso_detail(request, ingreso_id: int) -> bool:
 
 def _bejerman_status_deposit_names(client: BejermanSDKClient) -> dict[str, str]:
     try:
-        response = client.obtener_depositos()
+        response = cached_deposit_response(client)
     except Exception:
-        return {}
+        # Los nombres son decoración del panel: si Bejerman no contesta se
+        # muestran los códigos y el resto del estado igual se arma.
+        response = last_good_deposit_response(getattr(client, "company_key", "")) or {}
     names: dict[str, str] = {}
     for record in records_from_response(response):
         code = as_string(first_value(record, BEJERMAN_STATUS_DEPOSIT_CODE_FIELDS)).upper()
@@ -6173,7 +8110,7 @@ def build_ingreso_bejerman_estado(ingreso_id: int, actor_user_id: int | None) ->
         if release_remito:
             warning = (
                 f"Bejerman devolvió la partida {identifier} sin stock positivo, "
-                f"pero es lo esperado: el equipo ya fue liberado (RSS {release_remito})."
+                f"pero es lo esperado: el equipo ya fue liberado ({release_remito})."
             )
         else:
             ris_status = get_ris_status_for_ingreso(ingreso_id)
@@ -6235,6 +8172,13 @@ class IngresoBejermanEstadoView(APIView):
             logger.warning("ingreso_bejerman_estado_failed", exc_info=True, extra={"ingreso_id": ingreso_id})
             return _bejerman_estado_error_response(exc, ingreso_id)
         status_code = int(payload.pop("_status_code", 200))
+        action = payload.get("action") or {}
+        if action.get("type") == "force_stock_entry" and not user_has_any_permission(
+            request, ["action.bejerman_sync.force_stock_entry"]
+        ):
+            # El botón se ofrece sólo a quien puede usarlo: antes lo veía cualquiera que
+            # abriera el estado y al apretarlo recibía "No autorizado".
+            payload["action"] = None
         return Response(payload, status=status_code)
 
 
@@ -6283,6 +8227,25 @@ class IngresoAlquilerRemitoView(APIView):
             logger.warning("ingreso_alquiler_remito_estado_failed", exc_info=True, extra={"ingreso_id": ingreso_id})
             return _bejerman_estado_error_response(exc, ingreso_id)
         return Response(state)
+
+
+class IngresoAlquilerRemitoPdfView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, ingreso_id: int):
+        if not _can_read_ingreso_detail(request, ingreso_id):
+            return Response({"detail": "Ingreso no encontrado"}, status=404)
+        actor_user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
+        try:
+            pdf_bytes, content_type, filename = fetch_rental_remito_pdf(ingreso_id, actor_user_id=actor_user_id)
+        except RentalRemitoError as exc:
+            return Response({"detail": exc.detail, "code": exc.code}, status=exc.status_code)
+        except Exception as exc:
+            logger.warning("ingreso_alquiler_remito_pdf_failed", exc_info=True, extra={"ingreso_id": ingreso_id})
+            return _bejerman_estado_error_response(exc, ingreso_id)
+        response = HttpResponse(pdf_bytes, content_type=content_type or "application/pdf")
+        response["Content-Disposition"] = f'inline; filename="{filename}"'
+        return response
 
 
 class IngresoAlquilerRemitoAccionView(APIView):
@@ -6502,6 +8465,13 @@ class IngresoDetalleView(APIView):
                     row["serial_cambio"] = (sc[0] if sc else None)
         except Exception:
             pass
+        # Datos completos del cambio de equipo: qué se entregó y qué destino tiene el que
+        # quedó acá. `serial_cambio` de arriba queda como snapshot para los cambios viejos.
+        try:
+            row["cambio_equipo"] = get_ingreso_device_swap(row["id"])
+        except Exception:
+            logger.exception("No se pudo leer el cambio de equipo", extra={"ingreso_id": row.get("id")})
+            row["cambio_equipo"] = None
         try:
             if has_rejected_budget_charge_schema():
                 row.update(get_stored_rejected_budget_fields(row["id"]))
@@ -6514,17 +8484,34 @@ class IngresoDetalleView(APIView):
         # Si está en garantía de reparación, traer trabajos realizados del último servicio entregado
         if row.get("garantia_reparacion"):
             try:
+                salida_expr = _salida_taller_expr("t")
+                # "El último servicio" es la última REPARACIÓN anterior a ésta. Se saltean los
+                # alquileres, ventas, bajas y los "no se reparó": el técnico mira este texto
+                # para decidir si la falla nueva la cubre el trabajo anterior, y un ingreso sin
+                # reparación no le dice nada.
+                # El orden va por cuándo entró el ingreso y no por cuándo se registró la salida:
+                # una entrega cargada tarde no puede convertir a un servicio posterior en "el
+                # anterior".
+                orden_t = "COALESCE(t.fecha_ingreso, t.fecha_creacion)"
+                orden_cur = "COALESCE(cur.fecha_ingreso, cur.fecha_creacion)"
                 prev = q(
-                    """
-                    SELECT id, trabajos_realizados
-                      FROM ingresos
-                     WHERE device_id = %s
-                       AND fecha_entrega IS NOT NULL
-                       AND id <> %s
-                     ORDER BY fecha_entrega DESC, id DESC
+                    f"""
+                    SELECT t.id, t.trabajos_realizados
+                      FROM ingresos t
+                      JOIN ingresos cur ON cur.id = %s
+                      {_salida_taller_lateral_sql("t")}
+                     WHERE t.device_id = cur.device_id
+                       AND t.id <> cur.id
+                       AND t.resolucion::text = 'reparado'
+                       AND {salida_expr} IS NOT NULL
+                       AND (
+                            {orden_t} < {orden_cur}
+                         OR ({orden_t} = {orden_cur} AND t.id < cur.id)
+                       )
+                     ORDER BY {orden_t} DESC, t.id DESC
                      LIMIT 1
                     """,
-                    [row.get("device_id"), row.get("id")],
+                    [row.get("id")],
                     one=True,
                 )
             except Exception:
@@ -6629,10 +8616,15 @@ class IngresoDetalleView(APIView):
             row["baja_solicitada_motivo"] = ""
             row["baja_solicitada_fecha"] = None
         event_hitos = _ingreso_event_date_hitos(ingreso_id)
+        quote_hitos = _ingreso_quote_date_hitos(ingreso_id)
         row["fechas_hitos"] = {
             "fecha_creacion": row.get("fecha_creacion"),
             "fecha_ingreso": row.get("fecha_ingreso"),
-            "fecha_diagnosticado": event_hitos.get("fecha_diagnosticado"),
+            # `fecha_servicio` se auto-setea en la transición ingresado -> diagnosticado y es
+            # editable a mano en la pestaña Diagnóstico: es el dato que el taller realmente
+            # carga, así que manda sobre el evento cuando existe.
+            "fecha_diagnosticado": row.get("fecha_servicio") or event_hitos.get("fecha_diagnosticado"),
+            "fecha_presupuestado": quote_hitos.get("fecha_presupuestado"),
             "fecha_reparado": event_hitos.get("fecha_reparado"),
             "fecha_liberacion": event_hitos.get("fecha_liberacion"),
             "fecha_servicio": row.get("fecha_servicio"),
@@ -6641,6 +8633,7 @@ class IngresoDetalleView(APIView):
             "fecha_venta_mg": row.get("mg_venta_fecha"),
             "fecha_baja_solicitada": row.get("baja_solicitada_fecha"),
         }
+        attach_active_derivations(row)
         return Response(IngresoDetailWithAccesoriosSerializer(row).data)
 
     def patch(self, request, ingreso_id: int):
@@ -6670,6 +8663,11 @@ class IngresoDetalleView(APIView):
         }
         delivery_fields = {"remito_salida", "factura_numero", "fecha_entrega"}
 
+        if any(k in d for k in delivery_fields):
+            derivacion_activa = get_active_derivation(ingreso_id)
+            if derivacion_activa:
+                return Response(active_derivation_block_payload(derivacion_activa), status=409)
+
         if any(k in d for k in basic_fields):
             require_permission(request, "action.ingreso.edit_basics")
         if any(k in d for k in diagnosis_fields):
@@ -6683,9 +8681,18 @@ class IngresoDetalleView(APIView):
 
         row_est = q(
             f"""
-            SELECT estado, asignado_a, alquilado, motivo, fecha_entrega, alquiler_remito, {permite_reparacion_sql}
-              FROM ingresos
-             WHERE id=%s
+            SELECT t.estado,
+                   t.asignado_a,
+                   t.alquilado,
+                   t.motivo,
+                   t.fecha_entrega,
+                   t.alquiler_remito,
+                   t.remito_salida,
+                   COALESCE(loc.nombre, '') AS ubicacion_nombre,
+                   {permite_reparacion_sql}
+              FROM ingresos t
+              LEFT JOIN locations loc ON loc.id=t.ubicacion_id
+             WHERE t.id=%s
             """,
             [ingreso_id],
             one=True,
@@ -6698,18 +8705,86 @@ class IngresoDetalleView(APIView):
         motivo_actual = row_est.get("motivo")
         fecha_entrega_actual = row_est.get("fecha_entrega")
         alquiler_remito_actual = (row_est.get("alquiler_remito") or "").strip()
+        alquiler_con_salida_confirmada = bool(alquilado_actual and alquiler_remito_actual)
+
+        if alquiler_con_salida_confirmada and any(
+            key in d for key in ("alquilado", "alquiler_a", "alquiler_remito", "alquiler_fecha")
+        ):
+            cambios = {
+                "alquilado": bool(d.get("alquilado")),
+                "alquiler_remito": (d.get("alquiler_remito") or "").strip(),
+            }
+            if (
+                ("alquilado" in d and not cambios["alquilado"])
+                or ("alquiler_remito" in d and cambios["alquiler_remito"] != alquiler_remito_actual)
+                or "alquiler_a" in d
+                or "alquiler_fecha" in d
+            ):
+                return Response(
+                    {"detail": "No se puede modificar el alquiler: el equipo ya fue entregado con RTA."},
+                    status=409,
+                )
 
         sets_no_estado, params_no_estado = [], []
         needs_warranty_recompute = False
         fecha_entrega_nueva = fecha_entrega_actual
 
+        rental_shelf_requested = False
+        rental_shelf_applies = False
+        location_sync_plan = None
+        location_sync_result = None
         if "ubicacion_id" in d:
             ubicacion_id = d.get("ubicacion_id")
             if not ubicacion_id:
                 raise ValidationError("ubicacion_id requerido")
-            u = q("SELECT id FROM locations WHERE id=%s", [ubicacion_id], one=True)
+            u = q("SELECT id, nombre FROM locations WHERE id=%s", [ubicacion_id], one=True)
             if not u:
                 raise ValidationError("Ubicación inexistente")
+            rental_shelf_requested = is_rental_shelf_location_name(u.get("nombre"))
+            source_location = (row_est.get("ubicacion_nombre") or "").strip()
+            target_location = (u.get("nombre") or "").strip()
+            source_deposit = bejerman_deposit_for_location(source_location)
+            target_deposit = bejerman_deposit_for_location(target_location)
+            if rental_shelf_requested:
+                rental_shelf_applies = ingreso_targets_rental_stock(ingreso_id)
+
+            # Sólo las ubicaciones físicas con origen y destino distintos generan
+            # movimiento. El guion y las ubicaciones sin mapeo Bejerman siguen siendo
+            # referencias locales, por lo que no se les inventa un depósito de origen.
+            if source_deposit and target_deposit and source_deposit != target_deposit:
+                if rental_shelf_requested:
+                    if rental_shelf_applies:
+                        location_sync_plan = {
+                            "kind": "rental_shelf",
+                            "source_deposit": source_deposit,
+                            "target_deposit": target_deposit,
+                            "source_location": source_location,
+                            "target_location": target_location,
+                        }
+                else:
+                    location_sync_plan = {
+                        "kind": "location_transfer",
+                        "source_deposit": source_deposit,
+                        "target_deposit": target_deposit,
+                        "source_location": source_location,
+                        "target_location": target_location,
+                    }
+
+            confirmed = d.get("confirm_bejerman_location_change") is True or str(
+                d.get("confirm_bejerman_location_change") or ""
+            ).strip().lower() in {"1", "true", "si", "sí"}
+            if location_sync_plan and not confirmed:
+                return Response(
+                    {
+                        "detail": (
+                            "Confirmá el cambio de ubicación: también solicita un traslado de stock en Bejerman."
+                        ),
+                        "confirmation_required": True,
+                        "source_deposit": location_sync_plan["source_deposit"],
+                        "target_deposit": location_sync_plan["target_deposit"],
+                    },
+                    status=400,
+                )
             sets_no_estado.append("ubicacion_id=%s")
             params_no_estado.append(ubicacion_id)
 
@@ -6778,10 +8853,7 @@ class IngresoDetalleView(APIView):
             sets_no_estado.append("faja_garantia = NULLIF(%s,'')")
             params_no_estado.append((d.get("faja_garantia") or "").strip())
         if "numero_interno" in d:
-            val_raw = (d.get("numero_interno") or "").strip()
-            val = val_raw
-            if val and not val.upper().startswith(("MG", "NM", "NV", "CE")):
-                val = "MG " + val
+            val = normalize_mg_input(d.get("numero_interno"))
             try:
                 dev_row = q("SELECT device_id FROM ingresos WHERE id=%s", [ingreso_id], one=True)
                 device_id = dev_row and dev_row.get("device_id")
@@ -6790,15 +8862,12 @@ class IngresoDetalleView(APIView):
             if val and device_id:
                 # Verificar conflicto con otro device por MG normalizado
                 conflict = q(
-                    """
+                    f"""
                     SELECT id
                       FROM devices
                      WHERE id <> %s
-                       AND numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$'
-                       AND UPPER(REGEXP_REPLACE(numero_interno,
-                           '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) =
-                           UPPER(REGEXP_REPLACE(%s,
-                           '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0')))
+                       AND {sql_is_mg_code('numero_interno')}
+                       AND {sql_mg_key('numero_interno')} = {sql_mg_key('%s')}
                      LIMIT 1
                     """,
                     [device_id, val],
@@ -6900,15 +8969,26 @@ class IngresoDetalleView(APIView):
             ns = (d.get("numero_serie") or "").strip()
             needs_warranty_recompute = True
             ns_key = (ns or "").replace(" ", "").replace("-", "").upper()
-            # Reasociar el ingreso al device que ya tenga ese N/S (normalizado)
+            # Reasociar el ingreso al device que ya tenga ese N/S (normalizado) **y el mismo
+            # tipo de equipo**: la serie sola no identifica al equipo desde que el
+            # humidificador entra con la del CPAP. Sin el tipo, corregir la serie del
+            # humidificador lo colgaba del CPAP o daba "ya está asignado a otro equipo".
             if ns_key:
                 row_target = q(
                     """
-                    SELECT id FROM devices
-                     WHERE REPLACE(REPLACE(UPPER(numero_serie),' ','') ,'-','') = %s
+                    SELECT d.id FROM devices d
+                     LEFT JOIN models m ON m.id = d.model_id
+                     WHERE REPLACE(REPLACE(UPPER(d.numero_serie),' ','') ,'-','') = %s
+                       AND LOWER(TRIM(COALESCE(NULLIF(d.tipo_equipo,''), m.tipo_equipo, ''))) = (
+                             SELECT LOWER(TRIM(COALESCE(NULLIF(dd.tipo_equipo,''), mm.tipo_equipo, '')))
+                               FROM ingresos tt
+                               JOIN devices dd ON dd.id = tt.device_id
+                          LEFT JOIN models mm ON mm.id = dd.model_id
+                              WHERE tt.id = %s
+                           )
                      LIMIT 1
                     """,
-                    [ns_key],
+                    [ns_key, ingreso_id],
                     one=True,
                 )
                 if row_target:
@@ -7034,8 +9114,10 @@ class IngresoDetalleView(APIView):
                         exec_void("UPDATE devices SET marca_id=%s WHERE id=%s", [marca_id, device_id])
         if "alquilado" in d:
             new_alquilado = bool(d.get("alquilado"))
-            if alquilado_actual and not new_alquilado and rol != "jefe":
-                raise PermissionDenied("Solo jefe puede destildar alquiler")
+            if alquilado_actual and not new_alquilado and not user_has_permission(
+                request, "action.ingreso.uncheck_rental"
+            ):
+                raise PermissionDenied("No tenés permiso para destildar el alquiler")
             if alquilado_actual and not new_alquilado:
                 alquiler_remito_bloqueante = alquiler_remito_actual or (d.get("alquiler_remito") or "").strip()
                 entregado_bloqueante = bool(estado_actual == "entregado" or fecha_entrega_nueva)
@@ -7058,8 +9140,14 @@ class IngresoDetalleView(APIView):
             sets_no_estado.append("alquiler_a=NULLIF(%s,'')")
             params_no_estado.append((d.get("alquiler_a") or "").strip())
         if "alquiler_remito" in d:
+            alquiler_remito_nuevo = (d.get("alquiler_remito") or "").strip()
             sets_no_estado.append("alquiler_remito=NULLIF(%s,'')")
-            params_no_estado.append((d.get("alquiler_remito") or "").strip())
+            params_no_estado.append(alquiler_remito_nuevo)
+            # El RTA es un remito de salida: mantener ambas proyecciones evita que la
+            # cabecera de la hoja oculte un equipo que ya está con el cliente.
+            if alquiler_remito_nuevo.upper().startswith("RTA"):
+                sets_no_estado.append("remito_salida=COALESCE(NULLIF(remito_salida,''), %s)")
+                params_no_estado.append(alquiler_remito_nuevo)
         if "alquiler_fecha" in d:
             sets_no_estado.append("alquiler_fecha=%s")
             params_no_estado.append(d.get("alquiler_fecha") or None)
@@ -7094,26 +9182,89 @@ class IngresoDetalleView(APIView):
             except Exception:
                 pass
 
+        def _with_location_sync(payload: dict) -> dict:
+            """Adjunta el resultado de la sincronización ya encolada con el cambio."""
+            if location_sync_result:
+                payload["bejerman_location_sync"] = location_sync_result
+            if rental_shelf_requested:
+                payload["rental_shelf"] = {
+                    "applies": bool(rental_shelf_applies),
+                    "stock_queued": bool((location_sync_result or {}).get("queued")),
+                    "stock_error": (location_sync_result or {}).get("error") or "",
+                    "reason": (
+                        ""
+                        if rental_shelf_applies
+                        else "El equipo no es del parque de alquiler: su stock no va a STL."
+                    ),
+                }
+            return payload
+
+        def _enqueue_location_sync() -> None:
+            """Encola dentro de la misma transacción que persiste la ubicación."""
+            nonlocal location_sync_result
+            if not location_sync_plan:
+                return
+            if location_sync_plan["kind"] == "rental_shelf":
+                job = enqueue_stock_transfer_for_ingreso(
+                    ingreso_id,
+                    actor_user_id=sync_actor_id,
+                    source_deposit=location_sync_plan["source_deposit"],
+                    requeue_succeeded=True,
+                )
+            else:
+                job = enqueue_location_transfer_for_ingreso(
+                    ingreso_id,
+                    source_deposit=location_sync_plan["source_deposit"],
+                    target_deposit=location_sync_plan["target_deposit"],
+                    source_location=location_sync_plan["source_location"],
+                    target_location=location_sync_plan["target_location"],
+                    actor_user_id=sync_actor_id,
+                )
+            location_sync_result = {
+                "queued": True,
+                "job_id": job.get("id"),
+                "source_deposit": location_sync_plan["source_deposit"],
+                "target_deposit": location_sync_plan["target_deposit"],
+                "source_location": location_sync_plan["source_location"],
+                "target_location": location_sync_plan["target_location"],
+            }
+
         diag_present = desc_present or trab_present or fecha_present
         promote_from_ingresado = diag_present and estado_actual == "ingresado"
         promote_from_asignado = diag_present and estado_actual == "asignado"
         if promote_from_ingresado:
             if not asignado_a:
                 raise ValidationError("Antes de diagnosticar, asigne un técnico al ingreso")
-            with transaction.atomic():
-                # Auto-setear fecha_servicio solo en la transición ingresado -> diagnosticado
-                # si no vino explícita en el payload y aún está NULL en DB.
-                sets_tmp = list(sets_no_estado)
-                params_tmp = list(params_no_estado)
-                if not fecha_present:
-                    # Establecer solo si actualmente es NULL (COALESCE mantiene existente)
-                    sets_tmp.append("fecha_servicio=COALESCE(fecha_servicio, %s)")
-                    params_tmp.append(timezone.now())
-                    should_sync_preventivo = True
-                if sets_tmp:
-                    params_all = list(params_tmp) + [ingreso_id]
-                    q(f"UPDATE ingresos SET {', '.join(sets_tmp)} WHERE id=%s", params_all)
-                q("UPDATE ingresos SET estado='diagnosticado' WHERE id=%s AND estado='ingresado'", [ingreso_id])
+            try:
+                with transaction.atomic():
+                    # Auto-setear fecha_servicio solo en la transición ingresado -> diagnosticado
+                    # si no vino explícita en el payload y aún está NULL en DB.
+                    sets_tmp = list(sets_no_estado)
+                    params_tmp = list(params_no_estado)
+                    if not fecha_present:
+                        # Establecer solo si actualmente es NULL (COALESCE mantiene existente)
+                        sets_tmp.append("fecha_servicio=COALESCE(fecha_servicio, %s)")
+                        params_tmp.append(timezone.now())
+                        should_sync_preventivo = True
+                    if sets_tmp:
+                        params_all = list(params_tmp) + [ingreso_id]
+                        q(f"UPDATE ingresos SET {', '.join(sets_tmp)} WHERE id=%s", params_all)
+                    q("UPDATE ingresos SET estado='diagnosticado' WHERE id=%s AND estado='ingresado'", [ingreso_id])
+                    _enqueue_location_sync()
+            except Exception as exc:
+                if location_sync_plan:
+                    return Response(
+                        {"detail": f"No se pudo encolar el traslado de ubicación en Bejerman: {exc}"},
+                        status=409,
+                    )
+                raise
+            registrar_ingreso_event(
+                ingreso_id,
+                "diagnosticado",
+                de_estado="ingresado",
+                usuario_id=sync_actor_id,
+                comentario="Diagnóstico cargado desde la hoja de servicio",
+            )
             if should_sync_preventivo:
                 sync_result = sync_plan_from_ingreso_fecha_servicio(ingreso_id, sync_actor_id)
                 if (sync_result or {}).get("status") == "error":
@@ -7121,13 +9272,31 @@ class IngresoDetalleView(APIView):
                         "preventivo sync returned error status after promote_from_ingresado: ingreso_id=%s",
                         ingreso_id,
                     )
-            return Response({"ok": True})
+            return Response(_with_location_sync({"ok": True}))
         if promote_from_asignado:
             sets_no_estado.append("estado='diagnosticado'")
         if not sets_no_estado:
             return Response({"ok": True})
         params_no_estado.append(ingreso_id)
-        q(f"UPDATE ingresos SET {', '.join(sets_no_estado)} WHERE id=%s", params_no_estado)
+        try:
+            with transaction.atomic():
+                q(f"UPDATE ingresos SET {', '.join(sets_no_estado)} WHERE id=%s", params_no_estado)
+                _enqueue_location_sync()
+        except Exception as exc:
+            if location_sync_plan:
+                return Response(
+                    {"detail": f"No se pudo encolar el traslado de ubicación en Bejerman: {exc}"},
+                    status=409,
+                )
+            raise
+        if promote_from_asignado:
+            registrar_ingreso_event(
+                ingreso_id,
+                "diagnosticado",
+                de_estado="asignado",
+                usuario_id=sync_actor_id,
+                comentario="Diagnóstico cargado desde la hoja de servicio",
+            )
         if should_sync_preventivo:
             sync_result = sync_plan_from_ingreso_fecha_servicio(ingreso_id, sync_actor_id)
             if (sync_result or {}).get("status") == "error":
@@ -7135,7 +9304,7 @@ class IngresoDetalleView(APIView):
                     "preventivo sync returned error status after ingreso patch: ingreso_id=%s",
                     ingreso_id,
                 )
-        return Response({"ok": True})
+        return Response(_with_location_sync({"ok": True}))
 
 
 # Nuevo: marcar controlado sin defecto (equipos propios revisados sin falla)
@@ -7156,76 +9325,58 @@ class MarcarControladoSinDefectoView(APIView):
             if _rol(request) in ("tecnico", "jefe_veedor"):
                 raise PermissionDenied("Solo el técnico asignado puede marcar como controlado")
 
+        _prev_estado = _estado_actual_txt(ingreso_id)
         _set_audit_user(request)
-        # Forzar estado y presupuesto_estado
-        exec_void(
-            "UPDATE ingresos SET estado='controlado_sin_defecto', resolucion='no_se_encontro_falla', presupuesto_estado='no_aplica' WHERE id=%s",
-            [ingreso_id],
-        )
+        # El pase automático a 'no_aplica' solo aplica a los equipos propios de MG BIO
+        # (patrimonio de la empresa / alquiler / demo). Para los equipos de clientes, no
+        # se toca el presupuesto: queda en el estado que tenga (ej: 'pendiente') para
+        # permitir cotizar la revisión técnica o definir su cobro manualmente.
+        mg_ctx = _fetch_ingreso_device_mg_context(ingreso_id)
+        es_propio_mg = bool(mg_ctx and mg_ctx.get("es_propietario_mg"))
 
-        auto_moved = False
-        auto_moved_to = None
-        new_ubic_id = None
-        should_enqueue_stl = False
-        should_enqueue_demo_val = False
-        try:
-            info = q(
-                """
-                SELECT COALESCE(d.numero_serie,'') AS numero_serie,
-                       COALESCE(d.numero_interno,'') AS numero_interno,
-                       t.ubicacion_id,
-                       COALESCE(loc.nombre,'') AS ubicacion_nombre
-                  FROM ingresos t
-                  LEFT JOIN devices d ON d.id = t.device_id
-                  LEFT JOIN locations loc ON loc.id = t.ubicacion_id
-                 WHERE t.id=%s
-                """,
-                [ingreso_id],
-                one=True,
-            ) or {}
-            if ingreso_is_internal_equipment(ingreso_id):
-                should_enqueue_stl = True
-                try:
-                    ensure_default_locations()
-                except Exception:
-                    pass
-                target_name = "Estantería de Alquiler"
-                loc_row = q(
-                    "SELECT id, nombre FROM locations WHERE LOWER(nombre)=LOWER(%s) LIMIT 1",
-                    [target_name],
-                    one=True,
-                )
-                if loc_row:
-                    target_id = loc_row.get("id")
-                    cur_id = info.get("ubicacion_id")
-                    if target_id and int(cur_id or 0) != int(target_id):
-                        exec_void("UPDATE ingresos SET ubicacion_id=%s WHERE id=%s", [target_id, ingreso_id])
-                        auto_moved = True
-                        auto_moved_to = loc_row.get("nombre") or target_name
-                        new_ubic_id = target_id
-            elif ingreso_is_demo_return(ingreso_id):
-                should_enqueue_demo_val = True
-        except Exception:
-            pass
-        if should_enqueue_stl:
+        presupuesto_set = []
+        if es_propio_mg:
+            presupuesto_no_aplica = marcar_quote_no_aplica(ingreso_id)
+            if presupuesto_no_aplica:
+                presupuesto_set = ["presupuesto_estado='no_aplica'"]
+
+        sets = sets_con_limpieza_de_cambio(
+            "estado='controlado_sin_defecto'",
+            "resolucion='no_se_encontro_falla'",
+            *presupuesto_set,
+        )
+        exec_void(f"UPDATE ingresos SET {sets} WHERE id=%s", [ingreso_id])
+        if _prev_estado != "controlado_sin_defecto":
+            registrar_ingreso_event(
+                ingreso_id,
+                "controlado_sin_defecto",
+                de_estado=_prev_estado,
+                usuario_id=getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None),
+                comentario="Marcado como controlado sin defecto",
+            )
+
+        # Revisado y sin falla es fin de taller igual que reparado: el equipo propio
+        # vuelve al parque de alquiler.
+        actor_user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
+        shelf = move_ingreso_to_rental_shelf(ingreso_id, actor_user_id=actor_user_id)
+        if not shelf.get("applies"):
             try:
-                user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
-                enqueue_stock_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
-            except Exception:
-                logger.exception("No se pudo encolar transferencia Bejerman STR a STL", extra={"ingreso_id": ingreso_id})
-        if should_enqueue_demo_val:
-            try:
-                user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
-                enqueue_demo_ready_transfer_for_ingreso(ingreso_id, actor_user_id=user_id)
+                if ingreso_is_demo_return(ingreso_id):
+                    enqueue_demo_ready_transfer_for_ingreso(ingreso_id, actor_user_id=actor_user_id)
             except Exception:
                 logger.exception("No se pudo encolar transferencia Bejerman STR a VAL", extra={"ingreso_id": ingreso_id})
 
-        resp = {"ok": True, "estado": "controlado_sin_defecto", "presupuesto_estado": "no_aplica"}
-        if auto_moved:
+        resp = {
+            "ok": True,
+            "estado": "controlado_sin_defecto",
+            "presupuesto_estado": _presupuesto_estado_actual_txt(ingreso_id),
+        }
+        if shelf.get("moved"):
+            location_name = shelf.get("location_name") or RENTAL_SHELF_LOCATION_NAME
             resp["auto_moved"] = True
-            resp["auto_moved_to"] = auto_moved_to
-            resp["ubicacion_id"] = new_ubic_id
-            resp["ubicacion_nombre"] = auto_moved_to
+            resp["auto_moved_to"] = location_name
+            resp["ubicacion_id"] = shelf.get("location_id")
+            resp["ubicacion_nombre"] = location_name
         return Response(resp)
 
 
@@ -7373,22 +9524,23 @@ class QuitarEstadoFinalReparacionView(APIView):
         estado_next, _estado_transition = _estado_previo_a_estado(ingreso_id, estado_cur)
         presupuesto_next = "aprobado" if presupuesto_cur == "no_aplica" and _latest_quote_is_approved(ingreso_id) else presupuesto_actual
         _set_audit_user(request)
+        # Al anular la resolución hay que soltar también el cambio de equipo: si no, la OS
+        # queda arrastrando la serie de un cambio que ya no existe.
+        resolucion_next = resolucion_al_anular_estado_final(presupuesto_next)
         exec_void(
-            """
+            f"""
             UPDATE ingresos
-               SET estado=%s,
-                   resolucion=NULL,
-                   presupuesto_estado=%s
+               SET {sets_con_limpieza_de_cambio('estado=%s', 'resolucion=%s', 'presupuesto_estado=%s')}
              WHERE id=%s
             """,
-            [estado_next, presupuesto_next, ingreso_id],
+            [estado_next, resolucion_next, presupuesto_next, ingreso_id],
         )
         return Response(
             {
                 "ok": True,
                 "estado_anterior": estado_cur,
                 "estado": estado_next,
-                "resolucion": None,
+                "resolucion": resolucion_next,
                 "presupuesto_estado": presupuesto_next,
             }
         )
@@ -7432,12 +9584,50 @@ class MarcarNoSeReparaView(APIView):
                 raise PermissionDenied("Solo el técnico asignado puede marcar como no se repara")
             raise
 
+        _prev_estado = _estado_actual_txt(ingreso_id)
         _set_audit_user(request)
-        exec_void(
-            "UPDATE ingresos SET estado='no_se_repara', resolucion='no_reparado', presupuesto_estado='no_aplica' WHERE id=%s",
-            [ingreso_id],
+        # Igual que en "controlado sin defecto": el 'no_aplica' vive en `quotes` o no
+        # vive. Y si el cliente rechazó un presupuesto, ese 'rechazado' se conserva:
+        # taparlo con 'no_aplica' le hacía tomar a métricas el costo en vez del cobro.
+        presupuesto_no_aplica = marcar_quote_no_aplica(ingreso_id)
+        sets = sets_con_limpieza_de_cambio(
+            "estado='no_se_repara'",
+            "resolucion='no_reparado'",
+            *(["presupuesto_estado='no_aplica'"] if presupuesto_no_aplica else []),
         )
-        return Response({"ok": True, "estado": "no_se_repara", "resolucion": "no_reparado", "presupuesto_estado": "no_aplica"})
+        exec_void(f"UPDATE ingresos SET {sets} WHERE id=%s", [ingreso_id])
+        if _prev_estado != "no_se_repara":
+            registrar_ingreso_event(
+                ingreso_id,
+                "no_se_repara",
+                de_estado=_prev_estado,
+                usuario_id=getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None),
+                comentario="Marcado como no se repara",
+            )
+
+        # El equipo ya no vuelve al banco: sólo falta la orden de salida.
+        try:
+            notify_no_se_repara_for_remito(ingreso_id, request=request)
+        except Exception:
+            logger.exception(
+                "No se pudo avisar que el equipo sale sin reparar",
+                extra={"ingreso_id": ingreso_id},
+            )
+        # Si el aviso venía de un rechazo con la reparación hecha, esto es
+        # justamente lo que se le había pedido al técnico: se cierra solo.
+        try:
+            resolve_presupuesto_rechazado_reparado(ingreso_id)
+        except Exception:
+            logger.exception(
+                "No se pudo cerrar el aviso de deshacer la reparación",
+                extra={"ingreso_id": ingreso_id},
+            )
+        return Response({
+            "ok": True,
+            "estado": "no_se_repara",
+            "resolucion": "no_reparado",
+            "presupuesto_estado": _presupuesto_estado_actual_txt(ingreso_id),
+        })
 
 
 __all__ = [
@@ -7470,4 +9660,3 @@ __all__ = [
     'IngresoHistorialView',
     'CerrarReparacionView',
 ]
-

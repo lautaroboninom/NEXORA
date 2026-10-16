@@ -1,12 +1,12 @@
 import { Link } from "react-router-dom";
 import { useEffect, useState } from "react";
-import { formatDateTime as formatDateTimeHelper } from "../../../lib/ui-helpers";
+import { formatDateOnly, localDateInputValue } from "../../../lib/ui-helpers";
 import { getDerivacionesPorIngreso, postDerivacionDevuelto } from "../../../lib/api";
 import { estadoLabel } from "../../../lib/constants";
 
 export default function DerivacionesTab({ id, canManage = false, setErr, refreshIngreso }) {
   const [derivs, setDerivs] = useState([]);
-  const [fechaDevStr, setFechaDevStr] = useState(() => new Date().toISOString().slice(0,10));
+  const [fechaDevStr, setFechaDevStr] = useState(() => localDateInputValue());
   const [savingDev, setSavingDev] = useState(false);
 
   useEffect(() => {
@@ -21,14 +21,18 @@ export default function DerivacionesTab({ id, canManage = false, setErr, refresh
     })();
   }, [id, setErr]);
 
-  const hayDerivAbierta = Array.isArray(derivs) && derivs.find(d => !d.fecha_entrega);
+  const esDerivacionActiva = (derivacion) => (
+    !derivacion?.fecha_entrega
+    && ["derivado", "en_servicio"].includes(String(derivacion?.estado || "").toLowerCase())
+  );
+  const hayDerivAbierta = Array.isArray(derivs) && derivs.find(esDerivacionActiva);
   return (
     <div className="border rounded p-4"> 
       <div className="flex items-center gap-3 mb-3">
         <h2 className="font-semibold">Derivaciones</h2>
         {canManage && (
           <div className="ml-auto flex items-center gap-2">
-            <Link to={`/ingresos/${id}/derivar`} className="bg-neutral-800 text-white px-3 py-2 rounded">Derivar a externo</Link>
+            <Link to={`/ingresos/${id}/derivar`} className="bg-neutral-800 text-white px-3 py-2 rounded">Derivar</Link>
             {hayDerivAbierta && (
             <>
               <input
@@ -43,7 +47,7 @@ export default function DerivacionesTab({ id, canManage = false, setErr, refresh
                 disabled={savingDev}
                 onClick={async () => {
                   try {
-                    const abierta = derivs.find(d => !d.fecha_entrega);
+                    const abierta = derivs.find(esDerivacionActiva);
                     if (!abierta) return;
                     setSavingDev(true);
                     await postDerivacionDevuelto(id, abierta.id, { fecha_entrega: fechaDevStr || null });
@@ -84,8 +88,8 @@ export default function DerivacionesTab({ id, canManage = false, setErr, refresh
               <tr key={d.id} className="border-t">
                 <td className="p-2">{d.proveedor || "-"}</td>
                 <td className="p-2">{d.remit_deriv || "-"}</td>
-                <td className="p-2 whitespace-nowrap">{d.fecha_deriv ? formatDateTimeHelper(d.fecha_deriv) : "-"}</td>
-                <td className="p-2 whitespace-nowrap">{d.fecha_entrega ? formatDateTimeHelper(d.fecha_entrega) : "-"}</td>
+                <td className="p-2 whitespace-nowrap">{d.fecha_deriv ? formatDateOnly(d.fecha_deriv) : "-"}</td>
+                <td className="p-2 whitespace-nowrap">{d.fecha_entrega ? formatDateOnly(d.fecha_entrega) : "-"}</td>
                 <td className="p-2">{estadoLabel(d.estado) || "-"}</td>
                 <td className="p-2">{d.comentarios || "-"}</td>
               </tr>

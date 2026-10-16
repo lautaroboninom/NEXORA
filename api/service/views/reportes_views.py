@@ -1,22 +1,53 @@
+import json
+import logging
+
 from django.http import HttpResponse
 from rest_framework import permissions
 from django.db import transaction
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .helpers import _set_audit_user, exec_void, q, require_roles
+from .helpers import _set_audit_user, exec_void, mg_estado_select_sql, q, require_roles
+from ..release_gate import (
+    ESTADOS_SALIDA_YA_EMITIDA,
+    ingreso_requiere_presupuesto,
+    motivo_del_bloqueo,
+    presupuesto_bloquea_salida,
+)
 from ..rejected_budget import get_rejected_quote_summary, get_stored_rejected_budget_fields, has_rejected_budget_charge_schema
 from ..bejerman_sync import (
     enqueue_client_ready_transfer_for_ingreso,
     enqueue_demo_ready_transfer_for_ingreso,
     enqueue_stock_transfer_for_ingreso,
     ingreso_is_demo_return,
-    ingreso_is_internal_equipment,
+    ingreso_targets_rental_stock,
 )
 from ..delivery_orders import ensure_service_release_order_for_ingreso
+from ..derivations import active_derivation_block_payload, get_active_derivation
 from ..pdf import render_remito_salida_pdf, render_remito_derivacion_pdf
 from ..notifications import notify_ingreso_liberado
+from ..repair_ready_notifications import resolve_remito_pending_notifications
 from ..service_order_billing import notify_service_order_ready_to_bill
+
+logger = logging.getLogger(__name__)
+
+# Nombres de los headers con los que el lote informa qué salió y qué no.
+_HEADER_EMITIDOS = "X-Nexora-Remitos-Emitidos"
+_HEADER_FALLIDOS = "X-Nexora-Remitos-Fallidos"
+
+# `ESTADOS_SALIDA_YA_EMITIDA`, `presupuesto_bloquea_salida` e `ingreso_requiere_presupuesto`
+# se importan de `service/release_gate.py`: es el mismo módulo que leen las colas, para que
+# lo que la lista muestra y lo que esta view acepta no puedan separarse.
+
+
+def _response_detail(response) -> str:
+    try:
+        data = getattr(response, "data", None)
+        if isinstance(data, dict):
+            return str(data.get("detail") or "")
+    except Exception:
+        pass
+    return ""
 
 
 def _parse_ingreso_ids(raw_ids: str, *, max_ids: int = 100) -> list[int]:
@@ -68,17 +99,41 @@ def _merge_pdf_documents(documents: list[bytes]) -> bytes:
 class RemitoSalidaPdfView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @transaction.atomic
     def get(self, request, ingreso_id: int):
         require_roles(request, ["jefe", "admin", "recepcion","jefe_veedor"])
         _set_audit_user(request)
 
-        cur_row = q("SELECT resolucion, estado FROM ingresos WHERE id=%s", [ingreso_id], one=True)
+        # El equipo entra en la consulta -y no sólo el ingreso- porque para saber si esta
+        # OS necesita presupuesto hay que saber de quién es el equipo: un MG del parque
+        # propio se repara sin presupuestarle nada a nadie.
+        cur_row = q(
+            f"""
+            SELECT i.resolucion,
+                   i.estado,
+                   COALESCE(i.presupuesto_estado::text, '') AS presupuesto_estado,
+                   COALESCE(i.garantia_fabrica, FALSE) AS garantia_fabrica,
+                   COALESCE(i.garantia_reparacion, FALSE) AS garantia_reparacion,
+                   COALESCE(i.motivo::text, '') AS motivo,
+                   COALESCE(d.numero_interno, '') AS numero_interno,
+                   {mg_estado_select_sql('d')}
+                   i.id AS ingreso_id
+              FROM ingresos i
+              JOIN devices d ON d.id = i.device_id
+             WHERE i.id=%s
+               FOR UPDATE OF i
+            """,
+            [ingreso_id],
+            one=True,
+        )
         if not cur_row:
             return Response(status=404)
         estado_actual = (cur_row["estado"] or "").lower()
         reprint_requested = str(request.query_params.get("reprint") or "").strip().lower() in {"1", "true", "yes"}
         if reprint_requested:
-            if estado_actual not in {"liberado", "entregado", "alquilado", "baja", "vendido_entregado"}:
+            # `vendido_pendiente_entrega` va acá igual que en el resto del método (ver los
+            # cortes de más abajo): la orden ya se emitió, así que reimprimirla es válido.
+            if estado_actual not in ESTADOS_SALIDA_YA_EMITIDA:
                 return Response(
                     {"detail": "La orden de salida solo puede reimprimirse después de haber sido emitida."},
                     status=409,
@@ -88,7 +143,37 @@ class RemitoSalidaPdfView(APIView):
             resp["Content-Disposition"] = f'inline; filename="{fname}"'
             return resp
 
+        derivacion_activa = get_active_derivation(ingreso_id)
+        if derivacion_activa:
+            return Response(active_derivation_block_payload(derivacion_activa), status=409)
+
+        # Este es el único punto por el que pasan todas las liberaciones -el lote delega
+        # en esta misma vista-, así que el corte del presupuesto sin aprobar va acá y no
+        # en cada cola.
+        if presupuesto_bloquea_salida(
+            estado_actual,
+            cur_row.get("presupuesto_estado"),
+            requiere_presupuesto=ingreso_requiere_presupuesto(cur_row),
+        ):
+            return Response(
+                {
+                    "detail": motivo_del_bloqueo(cur_row.get("presupuesto_estado")),
+                    "code": "presupuesto_sin_aprobar",
+                },
+                status=409,
+            )
+
         es_venta_pendiente = estado_actual == "vendido_pendiente_entrega"
+        # Cambio de equipo: bajo esta OS no sale nada para el cliente. El equipo que trajo
+        # queda en SEPID (parte de pago) y el que se lleva sale por su propia orden de
+        # entrega, con remito RT y factura. Por eso no se mueve el stock al cliente ni se
+        # emite el RSS: antes se hacían las dos cosas con la serie del equipo equivocado.
+        # No alcanza con mirar `resolucion`: la parte de pago sin permuta sobrevive a que
+        # el técnico marque 'reparado' (al equipo tomado se lo repara igual), y si el corte
+        # se perdiera esta OS emitiría un RSS por un equipo que ya es nuestro.
+        from .ingresos_views import ingreso_tiene_cambio_de_equipo
+
+        es_cambio_de_equipo = ingreso_tiene_cambio_de_equipo(ingreso_id)
         resolution_by_state = {
             "reparado": "reparado",
             "controlado_sin_defecto": "no_se_encontro_falla",
@@ -159,11 +244,16 @@ class RemitoSalidaPdfView(APIView):
             # No bloquear la impresión del remito si falla la auditoría de eventos
             pass
 
-        if estado_actual not in ("entregado", "baja", "vendido_pendiente_entrega", "vendido_entregado"):
+        if not es_cambio_de_equipo and estado_actual not in (
+            "entregado",
+            "baja",
+            "vendido_pendiente_entrega",
+            "vendido_entregado",
+        ):
             try:
                 with transaction.atomic():
                     uid = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
-                    if ingreso_is_internal_equipment(ingreso_id):
+                    if ingreso_targets_rental_stock(ingreso_id):
                         enqueue_stock_transfer_for_ingreso(ingreso_id, actor_user_id=uid)
                     elif ingreso_is_demo_return(ingreso_id):
                         enqueue_demo_ready_transfer_for_ingreso(ingreso_id, actor_user_id=uid)
@@ -176,10 +266,24 @@ class RemitoSalidaPdfView(APIView):
             if not es_venta_pendiente:
                 notify_ingreso_liberado(ingreso_id)
         except Exception:
-            pass
+            logger.exception(
+                "No se pudo crear la notificación de equipo liberado",
+                extra={"ingreso_id": ingreso_id},
+            )
+
+        # La salida ya está impresa: los avisos de "falta imprimir el remito" de
+        # esta OS dejan de ser pendientes y no tienen que seguir ocupando la
+        # campana.
+        try:
+            resolve_remito_pending_notifications(ingreso_id)
+        except Exception:
+            logger.exception(
+                "No se pudieron cerrar los avisos pendientes de orden de salida",
+                extra={"ingreso_id": ingreso_id},
+            )
 
         try:
-            if not es_venta_pendiente:
+            if not es_venta_pendiente and not es_cambio_de_equipo:
                 with transaction.atomic():
                     ensure_service_release_order_for_ingreso(ingreso_id, getattr(getattr(request, "user", None), "id", None))
         except Exception:
@@ -193,7 +297,10 @@ class RemitoSalidaPdfView(APIView):
                     actor_name=getattr(getattr(request, "user", None), "nombre", ""),
                 )
         except Exception:
-            pass
+            logger.exception(
+                "No se pudo avisar que la OS quedó lista para facturar",
+                extra={"ingreso_id": ingreso_id},
+            )
 
         pdf_bytes, fname = render_remito_salida_pdf(ingreso_id, printed_by=getattr(request.user, "nombre", ""))
         resp = HttpResponse(pdf_bytes, content_type="application/pdf")
@@ -211,26 +318,75 @@ class RemitosSalidaBulkPdfView(APIView):
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=400)
 
+        # Prevalidar el lote completo antes de liberar la primera OS. Si la
+        # derivada apareciera más adelante en el lote, la ejecución secuencial
+        # anterior ya habría mutado las OS previas y el 409 llegaría tarde.
+        derivaciones_activas = []
+        for ingreso_id in ingreso_ids:
+            derivacion = get_active_derivation(ingreso_id)
+            if derivacion:
+                derivaciones_activas.append((ingreso_id, derivacion))
+        if derivaciones_activas:
+            ingreso_id, derivacion = derivaciones_activas[0]
+            payload = active_derivation_block_payload(derivacion)
+            payload.update(
+                {
+                    "ingreso_id": ingreso_id,
+                    "ingresos_derivados": [item[0] for item in derivaciones_activas],
+                }
+            )
+            return Response(payload, status=409)
+
+        # Con skip_errors la OS que falla se saltea en vez de cortar el lote. Sin
+        # el flag el comportamiento es el de siempre (fail-fast), porque liberar
+        # ya no tiene vuelta atrás: cortar dejaba liberadas las anteriores y sin
+        # PDF, y quien pedía el lote no se enteraba de cuáles habían salido.
+        skip_errors = str(request.GET.get("skip_errors") or "").strip().lower() in {"1", "true", "yes"}
+
         documents = []
+        emitidos: list[int] = []
+        fallidos: list[dict] = []
         single_view = RemitoSalidaPdfView()
         for ingreso_id in ingreso_ids:
             response = single_view.get(request, ingreso_id)
-            if getattr(response, "status_code", 500) != 200:
-                detail = ""
-                try:
-                    detail = response.data.get("detail") if isinstance(response.data, dict) else ""
-                except Exception:
-                    detail = ""
-                suffix = f": {detail}" if detail else ""
-                return Response(
-                    {"detail": f"No se pudo generar el remito de salida de OS {ingreso_id}{suffix}"},
-                    status=getattr(response, "status_code", 400),
+            status_code = getattr(response, "status_code", 500)
+            if status_code != 200:
+                detail = _response_detail(response)
+                if not skip_errors:
+                    suffix = f": {detail}" if detail else ""
+                    return Response(
+                        {"detail": f"No se pudo generar el remito de salida de OS {ingreso_id}{suffix}"},
+                        status=status_code,
+                    )
+                fallidos.append(
+                    {
+                        "id": ingreso_id,
+                        "status": status_code,
+                        "detail": detail or f"No se pudo generar el remito de salida de OS {ingreso_id}",
+                    }
                 )
+                continue
             documents.append(response.content)
+            emitidos.append(ingreso_id)
+
+        if not documents:
+            return Response(
+                {
+                    "detail": "No se pudo generar ninguna orden de salida.",
+                    "fallidos": fallidos,
+                },
+                status=409,
+            )
 
         merged_pdf = _merge_pdf_documents(documents)
         resp = HttpResponse(merged_pdf, content_type="application/pdf")
-        resp["Content-Disposition"] = f'inline; filename="Remitos_salida_{len(ingreso_ids)}_OS.pdf"'
+        resp["Content-Disposition"] = f'inline; filename="Remitos_salida_{len(emitidos)}_OS.pdf"'
+        if skip_errors:
+            # ensure_ascii deja el JSON en ASCII puro: los headers HTTP no
+            # toleran los acentos que traen los mensajes de error en castellano.
+            resp[_HEADER_EMITIDOS] = ",".join(str(value) for value in emitidos)
+            resp[_HEADER_FALLIDOS] = json.dumps(fallidos, ensure_ascii=True)
+            resp["Access-Control-Expose-Headers"] = f"{_HEADER_EMITIDOS}, {_HEADER_FALLIDOS}"
         return resp
 
 
@@ -247,7 +403,7 @@ class RemitoDerivacionPdfView(APIView):
             one=True,
         )
         if not row:
-            return Response({"detail": "Derivacion no encontrada"}, status=404)
+            return Response({"detail": "Derivación no encontrada"}, status=404)
 
         pdf_bytes, fname = render_remito_derivacion_pdf(ingreso_id, deriv_id, printed_by=getattr(request.user, "nombre", ""))
         resp = HttpResponse(pdf_bytes, content_type="application/pdf")

@@ -12,6 +12,7 @@ from .helpers import (
     _set_audit_user,
     require_roles,
 )
+from ..constants import bejerman_deposit_for_location, location_display_name
 from .tipo_equipo_utils import (
     clean_tipo_equipo,
     preferred_row,
@@ -206,7 +207,13 @@ class CatalogoUbicacionesView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request):
         ensure_default_locations()
-        return Response(q("SELECT id, nombre FROM locations ORDER BY id"))
+        rows = q("SELECT id, nombre FROM locations ORDER BY id") or []
+        for row in rows:
+            deposit = bejerman_deposit_for_location(row.get("nombre"))
+            row["label"] = location_display_name(row.get("nombre"))
+            row["bejerman_deposit"] = deposit
+            row["syncs_bejerman"] = bool(deposit)
+        return Response(rows)
 
 
 class ModeloVarianteView(APIView):
@@ -234,7 +241,7 @@ class ModeloTecnicoView(APIView):
         _set_audit_user(request)
         tecnico_id = request.data.get("tecnico_id")
         if tecnico_id:
-            ok = q("SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe')",
+            ok = q("SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe','jefe_suplente')",
                 [tecnico_id], one=True)
             if not ok:
                 raise ValidationError("Técnico inválido")
@@ -249,7 +256,7 @@ class MarcaTecnicoView(APIView):
         _set_audit_user(request)
         tecnico_id = request.data.get("tecnico_id")
         if tecnico_id:
-            ok = q("SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe')",
+            ok = q("SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe','jefe_suplente')",
                 [tecnico_id], one=True)
             if not ok:
                 raise ValidationError("Técnico inválido")
@@ -316,7 +323,7 @@ class ModelosPorMarcaView(APIView):
         variante = (d.get("variante") or "").strip() or None
         if tecnico_id:
             ok = q(
-                "SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe')",
+                "SELECT id FROM users WHERE id=%s AND activo=true AND rol IN ('tecnico','jefe','jefe_suplente')",
                 [tecnico_id],
                 one=True,
             )

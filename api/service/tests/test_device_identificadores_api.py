@@ -97,8 +97,8 @@ class DeviceIdentificadoresApiTest(TestCase):
         super().setUpClass()
 
     @classmethod
-    def _last_id(cls, cur):
-        cur.execute("SELECT LASTVAL()")
+    def _last_id(cls, cur, table):
+        cur.execute("SELECT currval(pg_get_serial_sequence(%s, 'id'))", [table])
         return int(cur.fetchone()[0])
 
     @classmethod
@@ -125,33 +125,33 @@ class DeviceIdentificadoresApiTest(TestCase):
                 "INSERT INTO customers(cod_empresa, razon_social, telefono) VALUES (%s,%s,%s)",
                 ["CLI001", "Clinica Uno", "123"],
             )
-            cls.customer_1_id = cls._last_id(cur)
+            cls.customer_1_id = cls._last_id(cur, "customers")
             cur.execute(
                 "INSERT INTO customers(cod_empresa, razon_social, telefono) VALUES (%s,%s,%s)",
                 ["CLI002", "Clinica Dos", "456"],
             )
-            cls.customer_2_id = cls._last_id(cur)
+            cls.customer_2_id = cls._last_id(cur, "customers")
 
             cur.execute("INSERT INTO marcas(nombre) VALUES (%s)", ["Marca A"])
-            cls.marca_1_id = cls._last_id(cur)
+            cls.marca_1_id = cls._last_id(cur, "marcas")
             cur.execute("INSERT INTO marcas(nombre) VALUES (%s)", ["Marca B"])
-            cls.marca_2_id = cls._last_id(cur)
+            cls.marca_2_id = cls._last_id(cur, "marcas")
 
             cur.execute(
                 "INSERT INTO models(marca_id, nombre, tipo_equipo) VALUES (%s,%s,%s)",
                 [cls.marca_1_id, "Modelo A1", "Monitor"],
             )
-            cls.model_1_id = cls._last_id(cur)
+            cls.model_1_id = cls._last_id(cur, "models")
             cur.execute(
                 "INSERT INTO models(marca_id, nombre, tipo_equipo) VALUES (%s,%s,%s)",
                 [cls.marca_2_id, "Modelo B1", "Desfibrilador"],
             )
-            cls.model_2_id = cls._last_id(cur)
+            cls.model_2_id = cls._last_id(cur, "models")
 
             cur.execute("INSERT INTO locations(nombre) VALUES (%s)", ["Taller"])
-            cls.loc_1_id = cls._last_id(cur)
+            cls.loc_1_id = cls._last_id(cur, "locations")
             cur.execute("INSERT INTO locations(nombre) VALUES (%s)", ["Depósito"])
-            cls.loc_2_id = cls._last_id(cur)
+            cls.loc_2_id = cls._last_id(cur, "locations")
 
             cur.execute(
                 """
@@ -171,7 +171,7 @@ class DeviceIdentificadoresApiTest(TestCase):
                     cls.loc_1_id,
                 ],
             )
-            cls.device_1_id = cls._last_id(cur)
+            cls.device_1_id = cls._last_id(cur, "devices")
 
             cur.execute(
                 """
@@ -191,7 +191,7 @@ class DeviceIdentificadoresApiTest(TestCase):
                     cls.loc_1_id,
                 ],
             )
-            cls.device_2_id = cls._last_id(cur)
+            cls.device_2_id = cls._last_id(cur, "devices")
 
     def setUp(self):
         super().setUp()
@@ -293,3 +293,50 @@ class DeviceIdentificadoresApiTest(TestCase):
         )
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(resp.data.get("conflict_type"), "MG_DUPLICATE")
+
+    def test_patch_permite_misma_serie_si_cambia_el_tipo(self):
+        # El calentador humidificador no trae serie propia: entra con la del CPAP con el que
+        # vino. Compartir la serie con otro equipo es legítimo mientras el tipo sea distinto.
+        resp = self.client.patch(
+            self._url(self.device_1_id),
+            {"numero_serie": "NS-DUP-2", "tipo_equipo": "Calentador humidificador"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT COALESCE(numero_serie,''), COALESCE(tipo_equipo,'') FROM devices WHERE id=%s",
+                [self.device_1_id],
+            )
+            numero_serie, tipo_equipo = cur.fetchone()
+        self.assertEqual(numero_serie, "NS-DUP-2")
+        self.assertEqual(tipo_equipo, "Calentador humidificador")
+
+    def test_patch_detecta_choque_al_mover_solo_el_tipo(self):
+        # Mover un equipo al tipo que ya ocupa otro con la misma serie sí choca, aunque la
+        # serie no se toque: es el par (serie, tipo) el que tiene que ser único.
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO devices(customer_id, marca_id, model_id, numero_serie, tipo_equipo, ubicacion_id)
+                VALUES (%s,%s,%s,%s,%s,%s)
+                """,
+                [
+                    self.customer_1_id,
+                    self.marca_1_id,
+                    self.model_1_id,
+                    "NS-BASE-1",
+                    "Calentador humidificador",
+                    self.loc_1_id,
+                ],
+            )
+            humidificador_id = self._last_id(cur, "devices")
+
+        resp = self.client.patch(
+            self._url(humidificador_id),
+            {"tipo_equipo": "Monitor"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.data.get("conflict_type"), "NS_DUPLICATE")
+        self.assertEqual(int(resp.data.get("conflict_device_id") or 0), self.device_1_id)

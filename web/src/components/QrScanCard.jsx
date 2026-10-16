@@ -7,17 +7,20 @@ import {
   postEntregarIngreso,
   postIngresoRisEmitir,
 } from "../lib/api";
-import { isPendingPdfError, openPdfBlob } from "../lib/pdf";
+import { isPendingPdfError, openPdfBlob, PDF_REPRINT_STEPS, PDF_WAIT_STEPS } from "../lib/pdf";
 import {
   isRisGenerated,
   isRisRegistered,
+  openReservedRisPrintablePdf,
   openRisPrintablePdf,
+  reserveRisPrintWindow,
   risRemitoFrom,
   waitForRisPdfBlob,
 } from "../lib/ris-print";
 import { useAuth } from "../context/AuthContext";
 import { can, PERMISSION_CODES } from "../lib/permissions";
-import { formatOS } from "../lib/ui-helpers";
+import { deviceCustomerTitle, formatOS } from "../lib/ui-helpers";
+import { getDeviceSwapState, swapConfirmMatches } from "../lib/device-swap.js";
 import DeviceIdentifier from "./DeviceIdentifier.jsx";
 import RisProgressModal, {
   waitForRisProgressMinimum,
@@ -247,7 +250,10 @@ export default function QrScanCard({
     };
   }, []);
 
-  const lookupCode = async (value) => {
+  // `deviceId` fija cuál de los equipos que responden al código se quiere, para cuando el
+  // operador ya eligió: un mismo número de serie puede traer dos equipos distintos, porque el
+  // calentador humidificador no tiene serie propia y entra con la del CPAP.
+  const lookupCode = async (value, { deviceId = "" } = {}) => {
     const trimmed = (value || "").trim();
     if (!trimmed || loading) return;
     setLoading(true);
@@ -257,7 +263,7 @@ export default function QrScanCard({
     setDeliverOk("");
     setActionOk("");
     try {
-      const res = await lookupScan(trimmed);
+      const res = await lookupScan(trimmed, deviceId ? { device_id: deviceId } : {});
       setResult(res);
       setEntrega(emptyEntrega);
     } catch (e2) {
@@ -413,11 +419,23 @@ export default function QrScanCard({
   const ingreso = result?.ingreso || null;
   const device = result?.device || null;
   const flags = result?.flags || {};
+  // Los equipos que responden a ese mismo código. Con uno solo no hay nada que preguntar.
+  const deviceCandidates = Array.isArray(result?.device_candidates) ? result.device_candidates : [];
   const estado = String(ingreso?.estado || "").toLowerCase();
   const ingresoEnCurso = Boolean(ingreso?.ingreso_en_curso);
   const isLiberado = estado === "liberado" || estado === "vendido_pendiente_entrega";
   const isEntregado = estado === "entregado" || estado === "vendido_entregado";
-  const requiereSerial = String(ingreso?.resolucion || "").toLowerCase() === "cambio";
+  const swapState = getDeviceSwapState(ingreso || {}, { canSwap: true });
+  // Qué equipo hay que entregar de verdad. Antes el mostrador tipeaba una serie a ciegas
+  // y sólo se enteraba del error cuando el backend devolvía 409.
+  const swapEsperado = swapState.deliveredLabel;
+  // Bajo un cambio no se emite RSS. No alcanza con `resolucion`: una parte de pago
+  // sobrevive a que el técnico marque 'reparado', igual que en el backend.
+  const requiereSerial =
+    swapState.hasSwap || String(ingreso?.resolucion || "").toLowerCase() === "cambio";
+  // En una parte de pago no sale ningún equipo: no hay serie que verificar, y pedirla igual
+  // dejaba la OS sin poder entregarse desde el mostrador. Mismo criterio que PrincipalTab.
+  const verificaSerial = requiereSerial && Boolean(swapEsperado);
   const hoyLabel = new Date().toLocaleDateString("es-AR");
   const canRegisterDelivery = !!ingreso?.id && isLiberado && !isEntregado && canEditDelivery;
   const canPrintIngreso = !!ingreso?.id && canPrintBarcode;
@@ -474,8 +492,12 @@ export default function QrScanCard({
       setDeliverErr("Persona que retira requerida.");
       return;
     }
-    if (requiereSerial && !serialConfirm) {
+    if (verificaSerial && !serialConfirm) {
       setDeliverErr("Serie requerida para cambio.");
+      return;
+    }
+    if (verificaSerial && !swapConfirmMatches(serialConfirm, swapEsperado)) {
+      setDeliverErr(`La serie no coincide con el equipo del cambio (${swapEsperado}).`);
       return;
     }
     setSaving(true);
@@ -486,9 +508,10 @@ export default function QrScanCard({
       await postEntregarIngreso(ingreso.id, {
         remito_salida: remito,
         retira_persona: retira,
-        ...(requiereSerial ? { serial_confirm: serialConfirm } : {}),
+        ...(verificaSerial ? { serial_confirm: serialConfirm } : {}),
       });
-      setDeliverOk("Entrega registrada con RSS.");
+      // En un cambio no se emite RSS: el equipo que sale va por su propia orden de venta.
+      setDeliverOk(requiereSerial ? "Entrega registrada." : "Entrega registrada con RSS.");
       onDelivered?.();
       setResult((prev) => {
         if (!prev || !prev.ingreso) return prev;
@@ -521,12 +544,25 @@ export default function QrScanCard({
       setActionOk(remito ? `Remito ${remito} registrado en Bejerman.` : "Remito registrado en Bejerman.");
       return;
     }
+    const yaEmitido = isRisGenerated(ingreso);
+    const reservedPrintWindow = reserveRisPrintWindow({
+      title: "Remito - NEXORA",
+      heading: yaEmitido ? "Reimprimiendo el remito" : "Emitiendo el remito",
+      message: yaEmitido ? "Buscando el PDF del remito" : "Emitiendo el remito en Bejerman",
+      detail: "Esta pestaña abre la impresión del remito cuando el PDF esté listo.",
+      steps: yaEmitido ? PDF_REPRINT_STEPS : PDF_WAIT_STEPS,
+    });
+    const avisar = (status, patch = {}) => {
+      setRisProgressStatus(status);
+      reservedPrintWindow.update({ status, ...patch });
+    };
+    let printWindowUsed = false;
     const progressStartedAt = Date.now();
     setRisBusy(true);
-    setRisProgressStatus(isRisGenerated(ingreso) ? "Buscando PDF del Remito..." : "Emitiendo Remito en Bejerman...");
+    setRisProgressStatus(yaEmitido ? "Buscando PDF del Remito..." : "Emitiendo Remito en Bejerman...");
     try {
       await waitForRisProgressPaint();
-      const risSource = isRisGenerated(ingreso) ? ingreso : await postIngresoRisEmitir(ingreso.id);
+      const risSource = yaEmitido ? ingreso : await postIngresoRisEmitir(ingreso.id);
       const remito = risRemitoFrom(risSource);
       if (isRisRegistered(risSource)) {
         setActionOk(remito ? `Remito ${remito} registrado en Bejerman.` : "Remito registrado en Bejerman.");
@@ -536,12 +572,15 @@ export default function QrScanCard({
       const controller = new AbortController();
       risWaitAbortRef.current = controller;
       setRisWait({ startedAt: Date.now(), remito: remito || "" });
+      reservedPrintWindow.update({ step: "pdf", documentLabel: remito ? `Remito ${remito}` : "" });
       const blob = await waitForRisPdfBlob(ingreso.id, risSource, {
         signal: controller.signal,
+        reservedWindow: reservedPrintWindow,
         onProgress: (progress) => setRisProgressStatus(progress?.status || "Preparando PDF del Remito..."),
       });
-      setRisProgressStatus("Abriendo impresión...");
-      const opened = openRisPrintablePdf(blob, risSource).opened;
+      avisar("Abriendo impresión...", { step: "print", state: "ready" });
+      const opened = openReservedRisPrintablePdf(reservedPrintWindow, blob, risSource).opened;
+      printWindowUsed = opened;
       if (opened) {
         setActionOk(remito ? `Remito ${remito} listo para imprimir.` : "Remito listo para imprimir.");
       } else {
@@ -556,6 +595,7 @@ export default function QrScanCard({
         setErr(e2?.message || "No se pudo emitir o reimprimir el Remito.");
       }
     } finally {
+      if (!printWindowUsed) reservedPrintWindow.close();
       risWaitAbortRef.current = null;
       setRisWait({ startedAt: 0, remito: "" });
       await waitForRisProgressMinimum(progressStartedAt);
@@ -770,6 +810,39 @@ export default function QrScanCard({
 
             {!loading && result && (
               <div className="mt-4 space-y-4">
+                {deviceCandidates.length > 1 && (
+                  <div className="rounded border border-amber-300 bg-amber-50 p-3">
+                    <div className="font-semibold text-amber-900">Hay más de un equipo con ese número</div>
+                    <p className="mt-1 text-sm text-amber-800">
+                      Suele pasar con los accesorios que no traen serie propia y se cargan con la del
+                      equipo principal (el humidificador con la del CPAP). Abajo está el primero;
+                      elegí cuál escaneaste.
+                    </p>
+                    <div className="mt-2 flex flex-col gap-2">
+                      {deviceCandidates.map((candidate) => (
+                        <button
+                          key={candidate.id}
+                          type="button"
+                          className={`rounded border p-2 text-left text-sm hover:border-amber-500 hover:bg-amber-100 ${
+                            candidate.selected ? "border-amber-500 bg-white" : "border-amber-200 bg-white"
+                          }`}
+                          onClick={() => lookupCode(result?.raw || code, { deviceId: candidate.id })}
+                        >
+                          <div className="font-semibold text-gray-900">
+                            {[candidate.tipo_equipo, candidate.marca, candidate.modelo, candidate.variante]
+                              .filter(Boolean)
+                              .join(" - ") || "Equipo sin descripción"}
+                            {candidate.selected ? " (mostrando)" : ""}
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-600">
+                            {candidate.numero_interno && <span>Interno: {candidate.numero_interno}</span>}
+                            {candidate.customer_nombre && <span>Cliente: {candidate.customer_nombre}</span>}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {shouldShowIngresoCard && (
                   <div className={ingresoEnCurso ? "rounded border border-amber-300 bg-amber-50 p-3" : "rounded border p-3"}>
                     <div className="mb-2">
@@ -786,7 +859,9 @@ export default function QrScanCard({
                       <div>OS: {formatOS(ingreso)}</div>
                       <div>Estado: {estadoLabel(ingreso.estado)}</div>
                       <div>Fecha de ingreso: {formatFecha(ingreso.fecha_ingreso)}</div>
-                      <div>Cliente: {safeText(ingreso.razon_social)}</div>
+                      {/* El dueño real: detrás de 'Particular' o 'MG BIO' el mostrador no
+                          veía de quién era el equipo que está entregando. */}
+                      <div>Cliente: {safeText(deviceCustomerTitle(ingreso))}</div>
                       <div>Equipo: {safeText(ingreso.marca)} {safeText(ingreso.modelo)}</div>
                       <div>Serie: <DeviceIdentifier row={ingreso} /></div>
                       <div>Tipo: {safeText(ingreso.tipo_equipo)}</div>
@@ -880,7 +955,7 @@ export default function QrScanCard({
                               onKeyDown={(e) => {
                                 if (e.key === "Enter") {
                                   e.preventDefault();
-                                  if (requiereSerial) {
+                                  if (verificaSerial) {
                                     serialConfirmInputRef.current?.focus();
                                     serialConfirmInputRef.current?.select();
                                   } else {
@@ -890,9 +965,14 @@ export default function QrScanCard({
                               }}
                             />
                           </label>
-                          {requiereSerial && (
+                          {verificaSerial && (
                             <label className="block md:col-span-2">
-                              <div className="text-sm text-gray-700 mb-1">Serie confirmación (cambio)</div>
+                              <div className="text-sm text-gray-700 mb-1">
+                                Serie confirmación (cambio)
+                                <span className="ml-1 font-medium text-gray-900">
+                                  - se entrega {swapEsperado}
+                                </span>
+                              </div>
                               <input
                                 ref={serialConfirmInputRef}
                                 className="border rounded p-2 w-full"

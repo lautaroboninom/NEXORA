@@ -78,15 +78,179 @@ def _exit_order_date_context(head: dict) -> tuple[str, str]:
     return label, date_value
 
 
-def _exit_order_observations(head: dict) -> str:
-    sections = []
+def _exit_order_observation_blocks(head: dict) -> list[dict]:
+    """Secciones de Observaciones, cada una con su título."""
+    blocks = []
     description = str(head.get("descripcion_problema") or "").strip()
     work_done = str(head.get("trabajos_realizados") or "").strip()
     if description:
-        sections.append(f"Descripción del problema:\n{description}")
+        blocks.append({"title": "Descripción del problema:", "body": description})
     if work_done:
-        sections.append(f"Trabajos realizados:\n{work_done}")
+        blocks.append({"title": "Trabajos realizados:", "body": work_done})
+    return blocks
+
+
+def _exit_order_observations(head: dict) -> str:
+    sections = [
+        f"{block['title']}\n{block['body']}"
+        for block in _exit_order_observation_blocks(head)
+    ]
     return "\n\n".join(sections) or "-"
+
+
+# --- Observaciones de la orden de salida ---------------------------------
+# La caja tiene alto fijo y el texto largo libre, así que antes se cortaba en
+# seco a los ~9 renglones: entraba el diagnóstico y los trabajos realizados se
+# perdían. Las medidas son las que ya usaba `paragraph_in_box`.
+OBS_PAD_X = 1.8 * mm
+OBS_PAD_TOP = 3.0 * mm
+OBS_PAD_BOTTOM = 2.0 * mm
+OBS_COL_GAP = 5.0 * mm
+OBS_MIN_FONT = 5.6
+OBS_FONT_STEP = 0.4
+
+
+OBS_BULLET_RE = re.compile(r"^(\s*(?:[-*\u2022\u00b7]|\d+[.)])\s+)")
+
+
+def _observation_body_lines(text, size, max_width):
+    """Corta el cuerpo respetando la viñeta: lo que sigue va sangrado, no al margen.
+
+    Sin esto la segunda mitad de un trabajo largo arranca pegada a la izquierda y
+    se lee como si fuera otro ítem de la lista.
+    """
+    lines = []
+    for raw in str(text or "").replace("\r", "").split("\n"):
+        if not raw.strip():
+            lines.append(("", 0.0))
+            continue
+        match = OBS_BULLET_RE.match(raw)
+        if not match:
+            lines.extend((ln, 0.0) for ln in _wrap_lines(raw, "Helvetica", size, max_width))
+            continue
+        marker = match.group(1)
+        try:
+            indent = pdfmetrics.stringWidth(marker.replace("\t", " "), "Helvetica", size)
+        except Exception:
+            indent = 0.0
+        indent = min(indent, max_width / 3)
+        rest = raw[match.end():]
+        wrapped = _wrap_lines(rest, "Helvetica", size, max(max_width - indent, 1.0)) or [""]
+        lines.append((f"{marker.strip()} {wrapped[0]}".strip(), 0.0))
+        lines.extend((ln, indent) for ln in wrapped[1:])
+    return lines
+
+
+def _observation_block_lines(blocks, size, max_width):
+    """Renglones (texto, negrita, sangría) de los bloques, con uno en blanco entre secciones."""
+    lines = []
+    for block in blocks:
+        title = str(block.get("title") or "").strip()
+        body = str(block.get("body") or "").strip()
+        if not title and not body:
+            continue
+        if lines:
+            lines.append(("", False, 0.0))
+        if title:
+            lines.extend(
+                (ln, True, 0.0)
+                for ln in _wrap_lines(title, "Helvetica-Bold", size, max_width)
+            )
+        if body:
+            lines.extend(
+                (ln, False, indent)
+                for ln, indent in _observation_body_lines(body, size, max_width)
+            )
+    return lines
+
+
+def _observation_columns_by_section(blocks, size, col_w, max_lines):
+    """Reparte las secciones enteras entre las dos columnas, sin partir ninguna."""
+    if len(blocks) < 2:
+        return None
+    best = None
+    for cut in range(1, len(blocks)):
+        left = _observation_block_lines(blocks[:cut], size, col_w)
+        right = _observation_block_lines(blocks[cut:], size, col_w)
+        if len(left) > max_lines or len(right) > max_lines:
+            continue
+        score = max(len(left), len(right))
+        if best is None or score < best[0]:
+            best = (score, [left, right])
+    return best[1] if best else None
+
+
+def _observation_columns_flowed(lines, max_lines):
+    """Texto corrido repartido en dos columnas parejas."""
+    half = max(min((len(lines) + 1) // 2, max_lines), 1)
+    left, right = lines[:half], lines[half:]
+    while right and not right[0][0]:
+        right.pop(0)
+    return [left, right]
+
+
+def _layout_observation_columns(blocks, box_w, box_h, base_size=7.4, base_leading=3.6 * mm):
+    """Acomoda las Observaciones para que entren enteras en la caja.
+
+    Lo que se escribe acá son viñetas cortas de diagnóstico, así que a todo el
+    ancho la mitad derecha quedaba en blanco mientras el final del texto se
+    perdía. Se prueba, en orden: una sección por columna, una sola columna a
+    todo el ancho, dos columnas de texto corrido, y recién ahí achicar la letra.
+    Sólo si nada de eso alcanza se recorta, y marcando el corte.
+
+    Devuelve (columnas, cuerpo, interlínea, ancho_de_columna).
+    """
+    if not blocks:
+        blocks = [{"title": "", "body": "-"}]
+    full_w = max(box_w - 2 * OBS_PAD_X, 1.0)
+    col_w = max((full_w - OBS_COL_GAP) / 2, 1.0)
+    usable_h = max(box_h - OBS_PAD_TOP - OBS_PAD_BOTTOM, 0.0)
+
+    def _fit(size):
+        leading = base_leading * (size / base_size) if base_size else base_leading
+        max_lines = max(int(usable_h // leading) + 1 if leading > 0 else 1, 1)
+        return leading, max_lines
+
+    def _attempt(size):
+        leading, max_lines = _fit(size)
+        # Una sección por columna: el mismo papel se lee siempre igual, con el
+        # problema a la izquierda y lo que se hizo a la derecha.
+        by_section = _observation_columns_by_section(blocks, size, col_w, max_lines)
+        if by_section:
+            return by_section, leading, col_w
+        # Una sola sección larga se lee mejor a todo el ancho que en dos tiras.
+        single = _observation_block_lines(blocks, size, full_w)
+        if len(single) <= max_lines:
+            return [single], leading, full_w
+        flowed = _observation_block_lines(blocks, size, col_w)
+        if len(flowed) <= 2 * max_lines:
+            return _observation_columns_flowed(flowed, max_lines), leading, col_w
+        return None
+
+    size = base_size
+    while True:
+        attempt = _attempt(size)
+        if attempt:
+            columns, leading, width = attempt
+            return columns, size, leading, width
+        if round(size - OBS_FONT_STEP, 2) < OBS_MIN_FONT:
+            break
+        size = round(size - OBS_FONT_STEP, 2)
+
+    # No entra ni con el cuerpo más chico: se recorta, pero avisando.
+    leading, max_lines = _fit(size)
+    flowed = _observation_block_lines(blocks, size, col_w)
+    columns = [flowed[:max_lines], flowed[max_lines:2 * max_lines]]
+    if columns[1]:
+        last, bold, indent = columns[1][-1]
+        columns[1][-1] = (
+            _truncate_text_to_width(
+                f"{last} ...".strip(), "Helvetica", size, max(col_w - indent, 1.0)
+            ),
+            bold,
+            indent,
+        )
+    return columns, size, leading, col_w
 
 
 # --- helpers de formato ---
@@ -178,6 +342,74 @@ def _customer_alias_select(alias: str = "cliente_alias_interno") -> str:
     return f"'' AS {alias}"
 
 
+def _warranty_expiry_select(alias: str = "garantia_vence") -> str:
+    if _has_table_column("devices", "garantia_vence"):
+        return f"d.garantia_vence AS {alias}"
+    return f"NULL::date AS {alias}"
+
+
+def _has_original_customer() -> bool:
+    return _has_table_column("ingresos", "cliente_original_id")
+
+
+def _original_customer_select() -> str:
+    """Datos del cliente que tenía el equipo antes de que pasara a ser nuestro.
+
+    El cliente del papel sale de `devices.customer_id`, y tomar un equipo en parte de pago
+    lo pasa a MG BIO: sin esto, la orden de salida que firma el cliente salía a nombre de
+    MG BIO. Para un particular alcanzaba con `propietario_nombre`, pero un cliente empresa
+    no deja nombre ahí.
+    """
+    if not _has_original_customer():
+        return (
+            "'' AS cliente_original, '' AS cliente_original_cuit, "
+            "'' AS cliente_original_contacto"
+        )
+    return (
+        "COALESCE(co.razon_social,'') AS cliente_original, "
+        "COALESCE(co.cuit,'') AS cliente_original_cuit, "
+        "COALESCE(co.contacto,'') AS cliente_original_contacto"
+    )
+
+
+def _original_customer_join() -> str:
+    if not _has_original_customer():
+        return ""
+    return "LEFT JOIN customers co ON co.id = t.cliente_original_id"
+
+
+def _apply_owner_display(head: dict) -> None:
+    """Reemplaza el cliente contenedor por el dueño real, para los papeles de la OS.
+
+    'Particular' y 'MG BIO' son contenedores: el papel tiene que decir de quién es el
+    equipo. Se prefiere el propietario cargado en el ingreso y, si no hay (típico de un
+    cliente empresa), el cliente que lo trajo antes de que lo tomáramos en parte de pago.
+    """
+    try:
+        cliente_norm = (head.get("cliente") or "").strip().lower()
+        es_mgbio = "mg" in cliente_norm and "bio" in cliente_norm
+        es_particular = cliente_norm == "particular"
+        if not (es_mgbio or es_particular):
+            return
+        propietario = (head.get("propietario_nombre") or "").strip()
+        if propietario:
+            head["cliente"] = propietario
+            if (head.get("propietario_doc") or "").strip():
+                head["cliente_cuit"] = (head.get("propietario_doc") or "").strip()
+            if (head.get("propietario_contacto") or "").strip():
+                head["cliente_contacto"] = (head.get("propietario_contacto") or "").strip()
+            return
+        original = (head.get("cliente_original") or "").strip()
+        if original:
+            head["cliente"] = original
+            if (head.get("cliente_original_cuit") or "").strip():
+                head["cliente_cuit"] = (head.get("cliente_original_cuit") or "").strip()
+            if (head.get("cliente_original_contacto") or "").strip():
+                head["cliente_contacto"] = (head.get("cliente_original_contacto") or "").strip()
+    except Exception:
+        pass
+
+
 def _latest_quote_row(ingreso_id: int):
     return _q(
         """
@@ -197,6 +429,7 @@ def _get_data(ingreso_id: int, quote_id: int | None = None):
         latest = _latest_quote_row(ingreso_id) or {}
         quote_id = latest.get("id")
     customer_alias_select = _customer_alias_select()
+    warranty_expiry_select = _warranty_expiry_select()
     head = _q(f"""
         SELECT
             t.id AS ingreso_id,
@@ -217,6 +450,7 @@ def _get_data(ingreso_id: int, quote_id: int | None = None):
             COALESCE(c.telefono, '') AS cliente_telefono,
             COALESCE(c.telefono_2, '') AS cliente_telefono_2,
             COALESCE(c.email, '') AS cliente_email,
+            {_original_customer_select()},
             COALESCE(d.propietario_nombre, d.propietario, '') AS propietario_nombre,
             COALESCE(d.propietario_contacto, '') AS propietario_contacto,
             COALESCE(d.propietario_doc, '') AS propietario_doc,
@@ -227,6 +461,8 @@ def _get_data(ingreso_id: int, quote_id: int | None = None):
             ev_dates.fecha_liberacion,
             ev_dates.fecha_venta,
             COALESCE(t.garantia_fabrica, false) AS garantia,
+            COALESCE(t.garantia_reparacion, false) AS garantia_reparacion,
+            {warranty_expiry_select},
             COALESCE(t.etiq_garantia_ok, true) AS etiq_ok,
             COALESCE(b.nombre,'') AS marca,
             m.tipo_equipo as equipo,
@@ -245,6 +481,7 @@ def _get_data(ingreso_id: int, quote_id: int | None = None):
         FROM ingresos t
         JOIN devices d ON d.id=t.device_id
         JOIN customers c ON c.id=d.customer_id
+        {_original_customer_join()}
         LEFT JOIN marcas b ON b.id=d.marca_id
         LEFT JOIN models m ON m.id=d.model_id
         LEFT JOIN quotes q ON q.id=%s AND q.ingreso_id=t.id
@@ -842,13 +1079,58 @@ def _draw_block(c, x, y, title, value, width, font="Helvetica", fsize=9, leading
         y -= leading
     return y
 
-def _draw_equipment_panel(c, x, y, w, marca, modelo, numero_serie, numero_interno=None, equipo=None, remito=None, etiq_ok=None):
+def _warranty_expiry_date(value):
+    """Normaliza `devices.garantia_vence` a date."""
+    if not value:
+        return None
+    try:
+        if isinstance(value, datetime):
+            resolved = timezone.localtime(value) if timezone.is_aware(value) else value
+            return resolved.date()
+        return value if hasattr(value, "year") else None
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _equipment_warranty_text(head: dict) -> str:
+    """Estado de garantía del equipo, tal como lo ve el operador en la ficha.
+
+    Se respeta el mismo binario Sí/No que muestra y edita la pantalla: el
+    cálculo automático puede no encontrar la venta, pero quien recibe el equipo
+    confirma o corrige la casilla, y el presupuesto no puede decir algo distinto
+    de lo que se ve en el sistema.
+
+    La fecha se imprime sólo cuando acompaña a la casilla. La casilla se sella
+    al recibir el equipo y la fecha no se mueve: un ingreso que se presupuesta
+    meses después puede cruzar el vencimiento, y "En garantía de fábrica (vence
+    12/03/2025)" en un papel de 2026 se lee como un error del sistema. El año
+    completo va porque acá es justamente el dato que define la cobertura.
+    """
+    vence = _warranty_expiry_date(head.get("garantia_vence"))
+    vigente = vence is not None and vence >= timezone.localdate()
+    if head.get("garantia"):
+        return f"En garantía de fábrica (vence {vence:%d/%m/%Y})" if vigente else "En garantía de fábrica"
+    if head.get("garantia_reparacion"):
+        return "En garantía de reparación"
+    if vence is not None and not vigente:
+        return f"Fuera de garantía (venció {vence:%d/%m/%Y})"
+    return "Fuera de garantía"
+
+
+def _draw_equipment_panel(c, x, y, w, marca, modelo, numero_serie, numero_interno=None, equipo=None, remito=None, etiq_ok=None, garantia_txt=None):
     # Mostrar "Fajas de garantía: Abiertas" solo si las fajas NO están OK
     try:
         show_faja = not bool(etiq_ok)
     except Exception:
         show_faja = False
-    h = (34 * mm) if show_faja else (24 * mm)
+    # Renglones extra debajo de marca/modelo/serie. La garantía va primero porque es
+    # lo que define si el trabajo se cobra.
+    extra_rows = []
+    if garantia_txt:
+        extra_rows.append(("Garantía del equipo:", garantia_txt))
+    if show_faja:
+        extra_rows.append(("Fajas de garantía:", "Abiertas"))
+    h = (24 * mm) + (len(extra_rows) * 6 * mm + 4 * mm if extra_rows else 0)
     c.setFillColor(colors.whitesmoke)
     c.roundRect(x, y - h, w, h, 4, stroke=0, fill=1)
     c.setFillColor(colors.black)
@@ -882,13 +1164,16 @@ def _draw_equipment_panel(c, x, y, w, marca, modelo, numero_serie, numero_intern
     col(0, "Marca", (marca or "").upper())
     col(1, "Modelo", (modelo or "").upper())
     col(2, "Número Serie | Número interno", (serial_txt or "").upper(), label_fsz=8)
-    # Línea adicional solo si fajas abiertas
-    if show_faja:
+    row_y = y - 28*mm
+    for label, value in extra_rows:
         c.setFont("Helvetica", 9)
         c.setFillColor(colors.grey)
-        c.drawString(x + 5*mm, y - 28*mm, "Fajas de garantía:")
+        c.drawString(x + 5*mm, row_y, label)
+        value_x = x + 5*mm + c.stringWidth(label, "Helvetica", 9) + 2*mm
         c.setFillColor(colors.black)
-        c.drawString(x + 42*mm, y - 28*mm, "Abiertas")
+        c.setFont("Helvetica-Bold", 9)
+        c.drawString(value_x, row_y, _truncate_text_to_width(value, "Helvetica-Bold", 9, x + w - 5*mm - value_x))
+        row_y -= 6*mm
     return y - h - 8
 
 def render_quote_pdf(ingreso_id: int, quote_id: int | None = None):
@@ -926,20 +1211,7 @@ def render_quote_pdf(ingreso_id: int, quote_id: int | None = None):
 
     
     # Ajustes de cliente/propietario para visualizacion (MGBIO y Particular)
-    try:
-        _cliente_rs = (head.get('cliente') or '').strip()
-        _cl_norm = _cliente_rs.lower()
-        _is_mgbio = ('mg' in _cl_norm and 'bio' in _cl_norm)
-        _is_particular = (_cl_norm == 'particular')
-        _has_owner = bool((head.get('propietario_nombre') or '').strip())
-        if (_is_mgbio or _is_particular) and _has_owner:
-            head['cliente'] = head.get('propietario_nombre') or head.get('cliente')
-            if (head.get('propietario_doc') or '').strip():
-                head['cliente_cuit'] = (head.get('propietario_doc') or '').strip()
-            if (head.get('propietario_contacto') or '').strip():
-                head['cliente_contacto'] = (head.get('propietario_contacto') or '').strip()
-    except Exception:
-        pass
+    _apply_owner_display(head)
 
     cliente_display = _customer_display_name(head)
     title = f"{os_version_title(head.get('ingreso_id'), head.get('quote_version_num'))} {cliente_display}".strip()
@@ -1028,6 +1300,7 @@ def render_quote_pdf(ingreso_id: int, quote_id: int | None = None):
         c, ml, y, W - 2*ml,
         head.get("marca"), _compose_modelo_variante(head) or head.get("modelo"), head.get("numero_serie"), head.get("numero_interno"),
         equipo=head.get("equipo"), remito=head.get("remito_ingreso"), etiq_ok=head.get("etiq_ok"),
+        garantia_txt=_equipment_warranty_text(head),
     )
     y -= 5
     motivo_txt = (head.get("motivo") or "").strip()
@@ -1208,6 +1481,35 @@ def _fetchone_dict(cur):
 # =========================
 # ORDEN DE SALIDA / REMITO
 # =========================
+def _exit_order_net_charge(head, rejected_budget_context):
+    """Neto que se cobra, para la caja "Costo neto" de la orden de salida.
+
+    Con el presupuesto rechazado, el neto del presupuesto es justo lo que NO se
+    cobra: lo que va en la caja es el cobro pactado por la revision. El rechazo
+    y la resolucion se cargan por caminos distintos (un equipo que pasa por "No
+    se repara" sale con resolucion `no_reparado` aunque su presupuesto figure
+    rechazado), asi que mirar solo la resolucion dejaba salir el importe del
+    presupuesto.
+
+    Devuelve None cuando el presupuesto esta rechazado y nadie cargo el cobro:
+    la caja sale en blanco para completarla a mano, nunca con el presupuesto.
+    """
+    resolucion = str(head.get("resolucion") or "").strip().lower()
+    quote_estado = str(head.get("quote_estado") or "").strip().lower()
+    if resolucion != "presupuesto_rechazado" and quote_estado != "rechazado":
+        try:
+            return Decimal(head.get("subtotal") or 0)
+        except Exception:
+            return Decimal(0)
+    cobro = rejected_budget_context.get("presupuesto_rechazado_cobro_neto")
+    if cobro is None:
+        return None
+    try:
+        return Decimal(str(cobro))
+    except Exception:
+        return None
+
+
 def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
     """
     Orden de salida en 3 franjas (proporción 2-2-1).
@@ -1218,7 +1520,6 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
         return b"", f"Remito_{ingreso_id}.pdf"
     rejected_budget_context = get_rejected_budget_context(ingreso_id)
     rejected_quote = rejected_budget_context.get("rejected_quote")
-    effective_charge_neto = rejected_budget_context.get("presupuesto_rechazado_cobro_neto")
 
     # Recalculate totals from items to avoid stale quote data
     try:
@@ -1240,31 +1541,19 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
     except Exception:
         # Si falla el calculo, continuamos con los valores existentes
         pass
-    if (head.get("resolucion") or "").strip().lower() == "presupuesto_rechazado" and effective_charge_neto is not None:
-        try:
-            subtotal_calc = Decimal(str(effective_charge_neto))
-            iva_21_calc = subtotal_calc * Decimal("0.21")
-            total_calc = subtotal_calc + iva_21_calc
-            head["subtotal"], head["iva_21"], head["total"] = subtotal_calc, iva_21_calc, total_calc
-        except Exception:
-            pass
+    costo_neto = _exit_order_net_charge(head, rejected_budget_context)
+    if costo_neto is None:
+        head["subtotal"] = head["iva_21"] = head["total"] = None
+        costo_neto_txt = ""
+    else:
+        head["subtotal"] = costo_neto
+        head["iva_21"] = costo_neto * Decimal("0.21")
+        head["total"] = costo_neto + head["iva_21"]
+        costo_neto_txt = f"$ {money_es(costo_neto)}"
     head["presupuesto_rechazado_summary"] = rejected_quote
 
         # Ajustes de cliente/propietario para visualizacion (MGBIO y Particular)
-    try:
-        _cliente_rs = (head.get('cliente') or '').strip()
-        _cl_norm = _cliente_rs.lower()
-        _is_mgbio = ('mg' in _cl_norm and 'bio' in _cl_norm)
-        _is_particular = (_cl_norm == 'particular')
-        _has_owner = bool((head.get('propietario_nombre') or '').strip())
-        if (_is_mgbio or _is_particular) and _has_owner:
-            head['cliente'] = head.get('propietario_nombre') or head.get('cliente')
-            if (head.get('propietario_doc') or '').strip():
-                head['cliente_cuit'] = (head.get('propietario_doc') or '').strip()
-            if (head.get('propietario_contacto') or '').strip():
-                head['cliente_contacto'] = (head.get('propietario_contacto') or '').strip()
-    except Exception:
-        pass
+    _apply_owner_display(head)
 
     empresa = _get_empresa_facturar(ingreso_id)
     L1, L2, L3 = _company_header_lines(empresa)
@@ -1373,20 +1662,32 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
         c.setFont(font, draw_fsz)
         c.drawString(x + 1.4 * mm, y + 1.2 * mm, text)
 
-    def paragraph_in_box(x, y, w, h, title, text, fsz=F_FIELD):
+    def observations_box(x, y, w, h, title, blocks, fsz=F_FIELD):
+        """Observaciones a dos columnas: el texto largo ya no se corta a la mitad."""
         c.setFont("Helvetica", F_LABEL); c.setFillColor(colors.grey)
         c.drawString(x, y + h + 1.4 * mm, title)
         c.setFillColor(colors.black)
         box(x, y, w, h)
-        c.setFont("Helvetica", fsz)
-        max_w = w - 3.6 * mm
-        lines = _wrap_lines(text or "-", "Helvetica", fsz, max_w)
-        ty = y + h - 3.0 * mm
-        for ln in lines:
-            if ty < y + 2.0 * mm:
-                break
-            c.drawString(x + 1.8 * mm, ty, ln)
-            ty -= P_LH
+
+        columns, size, leading, col_w = _layout_observation_columns(
+            blocks, w, h, base_size=fsz, base_leading=P_LH
+        )
+        if len(columns) > 1 and columns[1]:
+            # Sin la guía, el salto de la columna izquierda a la derecha no se lee.
+            sep_x = x + OBS_PAD_X + col_w + OBS_COL_GAP / 2
+            c.saveState()
+            c.setStrokeColor(colors.HexColor("#c8c8c8"))
+            c.setLineWidth(0.3)
+            c.line(sep_x, y + 1.6 * mm, sep_x, y + h - 1.6 * mm)
+            c.restoreState()
+        for idx, column in enumerate(columns):
+            cx = x + OBS_PAD_X + idx * (col_w + OBS_COL_GAP)
+            ty = y + h - OBS_PAD_TOP
+            for text, bold, indent in column:
+                if text:
+                    c.setFont("Helvetica-Bold" if bold else "Helvetica", size)
+                    c.drawString(cx + indent, ty, text)
+                ty -= leading
 
     def big_title(y_top):
         x = margin + 6 * mm
@@ -1482,7 +1783,16 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
         r3_x3 = r3_x2 + r3_w2 + r3_gap
         r3_x4 = r3_x3 + r3_w3 + r3_gap
 
-        label_value(r3_x1, y - ROW_H, r3_w1, ROW_H, "Número Serie | Número interno", serial_comp, fsz=6.8, label_fsz=6.2)
+        # En un cambio de equipo este campo mostraba sólo el equipo que ingresó, que es
+        # justamente el que NO se lleva el cliente. Se muestran los dos, con la etiqueta
+        # diciendo cuál es cuál.
+        serial_label = "Número Serie | Número interno"
+        if (head.get("resolucion") or "").strip().lower() == "cambio":
+            entregado = (head.get("serial_cambio") or "").strip()
+            if entregado:
+                serial_label = "Recibido | Entregado"
+                serial_comp = f"{serial_comp}  ->  {entregado}"
+        label_value(r3_x1, y - ROW_H, r3_w1, ROW_H, serial_label, serial_comp, fsz=6.8, label_fsz=6.2)
         label_value(r3_x2, y - ROW_H, r3_w2, ROW_H, "Motivo", head.get("motivo"))
         garantia_txt = "Sí" if head.get("garantia") else "No"
         label_value(r3_x3, y - ROW_H, r3_w3, ROW_H, "Garantía", garantia_txt)
@@ -1494,15 +1804,23 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
         y -= (ROW_H + ROW_GAP)
 
         # Observaciones (Descripción + Trabajos)
-        obs_txt = _exit_order_observations(head)
+        obs_blocks = _exit_order_observation_blocks(head)
         try:
             if (head.get("resolucion") or "").strip().lower() == "cambio":
                 sc_val = (head.get("serial_cambio") or "").strip()
                 if sc_val:
-                    obs_txt = f"Serie (Cambio): {sc_val}\n\n" + obs_txt
+                    recibido = _compose_serial_internal(
+                        head.get("numero_serie"), head.get("numero_interno")
+                    )
+                    # El cliente se lleva otro equipo y el suyo queda acá: conviene que el
+                    # papel que firma lo diga con todas las letras.
+                    aviso = f"Cambio de equipo. Se entrega: {sc_val}."
+                    if recibido:
+                        aviso += f" El equipo recibido ({recibido}) queda en SEPID."
+                    obs_blocks.insert(0, {"title": "", "body": aviso})
         except Exception:
             pass
-        paragraph_in_box(inner_x, y - obs_h, inner_w, obs_h, "Observaciones", obs_txt)
+        observations_box(inner_x, y - obs_h, inner_w, obs_h, "Observaciones", obs_blocks)
         y -= (obs_h + 2.6 * mm)
 
         rejected_summary = head.get("presupuesto_rechazado_summary")
@@ -1537,12 +1855,8 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
         y_box = y - (SIGN_H/2)
         c.setFillColor(colors.black)
         box(x_box, y_box, w_box, SIGN_H)
-        try:
-            neto_val = Decimal(head.get("subtotal") or 0)
-        except Exception:
-            neto_val = Decimal(0)
         c.setFont("Helvetica-Bold", F_FIELD)
-        c.drawRightString(x_box + w_box - 1.4 * mm, y_box + 1.2 * mm, f"$ {money_es(neto_val)}")
+        c.drawRightString(x_box + w_box - 1.4 * mm, y_box + 1.2 * mm, costo_neto_txt)
 
     def draw_form(y_top, height, leyenda):
         c.rect(margin, y_top - height, W - 2 * margin, height, stroke=1, fill=0)
@@ -1584,12 +1898,8 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
         y_box = y - (SIGN_H/2)
         c.setFillColor(colors.black)
         box(x_box, y_box, w_box, SIGN_H)
-        try:
-            neto_val = Decimal(head.get("subtotal") or 0)
-        except Exception:
-            neto_val = Decimal(0)
         c.setFont("Helvetica-Bold", F_FIELD)
-        c.drawRightString(x_box + w_box - 1.4 * mm, y_box + 1.2 * mm, f"$ {money_es(neto_val)}")
+        c.drawRightString(x_box + w_box - 1.4 * mm, y_box + 1.2 * mm, costo_neto_txt)
 
         base = getattr(settings, 'PUBLIC_WEB_URL', '').rstrip('/')
         url = f"{base}/ingresos/{head['ingreso_id']}"

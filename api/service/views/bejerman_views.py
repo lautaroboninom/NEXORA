@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import timedelta
 
 from django.db import connection
@@ -10,7 +11,16 @@ from rest_framework.views import APIView
 from ..bejerman_delivery import (
     generate_bejerman_remito,
     reissue_corrected_bejerman_remito_review,
+    resolve_bejerman_remito_review,
+    review_candidates_for_group,
     verify_bejerman_remito_review,
+)
+from ..bejerman_retry_advice import (
+    advice_for_delivery_group,
+    advice_for_ingreso_remito,
+    advice_for_stock_job,
+    can_change_source,
+    repeated_serials_by_ingreso,
 )
 from ..bejerman_ris import (
     BejermanRisBusyError,
@@ -18,6 +28,8 @@ from ..bejerman_ris import (
     BejermanRisPreflightError,
     emit_or_get_ris,
     register_ris_batch,
+    resolve_bejerman_ingreso_remito_review,
+    search_ingreso_remito_in_bejerman,
 )
 from ..bejerman_sync import (
     BejermanBlockedError,
@@ -29,9 +41,15 @@ from ..bejerman_sync import (
     PORTAL_STOCK_EXIT_MESSAGE,
     SYNC_TYPE_STOCK_ENTRY_STR,
     SYNC_TYPE_STOCK_EXIT_RTS,
+    SYNC_TYPE_STOCK_TO_DESGUACE,
     apply_article_mapping_to_job,
     article_resolution_for_job_row,
-    article_context_for_ingreso,
+    cancel_sync_job,
+    change_job_source_deposit,
+    diagnose_job_stock,
+    is_supported_sync_type,
+    partida_stock_locations,
+    article_context_for_job,
     article_context_for_model,
     process_bejerman_jobs,
     search_bejerman_articles_for_job,
@@ -49,7 +67,10 @@ from ..bejerman_pdf_settings import (
 )
 from ..delivery_orders import DeliveryOrderError
 from ..permissions import require_any_permission, require_permission, user_has_permission
-from .helpers import q
+from .helpers import os_label, q
+
+
+logger = logging.getLogger(__name__)
 
 
 def _actor_id(request):
@@ -67,6 +88,19 @@ def _wants_bejerman_history(params):
     return str(params.get("history") or "").strip() in {"1", "true", "True"}
 
 
+def _status_filter_values(params):
+    """Estados pedidos en `status`. Admite varios separados por coma: el panel filtra
+    por grupos ("con problemas", "correctos") que juntan más de un estado."""
+
+    raw = str(params.get("status") or "")
+    values = []
+    for part in raw.split(","):
+        value = part.strip().lower()
+        if value and value not in values:
+            values.append(value)
+    return values
+
+
 def _build_job_filters(params, *, include_status=True):
     where = []
     sql_params = []
@@ -81,22 +115,35 @@ def _build_job_filters(params, *, include_status=True):
             """
             NOT (
               (j.status = 'succeeded' AND j.updated_at < NOW() - INTERVAL '7 days')
+              -- Una operación descartada ya fue decidida por una persona: sale de
+              -- la vista de trabajo pendiente y queda en el histórico.
+              OR (j.status = 'cancelled' AND j.updated_at < NOW() - INTERVAL '7 days')
               OR (
                 j.status IN ('failed', 'blocked')
+                -- Un job sin OS (alta de equipo propio) no tiene ingreso al que mirarle el
+                -- estado. Sin este corte, `t.*` es NULL, la condición entera da NULL en vez
+                -- de falso y el NOT lo descarta: el job desaparecería justo cuando falla.
+                AND j.ingreso_id IS NOT NULL
                 AND (
-                  t.estado IN ('vendido_entregado', 'baja')
+                  t.estado = 'vendido_entregado'
+                  -- La baja es la que encola el pase a DES: que la OS esté en baja no vuelve
+                  -- viejo a ese job, es justamente su contexto. Escondido por su propio
+                  -- estado, un pase a DES trabado no lo veía nadie (OS 29587, 09/2026).
+                  OR (t.estado = 'baja' AND j.sync_type <> %s)
                   OR t.remito_salida IS NOT NULL
                 )
               )
             )
             """
         )
+        sql_params.append(SYNC_TYPE_STOCK_TO_DESGUACE)
 
     if include_status:
-        status = (params.get("status") or "").strip()
-        if status:
-            where.append("j.status = %s")
-            sql_params.append(status)
+        statuses = _status_filter_values(params)
+        if statuses:
+            placeholders = ",".join(["%s"] * len(statuses))
+            where.append(f"j.status IN ({placeholders})")
+            sql_params.extend(statuses)
 
     sync_type = (params.get("sync_type") or params.get("type") or "").strip()
     if sync_type:
@@ -221,6 +268,14 @@ REMITO_PROCESS_SUCCESS_RETENTION_DAYS = 7
 
 def _remito_process_is_archivable(row):
     status = str(row.get("status") or "").lower()
+    # Un proceso que ya se resolvió —lo cerró un operador como duplicado, o lo
+    # reemplazó un intento posterior— deja de ser trabajo pendiente aunque su
+    # `status` siga diciendo `failed_review`. Sin esto los dos procesos de la
+    # entrega de MARK, resueltos el 13/08/2026, seguían encabezando "Revisión
+    # requerida" tres semanas después, con sus cuatro botones deshabilitados y
+    # ninguna manera de sacarlos de la pantalla.
+    if _clean_filter(row.get("reviewState")) == "superseded":
+        return True
     if status in {"generated", "reconciled"}:
         reference = row.get("generated_at") or row.get("updated_at") or row.get("created_at")
         if not reference:
@@ -241,7 +296,7 @@ def _remito_process_is_archivable(row):
 
 def _filter_remito_processes(rows, params, *, include_status=True):
     source = _clean_filter(params.get("source") or params.get("origen")).lower()
-    status = _clean_filter(params.get("status")).lower()
+    statuses = set(_status_filter_values(params))
     company_key = _clean_filter(params.get("company_key") or params.get("company")).upper()
     os_value = _as_int(params.get("os") or params.get("ingreso_id"))
     cliente = _clean_filter(params.get("cliente")).lower()
@@ -252,7 +307,7 @@ def _filter_remito_processes(rows, params, *, include_status=True):
     for row in rows:
         if not show_history and _remito_process_is_archivable(row):
             continue
-        if include_status and status and str(row.get("status") or "").lower() != status:
+        if include_status and statuses and str(row.get("status") or "").lower() not in statuses:
             continue
         if source and str(row.get("source") or "").lower() != source:
             continue
@@ -284,6 +339,13 @@ def _company_payload(company_key, company_label="", bejerman_company=""):
     }
 
 
+def _is_bare_error_code(value):
+    """Un token tipo BEJERMAN_CUSTOMER_VAT_MISSING, sin nada legible alrededor."""
+
+    text = _clean_filter(value)
+    return bool(text) and " " not in text and text == text.upper() and "_" in text
+
+
 def _remito_error_message(payload, fallback=""):
     payload = _json_value(payload, {})
     if not isinstance(payload, dict):
@@ -292,6 +354,12 @@ def _remito_error_message(payload, fallback=""):
     for key in ("error", "bridgeError", "detail", "message"):
         value = _clean_filter(payload.get(key))
         if value and value != "BEJERMAN_BRIDGE_RESPONSE_ERROR":
+            # Cuando Bejerman devuelve un código pelado, mostrarlo tal cual no le
+            # dice nada a nadie. La traducción ya está guardada al lado.
+            if _is_bare_error_code(value):
+                explained = _clean_filter(payload.get("errorCategoryMessage"))
+                if explained and not _is_bare_error_code(explained):
+                    return explained
             return value
     message = _clean_filter(payload.get("message"))
     if message == "BEJERMAN_BRIDGE_RESPONSE_ERROR":
@@ -321,7 +389,7 @@ def _sort_remito_processes(rows):
     )
 
 
-def _ingreso_remito_processes():
+def _ingreso_remito_processes(action_permissions=None):
     if not _table_exists("bejerman_ingreso_remitos"):
         return []
     rows = q(
@@ -367,6 +435,11 @@ def _ingreso_remito_processes():
         """,
         [DEFAULT_INGRESS_COMPANY_KEY],
     ) or []
+    # Dos equipos del mismo remito con la misma serie: Bejerman rechaza el RIS y ningún
+    # reintento lo arregla (OS 29880/29881, diez reintentos el 15/10/2026).
+    repeated_serials = repeated_serials_by_ingreso(
+        {**row, "request_payload": _json_value(row.get("request_payload"), {})} for row in rows
+    )
     out = []
     for row in rows:
         company = _company_payload(row.get("company_key"), row.get("company_label"), row.get("bejerman_company"))
@@ -376,25 +449,62 @@ def _ingreso_remito_processes():
         document_mode = row.get("document_mode") or "emit"
         generated = row.get("status") == "generated"
         response_payload = _json_value(row.get("response_payload"), {})
+        verification = response_payload.get("verification") if isinstance(response_payload.get("verification"), dict) else {}
         attempted_at = row.get("updated_at") or row.get("generated_at") or row.get("created_at")
-        out.append(
-            {
-                **row,
-                **company,
-                "source": "ingreso",
-                "source_label": "Ingreso de servicio",
-                "process_id": f"ingreso:{row.get('id')}",
-                "display_id": f"OS-{row.get('ingreso_id')}",
-                "equipment_label": equipment_label,
-                "title": row.get("remito_number") or row.get("manual_remito_number") or "Remito de ingreso",
-                "operation_label": "Registrar remito" if document_mode == "register" else "Emitir remito",
-                "retryable": row.get("status") == "failed",
-                "last_error": _remito_error_message(response_payload, row.get("last_error")),
-                "attempted_at": attempted_at,
-                "pdf_url": f"/api/ingresos/{row.get('ingreso_id')}/ris/pdf/" if generated and document_mode == "emit" else None,
-                "print_url": f"/api/ingresos/{row.get('ingreso_id')}/ris/print/" if generated and document_mode == "emit" else None,
-            }
+        # Sin estas acciones el front caía en sus defaults (`?? (canManage && needsReview)`)
+        # y dibujaba sobre una fila de ingreso los botones de las órdenes de entrega:
+        # verificar y reemitir, que acá no existen. Se declaran las que sí existen.
+        status = row.get("status") or ""
+        review_state = _clean_filter(response_payload.get("reviewState"))
+        if status == "failed_review" and not review_state:
+            review_state = "requires_verification"
+        superseded = review_state == "superseded"
+        can_manage = bool((action_permissions or {}).get("manage", True))
+        blocked_reason = _clean_filter(response_payload.get("blockedReason"))
+        needs_review = status == "failed_review" and not superseded
+        actions = {
+            # «Buscar en Bejerman»: trae los RIS/RDA/RDN que citan la serie, para que la
+            # revisión se resuelva sin salir del panel a buscar el comprobante a mano.
+            "verify": {
+                "visible": needs_review,
+                "allowed": needs_review and can_manage,
+                "blockedReason": "" if can_manage else "No tiene permiso para verificar comprobantes en Bejerman.",
+            },
+            "edit": {"visible": False, "allowed": False, "blockedReason": ""},
+            "resolve": {
+                "visible": needs_review,
+                "allowed": needs_review and can_manage,
+                "blockedReason": "" if can_manage else "No tiene permiso para resolver revisiones de Bejerman.",
+                "candidates": verification.get("candidates") if isinstance(verification.get("candidates"), list) else [],
+                "suggestedNumber": _clean_filter(row.get("remito_number")) or _clean_filter(row.get("manual_remito_number")),
+            },
+            "reissue": {"visible": False, "allowed": False, "blockedReason": ""},
+        }
+        process = {
+            **row,
+            **company,
+            "source": "ingreso",
+            "source_label": "Ingreso de servicio",
+            "process_id": f"ingreso:{row.get('id')}",
+            "display_id": f"OS-{row.get('ingreso_id')}",
+            "equipment_label": equipment_label,
+            "title": row.get("remito_number") or row.get("manual_remito_number") or "Remito de ingreso",
+            "operation_label": "Registrar remito" if document_mode == "register" else "Emitir remito",
+            "retryable": status == "failed" and not superseded,
+            "reviewState": review_state,
+            "actions": actions,
+            "verification": verification or None,
+            "blockedReason": blocked_reason,
+            "last_error": _remito_error_message(response_payload, row.get("last_error")),
+            "attempted_at": attempted_at,
+            "pdf_url": f"/api/ingresos/{row.get('ingreso_id')}/ris/pdf/" if generated and document_mode == "emit" else None,
+            "print_url": f"/api/ingresos/{row.get('ingreso_id')}/ris/print/" if generated and document_mode == "emit" else None,
+        }
+        process["retry_advice"] = advice_for_ingreso_remito(
+            process,
+            repeated_serial_os=repeated_serials.get(int(row.get("ingreso_id") or 0), []),
         )
+        out.append(process)
     return out
 
 
@@ -415,18 +525,75 @@ def _delivery_review_diagnostic(row, response_summary):
                 "Reemitir con el cálculo fiscal corregido y confirmación humana.",
             ],
         }
+    candidates = review_candidates_for_group(row)
+    candidate_labels = [
+        " ".join(
+            part
+            for part in (
+                _clean_filter(candidate.get("comprobanteTipo")),
+                _clean_filter(candidate.get("comprobanteLetra")),
+                "-".join(
+                    part
+                    for part in (
+                        _clean_filter(candidate.get("comprobantePtoVenta")),
+                        _clean_filter(candidate.get("comprobanteNumero")),
+                    )
+                    if part
+                ),
+                f"({_clean_filter(candidate.get('fechaEmision'))})" if candidate.get("fechaEmision") else "",
+            )
+            if part
+        )
+        for candidate in candidates
+    ]
+    if code == "BEJERMAN_REMITO_LOOKUP_AMBIGUOUS":
+        return {
+            "code": code,
+            "explanation": (
+                "Bejerman tiene más de un comprobante que podría ser el de esta entrega, casi siempre "
+                "porque un intento anterior llegó a emitir aunque devolviera error. NEXORA no adopta "
+                "ninguno por su cuenta: si eligiera mal, duplicaría el stock y la facturación."
+            ),
+            "technicalDetail": error,
+            "candidates": candidates,
+            "solutions": [
+                "Abrir Bejerman y mirar los comprobantes listados acá: "
+                + (", ".join(candidate_labels) if candidate_labels else "(la lista quedó vacía, use la verificación)"),
+                "Anular en Bejerman los que estén de más; queda uno solo válido para esta entrega.",
+                "Volver acá y usar «Resolver revisión» → «El remito existe» con ese número.",
+                "Si ninguno corresponde a esta entrega, usar «No se emitió» para habilitar la corrección y reemitir.",
+            ],
+        }
+    if code == "BEJERMAN_REMITO_LOOKUP_UNAVAILABLE":
+        return {
+            "code": code,
+            "explanation": (
+                "NEXORA no pudo consultar Bejerman, así que no sabe si el remito llegó a emitirse. "
+                "Reemitir a ciegas puede duplicarlo."
+            ),
+            "technicalDetail": error,
+            "candidates": candidates,
+            "solutions": [
+                "Reintentar la verificación: si Bejerman ya responde, el proceso se destraba solo.",
+                "Si sigue sin responder, buscar el comprobante en Bejerman por cliente y fecha.",
+                "Si está emitido, usar «Resolver revisión» → «El remito existe» con ese número.",
+                "Si no está, usar «No se emitió» para habilitar la corrección y reemitir.",
+            ],
+        }
     explanations = {
-        "BEJERMAN_REMITO_LOOKUP_UNAVAILABLE": "No se pudo completar una consulta confiable en Bejerman.",
-        "BEJERMAN_REMITO_LOOKUP_AMBIGUOUS": "Se encontraron varios comprobantes posibles y ninguno puede adoptarse automáticamente.",
         "BEJERMAN_REMITO_PAYLOAD_UNCHANGED": "El comprobante actual no presenta cambios frente al intento rechazado.",
     }
     return {
         "code": code or "BEJERMAN_REMITO_REQUIRES_REVIEW",
-        "explanation": explanations.get(code) or "La emisión necesita una verificación segura antes de continuar.",
+        "explanation": explanations.get(code) or (
+            "La emisión quedó sin confirmación de Bejerman. Antes de reemitir hay que asegurarse de que "
+            "el remito no haya salido igual, para no duplicarlo."
+        ),
         "technicalDetail": error,
+        "candidates": candidates,
         "solutions": [
-            "Ejecutar la verificación contra Bejerman.",
-            "No reemitir mientras el resultado sea ambiguo o la consulta falle.",
+            "Ejecutar la verificación contra Bejerman: resuelve sola la mayoría de los casos.",
+            "Si la verificación no puede decidir, resolver a mano indicando si el remito existe o no.",
         ],
     }
 
@@ -444,11 +611,33 @@ def _delivery_remito_processes(action_permissions=None):
           FROM bejerman_remito_groups
         """,
     ) or []
+    # Remitos que cada orden ya tiene emitidos. Con eso a la vista, un intento fallido de la
+    # misma orden deja de ser trabajo pendiente: la OE-00145 falló por timeout el 21/07/2026,
+    # salió dos minutos después con otro intento y su «Reintentar» siguió ofrecido tres meses.
+    issued_by_order: dict[str, list[tuple[str, str]]] = {}
+    for group in rows:
+        if group.get("status") not in {"generated", "reconciled"}:
+            continue
+        group_order_ids = _json_value(group.get("order_ids"), [])
+        for order_id in group_order_ids if isinstance(group_order_ids, list) else []:
+            issued_by_order.setdefault(str(order_id), []).append(
+                (str(group.get("id") or ""), _clean_filter(group.get("remito_number")))
+            )
     out = []
     for row in rows:
         order_ids = _json_value(row.get("order_ids"), [])
         if not isinstance(order_ids, list):
             order_ids = []
+        issued_elsewhere: list[str] = []
+        if row.get("status") in {"failed", "failed_review", "sent_unknown"} and order_ids:
+            issued_per_order = [
+                [label for group_id, label in issued_by_order.get(str(order_id), []) if group_id != str(row.get("id"))]
+                for order_id in order_ids
+            ]
+            if all(issued_per_order):
+                issued_elsewhere = list(dict.fromkeys(label for labels in issued_per_order for label in labels if label))
+                if not issued_elsewhere:
+                    issued_elsewhere = ["otro remito"]
         response_summary = _json_value(row.get("response_summary"), {})
         if not isinstance(response_summary, dict):
             response_summary = {}
@@ -523,7 +712,12 @@ def _delivery_remito_processes(action_permissions=None):
                 "blockedReason": (
                     closed_order_reason
                     or (
-                        "Primero debe verificarse que el comprobante no se importó."
+                        # Decirle "verifique primero" a alguien cuya verificación ya
+                        # falló es mandarlo contra la misma pared: cuando el proceso
+                        # está trabado, el camino es resolverlo a mano.
+                        "La verificación no pudo decidir sola. Use «Resolver revisión» indicando si el remito existe en Bejerman."
+                        if review_state == "blocked"
+                        else "Primero debe verificarse que el comprobante no se importó."
                         if review_state not in {"ready_for_correction", "ready_to_reissue"}
                         else "No tiene permiso para modificar los artículos de la orden."
                         if not can_edit
@@ -531,13 +725,28 @@ def _delivery_remito_processes(action_permissions=None):
                     )
                 ),
             },
+            # La verificación automática no siempre puede decidir (Bejerman devuelve
+            # varios candidatos o no responde). Sin esta acción esos procesos quedaban
+            # sin ningún camino disponible: el operador veía "necesita revisión", los
+            # otros dos botones deshabilitados, y el de verificar fallando siempre.
+            "resolve": {
+                "visible": status == "failed_review" and not superseded,
+                "allowed": status == "failed_review" and not superseded and can_manage and not closed_order,
+                "blockedReason": (
+                    closed_order_reason
+                    or ("No tiene permiso para resolver revisiones de Bejerman." if not can_manage else "")
+                ),
+                "candidates": review_candidates_for_group(row),
+            },
             "reissue": {
                 "visible": status == "failed_review" and not superseded,
                 "allowed": review_state == "ready_to_reissue" and can_manage and can_generate and not closed_order,
                 "blockedReason": (
                     closed_order_reason
                     or (
-                        "Debe abrir, revisar y guardar la orden antes de reemitir."
+                        "La verificación no pudo decidir sola. Use «Resolver revisión» indicando si el remito existe en Bejerman."
+                        if review_state == "blocked"
+                        else "Debe abrir, revisar y guardar la orden antes de reemitir."
                         if review_state != "ready_to_reissue"
                         else "No tiene todos los permisos necesarios para reemitir el RT."
                         if not (can_manage and can_generate)
@@ -578,6 +787,7 @@ def _delivery_remito_processes(action_permissions=None):
                     and bool(order_ids)
                     and not superseded
                     and not closed_order
+                    and not issued_elsewhere
                 ),
                 "retry_mode": "reconcile" if row.get("status") == "failed_review" else "retry",
                 "reviewState": review_state,
@@ -590,6 +800,104 @@ def _delivery_remito_processes(action_permissions=None):
                 "print_url": f"/api/ordenes-entrega/remito-bejerman/{row.get('id')}/print/" if generated else None,
             }
         )
+        out[-1]["retry_advice"] = advice_for_delivery_group(out[-1], issued_remitos=issued_elsewhere)
+    return out
+
+
+def _ingreso_conflict_processes(action_permissions=None):
+    """Equipos que entraron con su orden anterior todavía abierta.
+
+    No es un proceso de Bejerman fallado, pero es lo mismo desde el lado de quien mira este
+    panel: algo quedó a medio resolver y hay que decidirlo. Entra como "Revisión requerida"
+    para que aparezca arriba de todo junto con el resto de lo trabado.
+    """
+
+    try:
+        from ..bejerman_ingreso_conflicts import list_pending_conflicts
+    except Exception:
+        return []
+    try:
+        conflicts = list_pending_conflicts()
+    except Exception:
+        logger.warning("ingreso_open_conflicts_list_failed", exc_info=True)
+        return []
+
+    permissions_for_actions = action_permissions or {}
+    can_resolve = bool(permissions_for_actions.get("resolve_conflict", True))
+    can_force = bool(permissions_for_actions.get("force_close", False))
+    out = []
+    for row in conflicts:
+        company = _company_payload(row.get("empresa_bejerman"))
+        equipment_label = " ".join(
+            value for value in (row.get("tipo_equipo"), row.get("marca"), row.get("modelo")) if value
+        )
+        os_actual = os_label(row.get("ingreso_id"))
+        os_previa = os_label(row.get("conflicting_ingreso_id"))
+        fecha_previa = row.get("conflicting_fecha_ingreso")
+        out.append(
+            {
+                **company,
+                "id": row.get("id"),
+                "conflict_id": row.get("id"),
+                "source": "ingreso_conflicto",
+                "source_label": "Conflicto de ingreso",
+                "process_id": f"ingreso_conflicto:{row.get('id')}",
+                "status": "failed_review",
+                "pdf_status": "",
+                "document_mode": "emit",
+                "ingreso_id": row.get("ingreso_id"),
+                "conflicting_ingreso_id": row.get("conflicting_ingreso_id"),
+                "conflicting_os": os_previa,
+                "conflicting_fecha_ingreso": fecha_previa,
+                "conflicting_estado": row.get("conflicting_estado") or "",
+                # Fecha del reingreso: tope (y valor sugerido) para la salida que indica
+                # jefatura cuando cierra la orden anterior sin comprobante.
+                "ingreso_fecha_ingreso": row.get("ingreso_fecha_ingreso"),
+                "display_id": f"OS-{row.get('ingreso_id')}",
+                "numero_serie": row.get("numero_serie") or "",
+                "numero_interno": row.get("numero_interno") or "",
+                "tipo_equipo": row.get("tipo_equipo") or "",
+                "equipment_label": equipment_label,
+                "cliente": row.get("cliente") or "",
+                "customer_name": row.get("cliente") or "",
+                "remito_number": row.get("remito_number") or "",
+                "title": row.get("remito_number") or "Remito de ingreso",
+                "operation_label": "Resolver orden anterior",
+                "retryable": False,
+                "attempts": 0,
+                "last_error": (
+                    f"El equipo ya tenía la OS {os_previa} abierta al emitirse este remito. "
+                    f"El renglón de {os_actual} salió sin número de OS hasta que se decida "
+                    "si la orden anterior se cierra o si corresponde unificarlas."
+                ),
+                "attempted_at": row.get("updated_at") or row.get("created_at"),
+                "updated_at": row.get("updated_at") or row.get("created_at"),
+                "created_at": row.get("created_at"),
+                "request_payload": {},
+                "response_payload": {},
+                "evidence": row.get("evidence") or {},
+                "actions": {
+                    "resolve_conflict": {
+                        "visible": True,
+                        "allowed": bool(can_resolve),
+                        "blockedReason": (
+                            "" if can_resolve else "No tiene permiso para resolver ingresos con orden anterior abierta."
+                        ),
+                    },
+                    # Cerrar sin ningún comprobante que lo respalde es la decisión, no el
+                    # trámite: la toma jefatura y por eso va con su propio permiso.
+                    "force_close": {
+                        "visible": bool(can_force),
+                        "allowed": bool(can_force),
+                        "blockedReason": (
+                            "" if can_force else "Sólo jefatura puede cerrar la orden sin comprobante de salida."
+                        ),
+                    },
+                },
+                "pdf_url": None,
+                "print_url": None,
+            }
+        )
     return out
 
 
@@ -597,9 +905,11 @@ def _list_remito_processes(params, *, include_status=True, action_permissions=No
     source = _clean_filter(params.get("source") or params.get("origen")).lower()
     rows = []
     if source in {"", "ingreso"}:
-        rows.extend(_ingreso_remito_processes())
+        rows.extend(_ingreso_remito_processes(action_permissions=action_permissions))
     if source in {"", "orden_entrega"}:
         rows.extend(_delivery_remito_processes(action_permissions=action_permissions))
+    if source in {"", "ingreso_conflicto"}:
+        rows.extend(_ingreso_conflict_processes(action_permissions=action_permissions))
     return _sort_remito_processes(_filter_remito_processes(rows, params, include_status=include_status))
 
 
@@ -646,6 +956,7 @@ class BejermanJobsView(APIView):
                    j.response_payload,
                    j.created_at,
                    j.updated_at,
+                   j.lote_id,
                    d.model_id,
                    COALESCE(d.numero_interno, '') AS numero_interno,
                    COALESCE(c.razon_social, '') AS cliente,
@@ -653,7 +964,7 @@ class BejermanJobsView(APIView):
                    COALESCE(m.nombre, '') AS modelo,
                    COALESCE(NULLIF(t.equipo_variante, ''), NULLIF(d.variante, ''), NULLIF(m.variante, ''), '') AS variante
               FROM bejerman_sync_jobs j
-              JOIN ingresos t ON t.id = j.ingreso_id
+              LEFT JOIN ingresos t ON t.id = j.ingreso_id
               JOIN devices d ON d.id = j.device_id
               LEFT JOIN customers c ON c.id = d.customer_id
               LEFT JOIN marcas b ON b.id = d.marca_id
@@ -680,6 +991,24 @@ class BejermanJobsView(APIView):
             resolution = article_resolution_for_job_row(row)
             row["article_resolution"] = resolution
             row["article_mapping"] = resolution.get("mapping")
+            # Un job cuyo tipo no tiene implementacion no se destraba reintentando:
+            # el panel tiene que decirlo y ofrecer la unica salida real, descartarlo.
+            supported = is_supported_sync_type(row.get("sync_type"))
+            row["supported_sync_type"] = supported
+            row["retryable"] = supported and str(row.get("status") or "") in {"failed", "blocked", "pending"}
+            row["cancellable"] = str(row.get("status") or "") in {"failed", "blocked", "pending"}
+            row["unsupported_reason"] = (
+                ""
+                if supported
+                else (
+                    f"NEXORA no tiene ninguna implementación para «{row.get('sync_type')}». "
+                    "Reintentar vuelve a dar el mismo error: la salida es descartar la operación."
+                )
+            )
+            row["retry_advice"] = advice_for_stock_job(row)
+            row["can_change_source"] = can_change_source(
+                {**row, "request_payload": _json_value(row.get("request_payload"), {})}
+            )
 
         counter_where, counter_params = _build_job_filters(request.GET, include_status=False)
         counter_sql = "WHERE " + " AND ".join(counter_where) if counter_where else ""
@@ -687,7 +1016,7 @@ class BejermanJobsView(APIView):
             f"""
             SELECT j.status, COUNT(*) AS count
               FROM bejerman_sync_jobs j
-              JOIN ingresos t ON t.id = j.ingreso_id
+              LEFT JOIN ingresos t ON t.id = j.ingreso_id
               JOIN devices d ON d.id = j.device_id
               LEFT JOIN customers c ON c.id = d.customer_id
               LEFT JOIN marcas b ON b.id = d.marca_id
@@ -807,6 +1136,18 @@ class BejermanJobRetryView(APIView):
             if sync_type in LEGACY_BLOCKED_SYNC_TYPES:
                 detail = NEXORA_STOCK_ENTRY_MESSAGE if sync_type == SYNC_TYPE_STOCK_ENTRY_STR else PORTAL_STOCK_EXIT_MESSAGE
                 return Response({"detail": detail}, status=409)
+            if not is_supported_sync_type(sync_type):
+                return Response(
+                    {
+                        "detail": (
+                            f"NEXORA no tiene ninguna implementación para «{sync_type}», "
+                            "así que reintentar vuelve a dar el mismo error. "
+                            "Descarte la operación indicando el motivo."
+                        ),
+                        "code": "BEJERMAN_SYNC_TYPE_UNSUPPORTED",
+                    },
+                    status=409,
+                )
             # 'pending' entra a proposito: si el worker de sincronizacion no esta corriendo, el job
             # queda encolado para siempre y este es el unico modo de forzarlo desde el panel.
             if status not in ("failed", "blocked", "pending"):
@@ -814,6 +1155,19 @@ class BejermanJobRetryView(APIView):
                     {"detail": "Solo se pueden reintentar operaciones pendientes, fallidas o bloqueadas"},
                     status=409,
                 )
+
+        # «Mover desde donde está»: antes de reintentar, el origen pasa a ser el depósito que
+        # eligió el operador, pero sólo si Bejerman confirma ahora que el equipo está ahí.
+        move_from = str((request.data or {}).get("move_from") or "").strip()
+        if move_from:
+            try:
+                change_job_source_deposit(job_id, move_from, _actor_id(request))
+            except (BejermanBlockedError, BejermanConfigError) as exc:
+                return Response({"detail": str(exc)}, status=409)
+            except BejermanTransientError as exc:
+                return Response({"detail": f"Bejerman no respondió al verificar el depósito: {exc}"}, status=503)
+
+        with connection.cursor() as cur:
             cur.execute(
                 """
                 UPDATE bejerman_sync_jobs
@@ -846,6 +1200,73 @@ class BejermanJobRetryView(APIView):
         return Response(updated)
 
 
+class BejermanJobCancelView(APIView):
+    """Cierra un job que no puede terminar bien nunca, con motivo escrito."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, job_id: int):
+        require_permission(request, "action.bejerman_sync.manage")
+        reason = str((request.data or {}).get("reason") or "").strip()
+        try:
+            updated = cancel_sync_job(job_id, _actor_id(request), reason)
+        except BejermanBlockedError as exc:
+            return Response({"detail": str(exc)}, status=409)
+        return Response(updated)
+
+
+class BejermanJobDiagnoseView(APIView):
+    """«Ver en Bejerman»: dónde tiene Bejerman el equipo de una operación y qué conviene hacer.
+
+    Sólo lee de Bejerman, con las credenciales de quien consulta. El veredicto queda guardado
+    en la operación para que el próximo que abra el panel lo vea sin volver a consultar.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, job_id: int):
+        require_permission(request, "action.bejerman_sync.manage")
+        try:
+            diagnosis = diagnose_job_stock(job_id, _actor_id(request))
+        except (BejermanBlockedError, BejermanConfigError) as exc:
+            return Response({"detail": str(exc)}, status=409)
+        except BejermanTransientError as exc:
+            return Response({"detail": f"Bejerman no respondió: {exc}"}, status=503)
+        return Response(diagnosis)
+
+
+class BejermanPartidaStockView(APIView):
+    """Dónde tiene Bejerman una partida: para los remitos que Bejerman rechaza por su stock.
+
+    Sólo lee de Bejerman, con las credenciales de quien consulta.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        require_permission(request, "action.bejerman_sync.manage")
+        serial = _clean_filter(request.GET.get("serial"))
+        if not serial:
+            return Response({"detail": "Indique el número de serie."}, status=400)
+        company_param = _clean_filter(request.GET.get("company_key"))
+        company = company_for_key(company_param, default=None) if company_param else None
+        company_key = company.key if company else DEFAULT_INGRESS_COMPANY_KEY
+        try:
+            locations = partida_stock_locations(serial, company_key=company_key, actor_user_id=_actor_id(request))
+        except (BejermanBlockedError, BejermanConfigError) as exc:
+            return Response({"detail": str(exc)}, status=409)
+        except BejermanTransientError as exc:
+            return Response({"detail": f"Bejerman no respondió: {exc}"}, status=503)
+        return Response(
+            {
+                "serial": serial,
+                "companyKey": company_key,
+                "locations": locations,
+                "checkedAt": timezone.now().isoformat(),
+            }
+        )
+
+
 class BejermanRemitoProcessesView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -855,6 +1276,8 @@ class BejermanRemitoProcessesView(APIView):
             "manage": user_has_permission(request, "action.bejerman_sync.manage"),
             "edit": user_has_permission(request, "action.delivery_order.assign_articles"),
             "generate": user_has_permission(request, "action.delivery_order.generate_bejerman_remito"),
+            "resolve_conflict": user_has_permission(request, "action.ingreso.resolve_open_conflict"),
+            "force_close": user_has_permission(request, "action.ingreso.force_historical"),
         }
         rows = _list_remito_processes(request.GET, include_status=True, action_permissions=action_permissions)[:250]
         counter_rows = _list_remito_processes(request.GET, include_status=False, action_permissions=action_permissions)
@@ -887,6 +1310,42 @@ class BejermanRemitoProcessRetryView(APIView):
                 return Response({"detail": "Proceso de remito no encontrado"}, status=404)
             if row.get("status") not in {"failed", "failed_review"}:
                 return Response({"detail": "Solo se pueden reintentar remitos fallidos o pendientes de revisión"}, status=409)
+            retry_payload = dict(request.data or {})
+            action = _clean_filter(retry_payload.get("action")).lower()
+            # Sin esto la acción no se leía nunca: el panel dibujaba «Verificar»,
+            # «Resolver revisión» y «Emitir corregido» sobre las filas de ingreso y
+            # las tres terminaban acá abajo reintentando la emisión, que el propio
+            # estado `failed_review` rechaza. Tres botones, una sola pared.
+            if action == "resolve":
+                try:
+                    result = resolve_bejerman_ingreso_remito_review(row["id"], actor_id, retry_payload)
+                except BejermanRisError as exc:
+                    return Response({"detail": str(exc)}, status=409)
+                return Response({"ok": True, "source": source, "result": result})
+            if action == "verify":
+                # «Buscar en Bejerman»: sólo lee y deja los comprobantes encontrados en el proceso,
+                # para que «Resolver revisión» los ofrezca. No adopta nada por su cuenta.
+                try:
+                    result = search_ingreso_remito_in_bejerman(row["id"], actor_id)
+                except BejermanRisError as exc:
+                    return Response({"detail": str(exc)}, status=409)
+                return Response({"ok": True, "source": source, "result": result})
+            if action and action not in {"retry", "reissue_corrected"}:
+                return Response(
+                    {"detail": "Para un remito de ingreso indique action=verify, action=resolve o action=retry."},
+                    status=400,
+                )
+            if row.get("status") == "failed_review":
+                return Response(
+                    {
+                        "detail": (
+                            "Este comprobante está pendiente de revisión. Use «Resolver revisión» "
+                            "para indicar si existe en Bejerman o si no se emitió."
+                        ),
+                        "code": "BEJERMAN_RIS_REQUIRES_REVIEW",
+                    },
+                    status=409,
+                )
             try:
                 if (row.get("document_mode") or "emit") == "register":
                     manual = row.get("manual_remito_number") or row.get("remito_number")
@@ -933,9 +1392,13 @@ class BejermanRemitoProcessRetryView(APIView):
                                 status=400,
                             )
                         result = reissue_corrected_bejerman_remito_review(process_id, actor_id, retry_payload)
+                    elif action == "resolve":
+                        # La salida manual del callejón: la usa el operador que ya
+                        # miró Bejerman y sabe algo que NEXORA no puede averiguar.
+                        result = resolve_bejerman_remito_review(process_id, actor_id, retry_payload)
                     else:
                         return Response(
-                            {"detail": "Indique action=verify o action=reissue_corrected para un proceso en revisión."},
+                            {"detail": "Indique action=verify, action=resolve o action=reissue_corrected para un proceso en revisión."},
                             status=400,
                         )
                 elif row.get("status") == "failed":
@@ -989,14 +1452,17 @@ class BejermanArticleMappingsView(APIView):
         company_key = requested_company_key or DEFAULT_INGRESS_COMPANY_KEY
         if job_id:
             row = q(
-                "SELECT ingreso_id, COALESCE(NULLIF(company_key, ''), %s) AS company_key FROM bejerman_sync_jobs WHERE id=%s",
+                "SELECT ingreso_id, device_id, COALESCE(NULLIF(company_key, ''), %s) AS company_key "
+                "FROM bejerman_sync_jobs WHERE id=%s",
                 [DEFAULT_INGRESS_COMPANY_KEY, job_id],
                 one=True,
             )
             if not row:
                 return Response({"detail": "Operación Bejerman no encontrada"}, status=404)
             company_key = requested_company_key or row.get("company_key") or DEFAULT_INGRESS_COMPANY_KEY
-            context = article_context_for_ingreso(int(row["ingreso_id"]))
+            # Un job de alta de equipo propio no tiene OS: el contexto sale de la ficha del
+            # equipo. Es justamente el job que llega acá cuando le falta el mapeo de artículo.
+            context = article_context_for_job(row)
             model_id = int(context["model_id"])
             variante = context.get("variante") or ""
 

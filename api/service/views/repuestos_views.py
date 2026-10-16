@@ -1,10 +1,11 @@
 import datetime as dt
 import unicodedata
+from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.core.mail import send_mail
-from django.db import transaction
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework import permissions
 from rest_framework.exceptions import ValidationError, PermissionDenied
@@ -12,7 +13,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .helpers import q, exec_void, exec_returning, require_roles, money, _email_append_footer_text
-from ..notifications import emit_notification
+from ..permissions import user_has_permission
+from ..notifications import emit_notification, filter_email_recipients_by_preference
 from ..repuestos import (
     get_repuestos_config,
     calc_precio_venta,
@@ -25,8 +27,9 @@ FOUR_DEC = Decimal("0.0001")
 
 
 def _can_view_costs(user) -> bool:
-    rol = (getattr(user, "rol", "") or "").strip().lower()
-    return rol in ("jefe", "jefe_veedor", "admin", "supervisor")
+    # Permiso editable por usuario. Por defecto lo tienen los roles que antes estaban
+    # escritos acá: jefatura, admin y supervisor.
+    return user_has_permission(user, "action.spare_parts.view_costs")
 
 
 def _parse_decimal_field(val, label, allow_none=False):
@@ -78,7 +81,7 @@ def _rol(user) -> str:
 
 
 def _is_manager(user) -> bool:
-    return _rol(user) in ("jefe", "jefe_veedor")
+    return _rol(user) in ("jefe", "jefe_veedor", "jefe_suplente")
 
 
 def _clean_text(val):
@@ -328,7 +331,7 @@ def _get_stock_alert_recipients():
         SELECT DISTINCT LOWER(email) AS email
         FROM users
         WHERE activo
-          AND LOWER(rol) IN ('jefe', 'jefe_veedor')
+          AND LOWER(rol) IN ('jefe', 'jefe_veedor', 'jefe_suplente')
           AND COALESCE(email, '') <> ''
         """,
         [],
@@ -357,9 +360,12 @@ def _send_stock_min_alerts(items: list[dict]):
             entity_id=str(items[0].get("id") or items[0].get("codigo") or "stock"),
             dedupe_key=f"stock_minimo:{','.join(str(it.get('id') or it.get('codigo') or it.get('nombre') or '-') for it in items)}:{len(items)}",
             payload={"items": items},
+            push=True,
         )
     except Exception:
         pass
+    # El correo respeta el toggle "Mail"; la campana ya se resolvió arriba.
+    recipients = filter_email_recipients_by_preference("stock_minimo", recipients)
     if not recipients:
         return
     subject = f"Alerta stock minimo - {len(items)} repuesto(s)"
@@ -386,12 +392,15 @@ def _get_or_create_proveedor(nombre: str):
     if row:
         return row.get("id")
     try:
-        pid = exec_returning(
-            "INSERT INTO proveedores_externos (nombre) VALUES (%s) RETURNING id",
-            [name],
-        )
-        return pid
-    except Exception:
+        # La inserción puede perder una carrera contra otra solicitud que creó el
+        # mismo proveedor. El savepoint permite consultar al ganador después del
+        # error de unicidad sin heredar una transacción PostgreSQL abortada.
+        with (transaction.atomic() if connection.in_atomic_block else nullcontext()):
+            return exec_returning(
+                "INSERT INTO proveedores_externos (nombre) VALUES (%s) RETURNING id",
+                [name],
+            )
+    except IntegrityError:
         row2 = q(
             "SELECT id FROM proveedores_externos WHERE LOWER(nombre)=LOWER(%s)",
             [name],

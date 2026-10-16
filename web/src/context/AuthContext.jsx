@@ -7,10 +7,15 @@ import { normalizePermissionsMap } from "@/lib/permissions";
 function sanitizeUser(u) {
   if (!u) return null;
   const rol = String(u.rol ?? "").trim().toLowerCase();
+  const customPermissions = u.custom_permissions || {};
+  const customCount = Number(u.permisos_personalizados || Object.keys(customPermissions).length || 0);
   return {
     ...u,
     rol,
     permissions: normalizePermissionsMap(u.permissions),
+    custom_permissions: customPermissions,
+    has_custom_permissions: Boolean(u.has_custom_permissions || customCount > 0),
+    permisos_personalizados: customCount,
   };
 }
 
@@ -58,6 +63,27 @@ export function AuthProvider({ children }) {
       active = false;
     };
   }, []);
+
+  // Los permisos se editan desde Usuarios mientras la persona tiene NEXORA abierto. Sin esto
+  // el menú y los botones seguían con lo viejo hasta recargar, aunque el backend ya aplicara
+  // el cambio. Se refresca al volver a la pestaña, como mucho una vez por minuto.
+  useEffect(() => {
+    if (!user?.id) return undefined;
+    let lastRefresh = Date.now();
+    const onFocus = () => {
+      if (document.visibilityState === "hidden") return;
+      if (Date.now() - lastRefresh < 60_000) return;
+      lastRefresh = Date.now();
+      refreshSession().catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
 
   async function login(email, password) {
     const data = await postLogin(email, password); // { token, user }

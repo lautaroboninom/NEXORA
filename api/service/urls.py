@@ -12,6 +12,8 @@ from .views import (
     MarcarReparadoView, MarcarParaRepararView, QuitarRepararView, MarcarControladoSinDefectoView, MarcarNoSeReparaView, QuitarEstadoFinalReparacionView, EntregarIngresoView, GarantiaReparacionCheckView, GarantiaFabricaCheckView,
     HabilitarReparacionCotizacionView,
     DarBajaIngresoView, DarAltaIngresoView,
+    IngresoCambioEquipoCandidatosView,
+    IngresoCambioEquipoView,
     IngresoConvertirPropioMgView,
     IngresoCorreccionesHistoricasView,
     ListosParaRetiroView,
@@ -64,7 +66,7 @@ from .views import (
     ProveedoresExternosView,
 
     # detalle de ingreso
-    IngresoDetalleView, IngresoBejermanEstadoView, IngresoBejermanEstadoAccionView, IngresoAlquilerRemitoView, IngresoAlquilerRemitoAccionView,
+    IngresoDetalleView, IngresoBejermanEstadoView, IngresoBejermanEstadoAccionView, IngresoAlquilerRemitoView, IngresoAlquilerRemitoPdfView, IngresoAlquilerRemitoAccionView,
     IngresoAsignarTecnicoView, CatalogoTecnicosView,
     IngresoTestView, IngresoTestPdfView,
     TestProtocolCatalogView, TestProtocolDetailView,
@@ -79,7 +81,9 @@ from .views import (
     CatalogoMotivosView,
     WarrantyRulesView, WarrantyRuleDetailView, DevicesMergeView,
     WorkResumenView, WorkObjectivesView, WorkAlertRulesView, GlobalSearchView,
+    ColasNovedadesView,
     BejermanIngressCompaniesView, BejermanPdfOutputSettingsView, BejermanJobsView, BejermanJobRetryView,
+    BejermanJobCancelView, BejermanJobDiagnoseView, BejermanPartidaStockView,
     BejermanPdfQueueStatusView, BejermanPdfQueueRetryView,
     BejermanRemitoProcessesView, BejermanRemitoProcessRetryView, BejermanArticleMappingsView, BejermanArticlesView,
     BejermanPurchaseProvidersView, BejermanPurchaseOrdersView, BejermanPurchaseArticlesView, BejermanPurchaseEntriesView,
@@ -91,14 +95,19 @@ from .views import (
     BejermanPurchaseHistoryView,
     IngresoRisStatusView, IngresoRisPreflightPayloadView, IngresoRisPreflightView,
     IngresoRisPreflightCustomerFixView, IngresoRisPreflightArticleFixView,
-    IngresoRisEmitirView, IngresoRisPdfView, IngresoRisPrintView, SerialBarcodePdfView, IngresoBarcodePdfView,
+    IngresoRisEmitirView, IngresoRisPdfView, IngresoRisLotePdfView, IngresoRisPrintView, IngresoRisLotePrintView,
+    SerialBarcodePdfView, IngresoBarcodePdfView,
     NuevoIngresoLoteView,
     DeliveryOrdersView, DeliveryOrderDriveSyncView, DeliveryOrderDetailView, DeliveryOrderExitRemitoPdfView, DeliveryOrderPreparedView, DeliveryOrderRemitosView, DeliveryOrderDeliveredView,
+    BejermanRemitoSerialSearchView,
     DeliveryOrderInvoicedView, DeliveryOrdersBatchInvoicedView, DeliveryOrderNotBillableView, DeliveryOrderBillingPostponementView,
     DeliveryOrderBillingReactivationView, DeliveryOrderCancelView, DeliveryOrderRemitoLocationView,
+    DeliveryOrderPriorityView,
     DeliveryOrderCommercialCorrectionView,
     DeliveryOrderItemArticleView, DeliveryOrderItemPartidasView,
-    DeliveryOrderBejermanRemitoView, DeliveryOrderBejermanArticlesView, DeliveryOrderBejermanDepositsView, DeliveryOrderBejermanArticleStockView,
+    DeliveryOrderBejermanRemitoView, DeliveryOrderBejermanRemitoJobView,
+    DeliveryOrderBejermanRemitoPreflightView,
+    DeliveryOrderBejermanArticlesView, DeliveryOrderBejermanDepositsView, DeliveryOrderBejermanArticleStockView,
     DeliveryOrderRentalEquipmentView,
     DeliveryOrderBejermanRemitoHistoryView, DeliveryOrderBejermanRemitoPdfView, DeliveryOrderBejermanRemitoPrintView,
     DeliveryOrderRemitoPdfView, DeliveryOrderRemitoPrintView,
@@ -111,13 +120,23 @@ from .views import (
     RouteSheetLocationDetailView,
 )
 
+from .views.ingreso_conflicts_views import (
+    IngresoConflictoEvidenciaView,
+    IngresoConflictoResolverView,
+)
 from .views.devices_views import (
     DeviceDirectCreateView,
+    DeviceStockCandidatosView,
     DeviceIdentificadoresView,
     DevicesListView,
     DeviceMgVentaView,
     DeviceMgReactivarView,
 )
+from .views.devices_alta_masiva_views import (
+    DeviceAltaMasivaValidarView,
+    DeviceAltaMasivaView,
+)
+from .views.delivery_order_partidas_masivas_views import DeliveryOrderPartidasMasivasValidarView
 from .views.preventivos_views import (
     DevicePreventivoPlanView,
     DevicePreventivoRevisionCreateView,
@@ -216,6 +235,9 @@ urlpatterns = [
     path("bejerman/pdf-queue/<path:document_key>/retry/", BejermanPdfQueueRetryView.as_view()),
     path("bejerman/jobs/", BejermanJobsView.as_view()),
     path("bejerman/jobs/<int:job_id>/retry/", BejermanJobRetryView.as_view()),
+    path("bejerman/jobs/<int:job_id>/cancel/", BejermanJobCancelView.as_view()),
+    path("bejerman/jobs/<int:job_id>/diagnose/", BejermanJobDiagnoseView.as_view()),
+    path("bejerman/partidas/stock/", BejermanPartidaStockView.as_view()),
     path("bejerman/remitos/", BejermanRemitoProcessesView.as_view()),
     path("bejerman/remitos/<str:source>/<str:process_id>/retry/", BejermanRemitoProcessRetryView.as_view()),
     path("bejerman/articles/", BejermanArticlesView.as_view()),
@@ -243,8 +265,12 @@ urlpatterns = [
     path("ordenes-entrega/bejerman-articulos/", DeliveryOrderBejermanArticlesView.as_view()),
     path("ordenes-entrega/bejerman-depositos/", DeliveryOrderBejermanDepositsView.as_view()),
     path("ordenes-entrega/bejerman-articulos-stock/", DeliveryOrderBejermanArticleStockView.as_view()),
+    path("ordenes-entrega/partidas-masivas/validar/", DeliveryOrderPartidasMasivasValidarView.as_view()),
     path("ordenes-entrega/alquiler/equipos-disponibles/", DeliveryOrderRentalEquipmentView.as_view()),
     path("ordenes-entrega/remito-bejerman/", DeliveryOrderBejermanRemitoView.as_view()),
+    path("ordenes-entrega/remito-bejerman/preflight/", DeliveryOrderBejermanRemitoPreflightView.as_view()),
+    # Antes de la ruta con <str:group_id>: "jobs" no es un group_id.
+    path("ordenes-entrega/remito-bejerman/jobs/<str:job_id>/", DeliveryOrderBejermanRemitoJobView.as_view()),
     path("ordenes-entrega/remito-bejerman/historial/", DeliveryOrderBejermanRemitoHistoryView.as_view()),
     path("ordenes-entrega/remito-bejerman/<str:group_id>/pdf/", DeliveryOrderBejermanRemitoPdfView.as_view()),
     path("ordenes-entrega/remito-bejerman/<str:group_id>/print/", DeliveryOrderBejermanRemitoPrintView.as_view()),
@@ -256,6 +282,7 @@ urlpatterns = [
     path("ordenes-entrega/<str:order_id>/", DeliveryOrderDetailView.as_view()),
     path("ordenes-entrega/<str:order_id>/preparar/", DeliveryOrderPreparedView.as_view()),
     path("ordenes-entrega/<str:order_id>/remitos/", DeliveryOrderRemitosView.as_view()),
+    path("bejerman/remitos/buscar-por-serie/", BejermanRemitoSerialSearchView.as_view()),
     path("ordenes-entrega/<str:order_id>/entregar/", DeliveryOrderDeliveredView.as_view()),
     path("ordenes-entrega/<str:order_id>/facturar/", DeliveryOrderInvoicedView.as_view()),
     path("ordenes-entrega/<str:order_id>/no-facturar/", DeliveryOrderNotBillableView.as_view()),
@@ -263,6 +290,7 @@ urlpatterns = [
     path("ordenes-entrega/<str:order_id>/reactivar-facturacion/", DeliveryOrderBillingReactivationView.as_view()),
     path("ordenes-entrega/<str:order_id>/cancelar/", DeliveryOrderCancelView.as_view()),
     path("ordenes-entrega/<str:order_id>/remito-ubicacion/", DeliveryOrderRemitoLocationView.as_view()),
+    path("ordenes-entrega/<str:order_id>/prioridad/", DeliveryOrderPriorityView.as_view()),
     path("ordenes-entrega/<str:order_id>/correccion-comercial/", DeliveryOrderCommercialCorrectionView.as_view()),
     path("ordenes-entrega/<str:order_id>/items/<str:item_id>/articulo/", DeliveryOrderItemArticleView.as_view()),
     path("ordenes-entrega/<str:order_id>/items/<str:item_id>/partidas/", DeliveryOrderItemPartidasView.as_view()),
@@ -298,6 +326,11 @@ urlpatterns = [
     path("ingresos/<int:ingreso_id>/baja/", DarBajaIngresoView.as_view()),
     path("ingresos/<int:ingreso_id>/alta/", DarAltaIngresoView.as_view()),
     path("ingresos/<int:ingreso_id>/convertir-propio-mg/", IngresoConvertirPropioMgView.as_view()),
+    path("ingresos/<int:ingreso_id>/cambio-equipo/", IngresoCambioEquipoView.as_view()),
+    path(
+        "ingresos/<int:ingreso_id>/cambio-equipo/candidatos/",
+        IngresoCambioEquipoCandidatosView.as_view(),
+    ),
     path("ingresos/<int:ingreso_id>/correcciones-historicas/", IngresoCorreccionesHistoricasView.as_view()),
 
     # presupuestos
@@ -314,6 +347,8 @@ urlpatterns = [
     # listados operativos
     path("clientes/", CustomersListView.as_view()),
     path("trabajo/resumen/", WorkResumenView.as_view()),
+    # Contador de novedades del sidebar: sólo ids, lo consulta un poll.
+    path("colas/novedades/", ColasNovedadesView.as_view()),
     path("trabajo/objetivos/", WorkObjectivesView.as_view()),
     path("trabajo/reglas-alerta/", WorkAlertRulesView.as_view()),
     path("notificaciones/", NotificacionesView.as_view()),
@@ -348,6 +383,9 @@ urlpatterns = [
     path("equipos/<int:device_id>/mg/venta/", DeviceMgVentaView.as_view()),
     path("equipos/<int:device_id>/mg/reactivar/", DeviceMgReactivarView.as_view()),
     path("devices/alta-directa/", DeviceDirectCreateView.as_view()),
+    path("devices/stock-candidatos/", DeviceStockCandidatosView.as_view()),
+    path("devices/alta-masiva/", DeviceAltaMasivaView.as_view()),
+    path("devices/alta-masiva/validar/", DeviceAltaMasivaValidarView.as_view()),
     path("equipos/<int:device_id>/preventivo-plan/", DevicePreventivoPlanView.as_view()),
     path("equipos/<int:device_id>/preventivo-revisiones/", DevicePreventivoRevisionCreateView.as_view()),
     path("equipos/<int:device_id>/preventivo-repuestos/", DevicePreventivoRepuestosView.as_view()),
@@ -376,6 +414,10 @@ urlpatterns = [
     path("ingresos/ris/preflight/", IngresoRisPreflightPayloadView.as_view()),
     path("ingresos/ris/preflight/customer-fix/", IngresoRisPreflightCustomerFixView.as_view()),
     path("ingresos/ris/preflight/article-fix/", IngresoRisPreflightArticleFixView.as_view()),
+    path("ingresos/conflictos/evidencia/", IngresoConflictoEvidenciaView.as_view()),
+    path("ingresos/conflictos/resolver/", IngresoConflictoResolverView.as_view()),
+    path("ingresos/ris/lote/pdf/", IngresoRisLotePdfView.as_view()),
+    path("ingresos/ris/lote/print/", IngresoRisLotePrintView.as_view()),
     path("ingresos/<int:ingreso_id>/derivar/", DerivarIngresoView.as_view()),
     path("ingresos/<int:ingreso_id>/derivaciones/", DerivacionesPorIngresoView.as_view()),
     path("ingresos/<int:ingreso_id>/derivaciones/<int:deriv_id>/devolver/", DevolverDerivacionView.as_view()),
@@ -451,6 +493,7 @@ urlpatterns = [
     path("ingresos/<int:ingreso_id>/alquiler/accesorios/<int:item_id>/", IngresoAlquilerAccesorioDetailView.as_view()),
     # diagnóstico y corrección del RTA/stock de alquiler en Bejerman
     path("ingresos/<int:ingreso_id>/alquiler/remito/", IngresoAlquilerRemitoView.as_view()),
+    path("ingresos/<int:ingreso_id>/alquiler/remito/pdf/", IngresoAlquilerRemitoPdfView.as_view()),
     path("ingresos/<int:ingreso_id>/alquiler/remito/accion/", IngresoAlquilerRemitoAccionView.as_view()),
     path("accesorios/buscar/", BuscarAccesorioPorReferenciaView.as_view()),
     path("ingresos/<int:ingreso_id>/fotos/", IngresoMediaListCreateView.as_view()),

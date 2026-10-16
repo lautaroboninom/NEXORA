@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
@@ -21,7 +21,25 @@ from django.conf import settings
 from django.utils import timezone
 
 from .bejerman_companies import company_for_key, require_company
+from .bejerman_partida_grafias import stock_partida_sin_distinguir_mayusculas
 from .bejerman_documents import is_transient_pdf_lookup_message
+from .bejerman_remito_legends import (
+    SERVICE_INGRESS_TITLE,
+    SERVICE_RELEASE_RESOLUTION_LABELS,
+    accessory_legend_lines,
+    delivery_article_legend_lines,
+    delivery_order_general_legend_lines,
+    delivery_order_legend,
+    group_rental_order_items_by_article,
+    rental_item_legend,
+    service_ingress_equipment_legend_lines,
+    service_ingress_main_legend,
+    service_ingress_reason_legend,
+    service_release_item_legend,
+    service_release_legend,
+    service_release_order_reference,
+    service_release_resolution_label,
+)
 from .bejerman_pdf_remote import (
     is_remote_pdf_path,
     read_remote_pdf,
@@ -74,6 +92,56 @@ class BejermanSdkConfigError(BejermanSdkError):
 
 class BejermanSdkUnavailable(BejermanSdkError):
     pass
+
+
+class BejermanSdkTransportUnavailable(BejermanSdkUnavailable):
+    """El pedido no llegó a ejecutarse: el servicio no estaba en pie.
+
+    Se distingue del resto de las fallas de red porque no deja ningún efecto en
+    Bejerman (no se abrió la operación del SDK) y porque suele durar segundos,
+    así que es la única que se puede repetir sola sin arriesgar un duplicado.
+    """
+
+
+# `requests.ConnectionError` tapa dos situaciones muy distintas: que la conexión no se
+# haya podido abrir (servicio caído, DNS, puerto cerrado) y que se haya cortado con el
+# pedido **ya en vuelo**. Sólo la primera permite afirmar que la operación no se ejecutó.
+# La segunda puede dejar un comprobante emitido del otro lado, y tratarla como "no pasó
+# nada" hace que se le diga al operador que reintente una emisión que quizá ya entró.
+_IN_FLIGHT_CONNECTION_MARKERS = (
+    "connection aborted",
+    "connection reset",
+    "remotedisconnected",
+    "remote end closed connection",
+    "response ended prematurely",
+    "broken pipe",
+)
+
+
+def _connection_error_was_in_flight(exc: BaseException) -> bool:
+    """¿El corte ocurrió con el pedido ya mandado?
+
+    Se recorre toda la cadena: requests envuelve el error de urllib3 en `args[0]`, no
+    siempre en `__cause__`. Ante la duda devuelve False, que es el comportamiento
+    histórico (reintentable); lo que se busca acá es reconocer los cortes que sí
+    pudieron dejar efecto.
+    """
+    seen: set[int] = set()
+    pending: list[Any] = [exc]
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (ConnectionResetError, BrokenPipeError)):
+            return True
+        texto = str(current).lower()
+        if any(marker in texto for marker in _IN_FLIGHT_CONNECTION_MARKERS):
+            return True
+        pending.append(current.__cause__)
+        pending.append(current.__context__)
+        pending.extend(getattr(current, "args", ()))
+    return False
 
 
 class BejermanSdkResponseError(BejermanSdkError):
@@ -136,6 +204,11 @@ def parse_soap_response(xml_text: str) -> dict[str, str]:
 
 
 def is_ok_response(response: dict[str, Any]) -> bool:
+    # `Resultado` manda: un ERROR con un texto que suena a éxito no alcanza para
+    # dar el comprobante por emitido (lo fija
+    # test_sdk_acepta_aviso_de_importacion_correcta_como_ok). Pero tampoco es un
+    # rechazo limpio: ver `is_bejerman_imported_but_not_ok`, que es lo que manda
+    # esos casos a revisión en vez de darlos por fallados.
     resultado = _clean(response.get("Resultado")).upper()
     error = _clean(response.get("ErrorMsg"))
     return resultado.startswith("OK") and (not error or is_bejerman_success_message(error))
@@ -174,6 +247,48 @@ def is_bejerman_sdk_race_message(value: Any) -> bool:
     return any(marker in text for marker in _SDK_RACE_MARKERS)
 
 
+# El SDK corre como servicio WCF bajo IIS. Cuando el pool se recicla, se queda
+# sin memoria o el host no llega a activarse, IIS contesta un HTTP 500 con
+# `System.ServiceModel.ServiceActivationException` (a veces un 502/503/504 del
+# proxy) *antes* de instanciar el servicio: el pedido nunca se ejecutó. Son
+# fallas de segundos y la única respuesta razonable es reintentar sola.
+_TRANSPORT_TRANSIENT_MARKERS = (
+    "serviceactivationexception",
+    "servertoobusyexception",
+    "serverbusyexception",
+    "service unavailable",
+    "servicio no disponible",
+    "the service is unavailable",
+    "bad gateway",
+    "gateway timeout",
+)
+
+# 502/504 los devuelve un intermediario que nunca entregó el pedido; 503 es el
+# propio IIS avisando que no puede atender. Ninguno llegó a la lógica del SDK.
+_TRANSPORT_TRANSIENT_STATUSES = frozenset({502, 503, 504})
+
+
+def is_bejerman_transport_transient_message(value: Any) -> bool:
+    text = remove_accents(as_string(value)).lower()
+    return any(marker in text for marker in _TRANSPORT_TRANSIENT_MARKERS)
+
+
+def is_transient_http_failure(status_code: Any, body: Any = "") -> bool:
+    """Si esa respuesta HTTP es un servicio caído y no un rechazo de Bejerman.
+
+    Un 500 a secas puede ser un error de negocio devuelto como fault, así que
+    sólo cuenta como transitorio cuando el cuerpo nombra una falla de
+    activación o de saturación del host."""
+
+    try:
+        status = int(status_code)
+    except (TypeError, ValueError):
+        return False
+    if status in _TRANSPORT_TRANSIENT_STATUSES:
+        return True
+    return status >= 500 and is_bejerman_transport_transient_message(as_string(body)[:2000])
+
+
 # La consulta interna de WSListarComprobantesJSON está rota en algunas
 # instalaciones de Bejerman (columnas inexistentes / ORDER BY con UNION).
 _SALES_QUERY_SCHEMA_MARKERS = ("IMPORTE_TOTAL", "ConvMonLocal", "CabVenta.", "ORDER BY items must appear")
@@ -200,6 +315,26 @@ def is_bejerman_customer_resolution_message(value: Any) -> bool:
     return any(marker in text for marker in _CUSTOMER_RESOLUTION_MARKERS)
 
 
+# Estos tres no son una demora de la consulta: son campos que faltan en la ficha del
+# cliente en Bejerman. Distinguirlos importa porque el consejo es el opuesto —
+# reintentar no los arregla nunca, hay que completar la ficha en el ERP.
+_CUSTOMER_MASTER_DATA_FIELDS = (
+    ("customer_vat_missing", "la situación de IVA"),
+    ("customer_document_type_missing", "el tipo de documento"),
+    ("customer_document_missing", "el número de documento (CUIT/DNI)"),
+)
+
+
+def bejerman_customer_missing_master_field(value: Any) -> str:
+    """El campo que le falta a la ficha del cliente, o '' si el error es otro."""
+
+    text = remove_accents(as_string(value)).lower()
+    for marker, label in _CUSTOMER_MASTER_DATA_FIELDS:
+        if marker in text:
+            return label
+    return ""
+
+
 _PARTIDA_INEXISTENTE_MARKERS = ("partida inexistente",)
 
 
@@ -214,6 +349,56 @@ _STOCK_INSUFICIENTE_MARKERS = ("no hay stock suficiente",)
 def is_bejerman_stock_insuficiente_message(value: Any) -> bool:
     text = remove_accents(as_string(value)).lower()
     return any(marker in text for marker in _STOCK_INSUFICIENTE_MARKERS)
+
+
+# Bejerman rechaza el comprobante porque ya lo tiene. Dicho de otro modo: el
+# estado que queríamos alcanzar ya está. Tratarlo como fallo es lo que deja
+# procesos reintentándose para siempre contra una pared que en realidad es la
+# meta — y, peor, invita a emitir un duplicado "para destrabarlo".
+#
+# Aparece con dos textos distintos:
+#   - "El comprobante no se importó debido a que ya existe en la empresa."
+#     (comprobantes de venta con número manual: RIS/RDA en modo `register`)
+#   - "El mismo ya existe en la empresa debido a una importación anterior."
+#     (importador de stock: dedupe por `Comprobante_IdOrigen`)
+_ALREADY_IMPORTED_MARKERS = (
+    "ya existe en la empresa",
+    "importacion anterior",
+    "ya fue importado",
+    "ya ha sido importado",
+)
+
+
+def is_bejerman_already_imported_message(value: Any) -> bool:
+    text = remove_accents(as_string(value)).lower()
+    return any(marker in text for marker in _ALREADY_IMPORTED_MARKERS)
+
+
+# Rechazos que NEXORA levanta **armando** el comprobante, antes de que salga
+# ningún pedido al SDK: falta la situación de IVA en la ficha del cliente, el
+# código de vendedor no es válido, el artículo no está resuelto. Saber que son
+# previos al envío importa para una sola cosa, pero central: con estos
+# comprobantes Bejerman nunca se enteró de nada, así que el intento se puede
+# cerrar sin miedo a estar tapando un remito emitido.
+_LOCAL_PRECHECK_FAILURE_CODES = (
+    "BEJERMAN_CUSTOMER_NOT_FOUND",
+    "BEJERMAN_CUSTOMER_VAT_MISSING",
+    "BEJERMAN_CUSTOMER_DOCUMENT_TYPE_MISSING",
+    "BEJERMAN_CUSTOMER_DOCUMENT_MISSING",
+    "BEJERMAN_OCCASIONAL_CUSTOMER_NAME_MISSING",
+    "BEJERMAN_OCCASIONAL_CUSTOMER_DOCUMENT_MISSING",
+    "INVALID_SELLER_CODE",
+    "INVALID_SELLER_CODE_LENGTH",
+    "SERVICE_INGRESS_ARTICLE_REQUIRED",
+    "DELIVERY_ORDERS_REQUIRED",
+    "INCOMPATIBLE_DELIVERY_REMITO_CURRENCY",
+    "DELIVERY_REMITO_EXCHANGE_RATE_REQUIRED",
+)
+
+
+def is_bejerman_local_precheck_failure(value: Any) -> bool:
+    text = as_string(value).upper()
+    return any(code in text for code in _LOCAL_PRECHECK_FAILURE_CODES)
 
 
 # Mismo defecto de bloqueo de tablas que la "carrera expCuotasV" (ver
@@ -255,10 +440,49 @@ def _sdk_race_retry_delay_ms() -> int:
     return value if value >= 0 else 1200
 
 
+def _sdk_transport_retry_attempts() -> int:
+    try:
+        value = int(_setting("BEJERMAN_SDK_TRANSPORT_RETRY_ATTEMPTS", 2))
+    except (TypeError, ValueError):
+        return 2
+    return value if value >= 0 else 2
+
+
+def _sdk_transport_retry_delay_ms() -> int:
+    try:
+        value = int(_setting("BEJERMAN_SDK_TRANSPORT_RETRY_DELAY_MS", 700))
+    except (TypeError, ValueError):
+        return 700
+    return value if value >= 0 else 700
+
+
+def is_retryable_sdk_operation(operacion: Any) -> bool:
+    return _clean(operacion).upper() in _SDK_RETRYABLE_OPERATIONS
+
+
 def is_bejerman_success_message(value: Any) -> bool:
     text = remove_accents(as_string(value)).lower()
     text = re.sub(r"\s+", " ", text).strip()
     return "comprobante se importo correctamente" in text
+
+
+def is_bejerman_imported_but_not_ok(response: dict[str, Any]) -> bool:
+    """Bejerman marcó la respuesta como error y en el mismo mensaje dice que el
+    comprobante entró.
+
+    Pasa con *"El comprobante se importó correctamente. La Fecha de
+    Contabilización se modificó ya que debe ser posterior a la del último cierre
+    del Libro IVA Ventas."*: la advertencia de la fecha ensucia el resultado
+    aunque el alta se hizo. No alcanza para dar el comprobante por emitido —el
+    número no viene— pero tratarlo como un fallo común es peor: el comprobante
+    queda vivo en Bejerman, invisible para NEXORA, y el siguiente intento lo
+    duplica. Es exactamente el caso que existe la revisión manual para atender
+    (OS 28884, 04/08/2026)."""
+
+    if is_ok_response(response):
+        return False
+    error = _clean(response.get("ErrorMsg")) or _clean(response.get("Resultado"))
+    return bool(error) and is_bejerman_success_message(error)
 
 
 def parse_json_maybe(raw: Any) -> Any:
@@ -497,7 +721,14 @@ class BejermanSDKClient:
             return resolve_user_bejerman_workstation(int(self.actor_user_id))
         return _clean(_setting("BEJERMAN_WORKSTATION")) or _clean(_setting("BEJERMAN_SERVICE_WORKSTATION"))
 
-    def _post(self, action: str, body: str) -> dict[str, str]:
+    def _post(self, action: str, body: str, *, retry_transport: bool = False) -> dict[str, str]:
+        """Manda el sobre SOAP; con `retry_transport` repite si el servicio no estaba en pie.
+
+        El reintento se pide explícitamente y sólo para operaciones sin efecto
+        (ver `_SDK_RETRYABLE_OPERATIONS` y `register`): repetir una emisión a
+        ciegas podría duplicar un comprobante.
+        """
+
         if not self.endpoint_url:
             raise BejermanSdkConfigError("BEJERMAN_WSDL_URL requerido")
         envelope = (
@@ -505,6 +736,21 @@ class BejermanSDKClient:
             f"<s:Body>{body}</s:Body>"
             "</s:Envelope>"
         )
+        retries = _sdk_transport_retry_attempts() if retry_transport else 0
+        for attempt in range(retries + 1):
+            try:
+                return self._post_once(action, envelope)
+            except BejermanSdkTransportUnavailable as exc:
+                if attempt >= retries:
+                    raise
+                logger.info(
+                    "bejerman_sdk_transport_retry",
+                    extra={"bejerman_action": action, "attempt": attempt + 1, "error": str(exc)[:300]},
+                )
+                time.sleep(_sdk_transport_retry_delay_ms() * (attempt + 1) / 1000)
+        raise BejermanSdkUnavailable("Bejerman no respondió al pedido SOAP")  # inalcanzable
+
+    def _post_once(self, action: str, envelope: str) -> dict[str, str]:
         try:
             response = self._http.post(
                 self.endpoint_url,
@@ -512,6 +758,17 @@ class BejermanSDKClient:
                 headers={"Content-Type": 'text/xml; charset="utf-8"', "SOAPAction": action},
                 timeout=self.timeout,
             )
+        except requests.ConnectionError as exc:
+            # No se llegó a mandar el cuerpo (host caído, conexión cortada al
+            # abrir). Un timeout de lectura no entra acá a propósito: ahí el
+            # pedido sí viajó y repetirlo alarga la espera del usuario.
+            #
+            # Un reset con el pedido en vuelo también llega como ConnectionError, y ese
+            # NO se puede dar por no ejecutado: se degrada a la falla genérica para no
+            # invitar a reintentar una emisión que quizá entró.
+            if _connection_error_was_in_flight(exc):
+                raise BejermanSdkUnavailable(f"Error HTTP Bejerman: {exc}") from exc
+            raise BejermanSdkTransportUnavailable(f"Error HTTP Bejerman: {exc}") from exc
         except requests.RequestException as exc:
             raise BejermanSdkUnavailable(f"Error HTTP Bejerman: {exc}") from exc
         try:
@@ -519,7 +776,10 @@ class BejermanSDKClient:
         except BejermanSdkUnavailable as exc:
             if not response.ok:
                 detail = _response_snippet(response.text) or response.reason or "sin detalle SOAP"
-                raise BejermanSdkUnavailable(f"Error HTTP Bejerman {response.status_code}: {detail}") from exc
+                message = f"Error HTTP Bejerman {response.status_code}: {detail}"
+                if is_transient_http_failure(response.status_code, response.text):
+                    raise BejermanSdkTransportUnavailable(message) from exc
+                raise BejermanSdkUnavailable(message) from exc
             raise
         if not response.ok:
             error = (
@@ -529,6 +789,8 @@ class BejermanSDKClient:
                 or response.reason
                 or "sin detalle SOAP"
             )
+            if is_transient_http_failure(response.status_code, f"{error} {response.text}"):
+                raise BejermanSdkTransportUnavailable(f"Error HTTP Bejerman {response.status_code}: {error}")
             raise BejermanSdkResponseError(f"HTTP {response.status_code} Bejerman: {error}")
         if not is_ok_response(parsed):
             error = parsed.get("ErrorMsg") or parsed.get("Fault") or parsed.get("Resultado") or "Respuesta no OK de Bejerman"
@@ -549,7 +811,10 @@ class BejermanSDKClient:
             f"<xCodSucursal>{escape(_clean(_setting('BEJERMAN_BRANCH')))}</xCodSucursal>"
             "</EFlexSDK_WSRegistro>"
         )
-        response = self._post(REGISTRO_ACTION, body)
+        # El registro es la primera llamada de cada cliente y la que se come el
+        # host recién reciclado. No toca datos —sólo pide un token—, así que
+        # siempre se puede repetir.
+        response = self._post(REGISTRO_ACTION, body, retry_transport=True)
         token = _clean(response.get("Token"))
         if not token:
             raise BejermanSdkResponseError("Bejerman no devolvió token")
@@ -557,7 +822,7 @@ class BejermanSDKClient:
         return token
 
     def execute(self, circuito: str, operacion: str, *, params: list[Any] | None = None, params_json: Any = None) -> dict[str, str]:
-        retries = _sdk_race_retry_attempts() if _clean(operacion).upper() in _SDK_RETRYABLE_OPERATIONS else 0
+        retries = _sdk_race_retry_attempts() if is_retryable_sdk_operation(operacion) else 0
         for attempt in range(retries + 1):
             try:
                 return self._execute_once(circuito, operacion, params=params, params_json=params_json)
@@ -602,7 +867,7 @@ class BejermanSDKClient:
             "</xRequest>"
             "</EFlexSDK_WSEjecutar>"
         )
-        return self._post(EJECUTAR_ACTION, body)
+        return self._post(EJECUTAR_ACTION, body, retry_transport=is_retryable_sdk_operation(operacion))
 
     def list_comprobantes_ventas(self, filters: list[dict[str, Any]], en_mon_ext: str = "N") -> dict[str, str]:
         return self.execute("VENTAS", "WSListarComprobantesJSON", params_json=[_json_param(filters), en_mon_ext])
@@ -726,7 +991,11 @@ class BejermanSDKClient:
             self._drop_cached_stock()
 
     def obtener_stock_partida(self, partida: str) -> dict[str, str]:
-        return self.execute("STOCK", "ObtenerStockPartida", params=[partida])
+        # El SDK compara la partida distinguiendo mayúsculas: ver bejerman_partida_grafias.
+        return stock_partida_sin_distinguir_mayusculas(
+            lambda grafia: self.execute("STOCK", "ObtenerStockPartida", params=[grafia]),
+            partida,
+        )
 
     def obtener_stock_deposito(self, deposit_code: str) -> dict[str, str]:
         return self.execute("STOCK", "ObtenerStockDeposito", params=[deposit_code])
@@ -804,9 +1073,15 @@ def build_article_code_from_tablas(record: dict[str, Any]) -> str:
     return "-".join([generic, *[item for item in elements if item]])
 
 
+ARTICLE_NAME_FIELDS = (
+    "Articulo_Descripcion", "ArticuloDescripcion", "Descripcion", "Nombre", "Detalle",
+    "Art_Descripcion", "Art_DescripcionGeneral", "ArtDescripcionGeneral",
+)
+
+
 def map_article(record: dict[str, Any]) -> dict[str, Any] | None:
     code = as_string(first_value(record, ("Articulo_Codigo", "ArticuloCodigo", "CodigoArticulo", "Codigo", "Art_Codigo", "CodArticulo"))) or build_article_code_from_tablas(record)
-    name = as_string(first_value(record, ("Articulo_Descripcion", "ArticuloDescripcion", "Descripcion", "Nombre", "Detalle", "Art_Descripcion", "Art_DescripcionGeneral", "ArtDescripcionGeneral")))
+    name = as_string(first_value(record, ARTICLE_NAME_FIELDS))
     description = as_string(first_value(record, ("Articulo_DescripcionAdicional", "DescripcionAdicional", "Observaciones", "Detalle", "Art_DescricpionAdicional", "Art_DescripcionAdicional"))) or name
     if not code and not name:
         return None
@@ -906,7 +1181,7 @@ def _delivery_vat_rate_for_code(value: Any) -> float | None:
     return _delivery_vat_rate_code_map().get(code)
 
 
-def _article_tax_lookup_key(value: Any) -> str:
+def _article_lookup_key(value: Any) -> str:
     return normalize_article_code(value) or normalize_search(value)
 
 
@@ -914,7 +1189,7 @@ def build_article_sales_vat_map(
     responses: list[dict[str, Any]] | dict[str, Any],
     article_codes: list[str] | set[str] | tuple[str, ...],
 ) -> dict[str, dict[str, Any]]:
-    wanted = {_article_tax_lookup_key(code) for code in article_codes if _article_tax_lookup_key(code)}
+    wanted = {_article_lookup_key(code) for code in article_codes if _article_lookup_key(code)}
     if not wanted:
         return {}
     response_list = responses if isinstance(responses, list) else [responses]
@@ -924,7 +1199,7 @@ def build_article_sales_vat_map(
             article = map_article(record)
             if not article:
                 continue
-            key = _article_tax_lookup_key(article.get("code"))
+            key = _article_lookup_key(article.get("code"))
             if key in wanted and key not in result:
                 result[key] = {
                     "salesVatType": article.get("salesVatType"),
@@ -932,6 +1207,80 @@ def build_article_sales_vat_map(
                     "salesVatRate": article.get("salesVatRate"),
                     "raw": article.get("raw"),
                 }
+    return result
+
+
+def build_article_description_map(
+    responses: list[dict[str, Any]] | dict[str, Any],
+    article_codes: list[str] | set[str] | tuple[str, ...],
+) -> dict[str, str]:
+    """Descripción que Bejerman tiene registrada para cada código de artículo.
+
+    El nexo entre NEXORA y Bejerman es el **número de artículo**: la descripción que
+    se imprime en el remito sale siempre del maestro de Bejerman, no del texto que
+    quedó guardado en NEXORA cuando se armó el pedido. Ese texto es una foto vieja del
+    catálogo y se desincroniza (un artículo renombrado, o —peor— el mismo código con
+    otro artículo en la otra empresa: en MGBIO el 1206087 salió impreso como "Cánula
+    nasal adulto BESMED" cuando en su maestro es una cánula de traqueotomía).
+
+    Se usa `name` (`Articulo_Descripcion`) y no `description`, que es el texto de la
+    interfaz y le agrega el código al final.
+    """
+
+    wanted = {_article_lookup_key(code) for code in article_codes if _article_lookup_key(code)}
+    if not wanted:
+        return {}
+    response_list = responses if isinstance(responses, list) else [responses]
+    result: dict[str, str] = {}
+    for response in response_list:
+        for record in records_from_response(response):
+            article = map_article(record)
+            if not article:
+                continue
+            key = _article_lookup_key(article.get("code"))
+            description = as_string(article.get("name"))
+            # `map_article` cae al código cuando el artículo no tiene descripción:
+            # eso no es una descripción, así que se deja pasar el texto local.
+            if key in wanted and description and key not in result and _article_lookup_key(description) != key:
+                result[key] = description
+    return result
+
+
+def build_exact_article_description_map(response: dict[str, Any], article_codes: list[str]) -> dict[str, str]:
+    """Descripción literal del maestro para RDA, sin respaldos ni normalización.
+
+    Los códigos se comparan como en el catálogo. El texto se conserva carácter
+    por carácter, incluidos espacios y tildes. Si falta o resulta ambiguo,
+    se rechaza antes de emitir; nunca se reemplaza por un nombre local.
+    """
+    wanted = {_article_lookup_key(code) for code in article_codes}
+    if not wanted or "" in wanted:
+        raise BejermanSdkResponseError("No se puede emitir el RDA: falta el código de artículo.")
+    result: dict[str, str] = {}
+    for record in records_from_response(response):
+        article = map_article(record)
+        key = _article_lookup_key(article.get("code")) if article else ""
+        if key not in wanted:
+            continue
+        description = first_value(record, ARTICLE_NAME_FIELDS)
+        if not isinstance(description, str) or not description.strip():
+            raise BejermanSdkResponseError(f"El artículo {key} no tiene descripción en el catálogo de Bejerman.")
+        if key in result and result[key] != description:
+            raise BejermanSdkResponseError(f"Bejerman devolvió descripciones distintas para el artículo {key}.")
+        # El renglón de ventas de esta instalación es varchar(50), página 1252.
+        # No permitir una sustitución o truncamiento silencioso al persistirlo.
+        try:
+            encoded = description.encode("cp1252", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise BejermanSdkResponseError(
+                f"La descripción del artículo {key} contiene caracteres incompatibles con el renglón de Bejerman."
+            ) from exc
+        if len(encoded) > 50:
+            raise BejermanSdkResponseError(f"La descripción del artículo {key} supera los 50 caracteres del renglón de Bejerman.")
+        result[key] = description
+    missing = sorted(wanted - result.keys())
+    if missing:
+        raise BejermanSdkResponseError("Falta la descripción del maestro de Bejerman para: " + ", ".join(missing))
     return result
 
 
@@ -1078,21 +1427,51 @@ def _sortable_expiration(value: Any) -> str:
     return normalize_date(value) or "9999-12-31"
 
 
+class PartidaIndex:
+    """Partidas indexadas por (depósito, partida) y por partida sola.
+
+    `ObtenerPartidas` devuelve la tabla entera (~40k filas para SEPID) y armar
+    estos dos dicts cuesta unos 35 ms. Hacerlo dentro de
+    `build_article_stock_lots` lo repetía una vez por artículo consultado, así
+    que un listado de equipos de alquiler pagaba el reindexado decenas de veces.
+    Se arma una vez y se reusa para todos los artículos del mismo request.
+    """
+
+    __slots__ = ("by_deposit_partida", "by_partida")
+
+    def __init__(self, partida_rows: list[dict[str, Any]]):
+        by_deposit_partida: dict[str, dict[str, Any]] = {}
+        by_partida: dict[str, dict[str, Any]] = {}
+        for row in partida_rows:
+            by_deposit_partida[_partida_key(row.get("depositCode"), row.get("partida"))] = row
+            key = _partida_only_key(row.get("partida"))
+            current = by_partida.get(key)
+            if not current or (not current.get("expirationDate") and row.get("expirationDate")):
+                by_partida[key] = row
+        self.by_deposit_partida = by_deposit_partida
+        self.by_partida = by_partida
+
+    def lookup(self, deposit_code: Any, partida: Any) -> dict[str, Any] | None:
+        """Partida del depósito pedido, o la misma partida en cualquier otro."""
+        return self.by_deposit_partida.get(_partida_key(deposit_code, partida)) or self.by_partida.get(
+            _partida_only_key(partida)
+        )
+
+
+def as_partida_index(partidas: list[dict[str, Any]] | PartidaIndex) -> PartidaIndex:
+    """Acepta el volcado crudo o un índice ya armado."""
+    return partidas if isinstance(partidas, PartidaIndex) else PartidaIndex(partidas)
+
+
 def build_article_stock_lots(
     stock_rows: list[dict[str, Any]],
-    partida_rows: list[dict[str, Any]],
+    partida_rows: list[dict[str, Any]] | PartidaIndex,
     article_code: Any,
     deposit_code: Any,
 ) -> list[dict[str, Any]]:
     normalized_article_code = normalize_article_code(article_code)
     normalized_deposit_code = as_string(deposit_code).upper()
-    partidas_by_key = {_partida_key(row.get("depositCode"), row.get("partida")): row for row in partida_rows}
-    partidas_by_partida: dict[str, dict[str, Any]] = {}
-    for row in partida_rows:
-        key = _partida_only_key(row.get("partida"))
-        current = partidas_by_partida.get(key)
-        if not current or (not current.get("expirationDate") and row.get("expirationDate")):
-            partidas_by_partida[key] = row
+    partidas = as_partida_index(partida_rows)
 
     lots: list[dict[str, Any]] = []
     for row in stock_rows:
@@ -1108,9 +1487,7 @@ def build_article_stock_lots(
         effective_stock = available if available is not None else real
         if effective_stock is None or effective_stock <= 0:
             continue
-        partida_row = partidas_by_key.get(_partida_key(row.get("depositCode"), partida)) or partidas_by_partida.get(
-            _partida_only_key(partida)
-        )
+        partida_row = partidas.lookup(row.get("depositCode"), partida)
         lots.append(
             {
                 "articleCode": row.get("articleCode") or as_string(article_code),
@@ -2355,6 +2732,9 @@ def equipment_label(equipment: dict[str, Any]) -> str:
 
 
 def equipment_article_description(equipment: dict[str, Any], fallback: str) -> str:
+    exact = equipment.get("bejermanMasterDescription")
+    if isinstance(exact, str) and exact.strip():
+        return exact
     # El código de artículo es la referencia maestra: si Bejerman ya tiene registrada una
     # descripción para ese código (mappedArticleName), esa es la que se manda, para que la
     # línea del comprobante coincida con lo que Bejerman resuelve por código en sus propias
@@ -2369,72 +2749,6 @@ def equipment_article_description(equipment: dict[str, Any], fallback: str) -> s
     model_text = " ".join(part for part in (as_string(equipment.get("model")), as_string(equipment.get("variant"))) if part)
     detail = " | ".join(part for part in (as_string(equipment.get("equipmentType")), as_string(equipment.get("brand")), model_text) if part)
     return detail or as_string(equipment.get("articleName")) or fallback
-
-
-SERVICE_RELEASE_RESOLUTION_LABELS = {
-    "controlado sin defecto": "controlado sin defecto",
-    "controlado_sin_defecto": "controlado sin defecto",
-    "no se encontro falla": "controlado sin defecto",
-    "no_se_encontro_falla": "controlado sin defecto",
-    "no reparado": "sin reparar",
-    "no_reparado": "sin reparar",
-    "sin reparar": "sin reparar",
-    "sin_reparar": "sin reparar",
-    "reparado": "reparado",
-}
-
-REMITO_ITEM_SEPARATOR = "------------------------------"
-SERVICE_RELEASE_LEGEND_SEPARATOR = REMITO_ITEM_SEPARATOR
-
-
-def service_release_resolution_label(value: Any) -> str:
-    raw = as_string(value)
-    normalized = normalize_search(raw).replace("-", " ").replace("_", " ")
-    compact = normalized.replace(" ", "_")
-    return SERVICE_RELEASE_RESOLUTION_LABELS.get(compact) or SERVICE_RELEASE_RESOLUTION_LABELS.get(normalized) or "reparado"
-
-
-def service_release_legend(order: dict[str, Any]) -> str:
-    resolution = (
-        order.get("serviceResolution")
-        or order.get("rawPedido")
-        or order.get("resolution")
-        or order.get("resolucion")
-    )
-    return f"Se entrega {service_release_resolution_label(resolution)}"
-
-
-def service_release_order_reference(order: dict[str, Any], item: dict[str, Any] | None = None) -> str:
-    item = item or {}
-    candidates = (
-        item.get("ingresoId"),
-        item.get("ingreso_id"),
-        item.get("sourceReference"),
-        item.get("source_reference"),
-        order.get("ingresoId"),
-        order.get("ingreso_id"),
-        order.get("sourceReference"),
-        order.get("source_reference"),
-        order.get("orderNumber"),
-        order.get("order_number"),
-    )
-    for candidate in candidates:
-        text = as_string(candidate)
-        if not text:
-            continue
-        try:
-            return f"OS-{int(text):05d}"
-        except (TypeError, ValueError):
-            pass
-        match = re.search(r"\bOS[\s-]*(\d+)\b", text, re.IGNORECASE)
-        if match:
-            return f"OS-{int(match.group(1)):05d}"
-    return ""
-
-
-def service_release_item_legend(order: dict[str, Any], item: dict[str, Any]) -> str:
-    reference = service_release_order_reference(order, item)
-    return " ".join(part for part in (service_release_legend(order), reference) if part)
 
 
 def service_release_equipment_line(value: Any, fallback: Any = "") -> str:
@@ -2491,24 +2805,45 @@ def legend_line(common: dict[str, Any], text: str) -> dict[str, Any]:
     }
 
 
-def item_separator_line(common: dict[str, Any]) -> dict[str, Any]:
-    return legend_line(common, REMITO_ITEM_SEPARATOR)
+def append_remito_legend_lines(
+    items: list[dict[str, Any]],
+    *,
+    tipo: str,
+    letter: str,
+    point: str,
+    issue_date: str,
+    customer_code: str,
+    sort_order: int,
+    lines: Iterable[Any],
+) -> int:
+    """Serializa leyendas visibles de forma uniforme y devuelve el próximo orden.
+
+    La composición de los textos vive en ``bejerman_remito_legends``; este
+    adaptador concentra la forma técnica ``Item_Tipo='L'`` que exige el SDK.
+    """
+
+    for raw_line in lines:
+        text = as_string(raw_line)
+        if not text:
+            continue
+        items.append(
+            legend_line(
+                item_common(tipo, letter, point, issue_date, customer_code, sort_order),
+                text,
+            )
+        )
+        sort_order += 1
+    return sort_order
 
 
-def accessory_legend_lines(accessories: Any) -> list[str]:
-    text = as_string(accessories)
-    if not text:
-        return []
-    parts = [part.strip() for part in re.split(r"\s*[;,]\s*", text) if part.strip()]
-    if not parts:
-        parts = [text]
-    return [f"Accesorios: {part}" for part in parts]
-
-
-# Bejerman's ventas SDK represents some stock-ingress remitos with negative
-# item quantities. RIS is a service ingress and must add stock, so it stays
-# positive; otherwise Bejerman treats it as an exit and asks for prior stock.
-DEFAULT_SDK_NEGATIVE_QUANTITY_TYPES = "RD,RDN,RDA"
+# En el circuito de ventas, Bejerman mueve el stock al revés del signo del renglón:
+# +1 saca del depósito y -1 mete. Por eso los comprobantes que ingresan equipos
+# (las devoluciones RD/RDN/RDA y el RIS de servicio técnico) viajan en negativo.
+# Medido en SBDASEP: los RIS que entraron a STR tienen sdv_CantUM1 = -1 y movimiento +1.
+# Con +1 el RIS es una salida de STR: Bejerman lo rechaza con "No hay stock suficiente
+# en la partida" y, si igual lo deja pasar, la partida queda en -1 (OS 29878,
+# RIS 00004-00005485, 15/10/2026). Los importes y los totales usan siempre la magnitud.
+DEFAULT_SDK_NEGATIVE_QUANTITY_TYPES = "RD,RDN,RDA,RIS"
 DEFAULT_EMISSION_NEGATIVE_QUANTITY_TYPES = DEFAULT_SDK_NEGATIVE_QUANTITY_TYPES
 
 
@@ -2563,47 +2898,6 @@ def resolve_equipment_partida(equipment: dict[str, Any] | None) -> str:
     return as_string(equipment.get("serial")) or as_string(equipment.get("internalNumber"))
 
 
-def service_ingress_reason_legend(
-    equipment: dict[str, Any] | None,
-    *,
-    payload: dict[str, Any] | None = None,
-    profile: dict[str, Any] | None = None,
-) -> str:
-    equipment = equipment or {}
-    payload = payload or {}
-    profile = profile or {}
-    reason = (
-        as_string(equipment.get("repairReason"))
-        or as_string(equipment.get("motivo"))
-        or as_string(payload.get("repairReason"))
-        or as_string(payload.get("motivo"))
-    )
-    profile_type = as_string(profile.get("type")).upper()
-    profile_key = as_string(profile.get("key")).lower()
-    if not reason and (profile_key in {"rda", "rdn"} or profile_type in {"RDA", "RDN"}):
-        reason = as_string(profile.get("reason"))
-    return f"Motivo de ingreso: {reason}" if reason else ""
-
-
-def service_ingress_equipment_legend_lines(equipment: dict[str, Any] | None, *, os_text: Any = "", partida: Any = "", reason: str = "") -> list[str]:
-    equipment = equipment or {}
-    serial = as_string(equipment.get("serial"))
-    internal = as_string(equipment.get("internalNumber"))
-    identifier = as_string(partida) or resolve_equipment_partida(equipment)
-    lines: list[str] = []
-    if reason:
-        lines.append(reason)
-    os_value = as_string(os_text)
-    if os_value:
-        lines.append(f"OS {os_value}")
-        if identifier:
-            label = "N/S" if serial and identifier == serial else "Partida"
-            lines.append(f"{label}: {identifier}")
-    if internal and internal != identifier:
-        lines.append(f"Interno: {internal}")
-    return lines
-
-
 def _service_ingress_partida_or_error(tipo: str, article_code: str, deposit: str, equipment: dict[str, Any]) -> str:
     partida = resolve_equipment_partida(equipment)
     if not partida:
@@ -2641,27 +2935,24 @@ def build_service_ingress_comprobante(payload: dict[str, Any], customer_fields: 
     partida = _service_ingress_partida_or_error(tipo, article_code, deposit, equipment) if update_stock and not equipments else ""
     serial_for_column = resolve_equipment_partida(equipment) if not partida else ""
     article_quantity = sdk_signed_article_quantity(tipo)
-    ingreso_id_text = as_string(payload.get("ingresoId"))
-    ingreso_line = "Ingreso a servicio técnico"
-    if ingreso_id_text:
-        ingreso_line = f"{ingreso_line} OS {ingreso_id_text}"
-    items = [
-        item_separator_line(item_common(tipo, letter, point, issue_date, payload.get("customerCode"), 1)),
-        legend_line(item_common(tipo, letter, point, issue_date, payload.get("customerCode"), 2), ingreso_line),
-    ]
-    sort_order = 3
-    reason_line = service_ingress_reason_legend(equipment, payload=payload, profile=profile_payload)
-    if reason_line:
-        items.append(legend_line(item_common(tipo, letter, point, issue_date, payload.get("customerCode"), sort_order), reason_line))
-        sort_order += 1
-    for detail_line in service_ingress_equipment_legend_lines(
-        equipment,
-        os_text="",
-        partida=partida,
-        reason="",
-    ):
-        items.append(legend_line(item_common(tipo, letter, point, issue_date, payload.get("customerCode"), sort_order), detail_line))
-        sort_order += 1
+    # Mismo criterio que en el camino por lote: si el equipo arrastra un conflicto de ingreso
+    # abierto, el comprobante sale sin número de OS.
+    ingreso_id_text = "" if as_bool(equipment.get("suppressOsLabel")) else as_string(payload.get("ingresoId"))
+    items: list[dict[str, Any]] = []
+    sort_order = append_remito_legend_lines(
+        items,
+        tipo=tipo,
+        letter=letter,
+        point=point,
+        issue_date=issue_date,
+        customer_code=payload.get("customerCode"),
+        sort_order=1,
+        lines=[
+            service_ingress_main_legend(ingreso_id_text),
+            service_ingress_reason_legend(equipment, payload=payload, profile=profile_payload),
+            *service_ingress_equipment_legend_lines(equipment, partida=partida, include_internal=tipo.upper() != "RDA"),
+        ],
+    )
     items.append(
         {
             **item_common(tipo, letter, point, issue_date, payload.get("customerCode"), sort_order),
@@ -2744,37 +3035,49 @@ def build_service_ingress_comprobante(payload: dict[str, Any], customer_fields: 
                 "Item_DatosAdicionales": None,
             }
 
-        items = [
-            legend_line(
-                item_common(tipo, letter, point, issue_date, payload.get("customerCode"), 1),
-                "Se recibe para servicio técnico:",
-            )
-        ]
-        sort_order = 2
+        items = []
+        sort_order = append_remito_legend_lines(
+            items,
+            tipo=tipo,
+            letter=letter,
+            point=point,
+            issue_date=issue_date,
+            customer_code=payload.get("customerCode"),
+            sort_order=1,
+            lines=[SERVICE_INGRESS_TITLE],
+        )
         compact_legends = as_bool(payload.get("compactServiceIngressLegends"))
         for equipment_item in equipments:
             if not compact_legends:
-                items.append(
-                    item_separator_line(
-                        item_common(tipo, letter, point, issue_date, payload.get("customerCode"), sort_order)
-                    )
+                # `suppressOsLabel` marca los equipos cuya OS anterior quedó abierta: el renglón
+                # sale sin número de OS hasta que se resuelva cuál de las dos órdenes vale.
+                # Sin este corte el fallback a `ingresoId` volvería a imprimirla igual.
+                os_text = (
+                    ""
+                    if as_bool(equipment_item.get("suppressOsLabel"))
+                    else as_string(equipment_item.get("osLabel")) or as_string(equipment_item.get("ingresoId"))
                 )
-                sort_order += 1
-                os_text = as_string(equipment_item.get("osLabel")) or as_string(equipment_item.get("ingresoId"))
-                for detail_line in service_ingress_equipment_legend_lines(equipment_item, os_text=os_text):
-                    items.append(legend_line(item_common(tipo, letter, point, issue_date, payload.get("customerCode"), sort_order), detail_line))
-                    sort_order += 1
-                reason_line = service_ingress_reason_legend(equipment_item, profile=profile_payload)
-                if reason_line:
-                    items.append(legend_line(item_common(tipo, letter, point, issue_date, payload.get("customerCode"), sort_order), reason_line))
-                    sort_order += 1
-                for accessory_line in accessory_legend_lines(equipment_item.get("accessories")):
-                    items.append(legend_line(item_common(tipo, letter, point, issue_date, payload.get("customerCode"), sort_order), accessory_line))
-                    sort_order += 1
-                comments = as_string(equipment_item.get("comments"))
-                if comments:
-                    items.append(legend_line(item_common(tipo, letter, point, issue_date, payload.get("customerCode"), sort_order), comments))
-                    sort_order += 1
+                sort_order = append_remito_legend_lines(
+                    items,
+                    tipo=tipo,
+                    letter=letter,
+                    point=point,
+                    issue_date=issue_date,
+                    customer_code=payload.get("customerCode"),
+                    sort_order=sort_order,
+                    lines=[
+                        *service_ingress_equipment_legend_lines(equipment_item, os_text=os_text, include_internal=tipo.upper() != "RDA"),
+                        service_ingress_reason_legend(equipment_item, payload=payload, profile=profile_payload),
+                        *accessory_legend_lines(equipment_item.get("accessories")),
+                        as_string(equipment_item.get("comments")),
+                    ],
+                )
+            elif tipo.upper() == "RDA":
+                sort_order = append_remito_legend_lines(
+                    items, tipo=tipo, letter=letter, point=point, issue_date=issue_date,
+                    customer_code=payload.get("customerCode"), sort_order=sort_order,
+                    lines=[service_ingress_reason_legend(equipment_item, payload=payload, profile=profile_payload)],
+                )
             items.append(batch_article_line(item_common(tipo, letter, point, issue_date, payload.get("customerCode"), sort_order), equipment_item))
             sort_order += 1
 
@@ -2983,11 +3286,24 @@ def delivery_remito_config(default_profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def article_description_for(article_code: Any, article_descriptions: dict[str, str] | None) -> str:
+    """Busca en el mapa de `build_article_description_map` con las mismas variantes
+    de código que usa el IVA de venta, que es donde se vio que los códigos llegan
+    escritos de más de una forma."""
+
+    if not article_descriptions:
+        return ""
+    for key in (_article_lookup_key(article_code), normalize_search(article_code), as_string(article_code)):
+        if key and as_string(article_descriptions.get(key)):
+            return as_string(article_descriptions[key])
+    return ""
+
+
 def _lookup_article_sales_vat(article_code: Any, article_tax_by_code: dict[str, dict[str, Any]] | None) -> dict[str, Any]:
     if not article_tax_by_code:
         return {}
     lookup_keys = [
-        _article_tax_lookup_key(article_code),
+        _article_lookup_key(article_code),
         normalize_search(article_code),
         as_string(article_code),
     ]
@@ -3094,13 +3410,6 @@ def _delivery_unit_price_number(value: Any) -> float:
     return float(_delivery_decimal(value).quantize(DELIVERY_UNIT_PRICE_QUANT, rounding=ROUND_HALF_UP))
 
 
-def _delivery_rt_uses_tax_included_amounts(profile: dict[str, Any], customer_fields: dict[str, str]) -> bool:
-    if as_string(profile.get("type")).upper() != "RT":
-        return False
-    customer_vat_status = as_string(customer_fields.get("Cliente_SitIVA")).upper()
-    return bool(customer_vat_status and customer_vat_status != "1")
-
-
 def _validate_delivery_comprobante_amounts(comprobante: dict[str, Any]) -> None:
     article_items = [
         item
@@ -3130,6 +3439,7 @@ def build_delivery_remito_comprobante(
     config: dict[str, Any],
     customer_fields: dict[str, str] | None = None,
     article_tax_by_code: dict[str, dict[str, Any]] | None = None,
+    article_descriptions: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     customer_fields = customer_fields or {}
     orders = request.get("orders") or []
@@ -3142,7 +3452,6 @@ def build_delivery_remito_comprobante(
         raise BejermanSdkResponseError("INVALID_SELLER_CODE_LENGTH")
     first_type = orders[0].get("deliveryType") or "sale"
     profile = _profile_for_delivery_type(first_type, config)
-    tax_included_rt = _delivery_rt_uses_tax_included_amounts(profile, customer_fields)
     issue_date = normalize_date(request.get("issueDate")) or timezone.localdate().isoformat()
     item_price_currencies = _delivery_item_price_currencies(request, orders)
     if len(item_price_currencies) != 1:
@@ -3158,36 +3467,49 @@ def build_delivery_remito_comprobante(
     sort_order = 1
     total = Decimal("0")
     tax_total = Decimal("0")
+    customer_uses_gross_unit_price = as_string(customer_fields.get("Cliente_SitIVA")) in {"5", "6"}
     for order in orders:
         is_service_release = order.get("deliveryType") == "service_release"
+        is_sale = order.get("deliveryType") == "sale"
         if not is_service_release:
-            items.append(
-                item_separator_line(
-                    item_common(
-                        profile["type"],
-                        config["letter"],
-                        profile["pointOfSale"],
-                        issue_date,
-                        request.get("customerCode"),
-                        sort_order,
-                    )
-                )
+            header_lines = (
+                [*delivery_order_general_legend_lines(order)]
+                if is_sale
+                else [delivery_order_legend(order), *delivery_order_general_legend_lines(order)]
             )
-            sort_order += 1
-            legend = " - ".join(
-                part
-                for part in (
-                    f"Orden {order.get('orderNumber')}",
-                    f"Ref {order.get('sourceReference')}" if order.get("sourceReference") else "",
-                    f"Equipo {order.get('equipmentModel')}" if order.get("equipmentModel") else "",
-                    f"Serie {order.get('equipmentSerial')}" if order.get("equipmentSerial") else "",
+            header_lines = [line for line in header_lines if line]
+            if header_lines:
+                sort_order = append_remito_legend_lines(
+                    items,
+                    tipo=profile["type"],
+                    letter=config["letter"],
+                    point=profile["pointOfSale"],
+                    issue_date=issue_date,
+                    customer_code=request.get("customerCode"),
+                    sort_order=sort_order,
+                    lines=header_lines,
                 )
-                if part
-            )
-            items.append(legend_line(item_common(profile["type"], config["letter"], profile["pointOfSale"], issue_date, request.get("customerCode"), sort_order), legend))
-            sort_order += 1
-        for item in order.get("items") or []:
+        order_items = order.get("items") or []
+        if (order.get("deliveryType") or "").lower() == "rental":
+            order_items = group_rental_order_items_by_article(order_items)
+        seen_article_groups: set[str] = set()
+        for item in order_items:
             article_code = as_string(item.get("articleCode"))
+            article_key = (article_code or as_string(item.get("description"))).strip().lower()
+            if article_key and article_key not in seen_article_groups:
+                seen_article_groups.add(article_key)
+                article_legend_lines = delivery_article_legend_lines(item, order)
+                if article_legend_lines:
+                    sort_order = append_remito_legend_lines(
+                        items,
+                        tipo=profile["type"],
+                        letter=config["letter"],
+                        point=profile["pointOfSale"],
+                        issue_date=issue_date,
+                        customer_code=request.get("customerCode"),
+                        sort_order=sort_order,
+                        lines=article_legend_lines,
+                    )
             quantity = _positive_quantity(item.get("quantity"))
             unit_price = _amount(item.get("unitPrice"))
             item_currency = _delivery_price_currency(item.get("priceCurrency") or price_currency)
@@ -3196,7 +3518,15 @@ def build_delivery_remito_comprobante(
             omit_partida = as_nullable_bool(item.get("articleRequiresPartida")) is False and not explicit_partida and not (item.get("partidas") or [])
             partida = "" if omit_partida else as_string(explicit_partida or item.get("equipmentSerial") or order.get("equipmentSerial"))
             item_deposit = as_string(item.get("stockDepositCode")) or profile["deposit"]
-            article_name = as_string(item.get("articleName")) or as_string(item.get("description")) or article_code
+            # La descripción del maestro de Bejerman manda sobre el texto guardado en
+            # NEXORA: el vínculo entre los dos sistemas es el código de artículo, y el
+            # texto local es una foto del catálogo al momento de armar el pedido.
+            article_name = (
+                article_description_for(article_code, article_descriptions)
+                or as_string(item.get("articleName"))
+                or as_string(item.get("description"))
+                or article_code
+            )
             if is_service_release:
                 article_name = service_release_equipment_line(article_name, item.get("description") or article_code)
             line_defs: list[tuple[float, str, str]] = []
@@ -3221,42 +3551,39 @@ def build_delivery_remito_comprobante(
                 line_defs = [(quantity, partida, item_deposit)]
             for line_quantity, line_partida, line_deposit in line_defs:
                 if is_service_release:
-                    items.append(
-                        legend_line(
-                            item_common(
-                                profile["type"],
-                                config["letter"],
-                                profile["pointOfSale"],
-                                issue_date,
-                                request.get("customerCode"),
-                                sort_order,
-                            ),
-                            service_release_item_legend(order, item),
-                        )
+                    sort_order = append_remito_legend_lines(
+                        items,
+                        tipo=profile["type"],
+                        letter=config["letter"],
+                        point=profile["pointOfSale"],
+                        issue_date=issue_date,
+                        customer_code=request.get("customerCode"),
+                        sort_order=sort_order,
+                        lines=[service_release_item_legend(order, item)],
                     )
-                    sort_order += 1
                 signed_line_quantity = sdk_signed_article_quantity(profile["type"], line_quantity)
                 vat = _delivery_item_sales_vat(item, article_code, article_tax_by_code) if article_code else {"type": "1", "rate": 0}
                 quantity_decimal = _delivery_decimal(line_quantity)
                 unit_price_decimal = _delivery_decimal(unit_price)
                 discount_decimal = _delivery_decimal(discount_percent)
                 vat_rate_decimal = _delivery_decimal(vat["rate"])
-                if tax_included_rt:
-                    item_unit_price = unit_price_decimal * (Decimal("1") + vat_rate_decimal / Decimal("100"))
-                    gross_amount = quantity_decimal * item_unit_price
-                    discount_amount = _delivery_money(gross_amount * discount_decimal / Decimal("100"))
-                    amount = _delivery_money(gross_amount - discount_amount)
-                    final_unit_price = item_unit_price * (Decimal("1") - discount_decimal / Decimal("100"))
-                    item_vat_rate = Decimal("0")
-                    vat_amount = Decimal("0")
-                else:
-                    item_unit_price = unit_price_decimal
-                    gross_amount = quantity_decimal * item_unit_price
-                    discount_amount = _delivery_money(gross_amount * discount_decimal / Decimal("100"))
-                    amount = _delivery_money(gross_amount - discount_amount)
-                    final_unit_price = item_unit_price * (Decimal("1") - discount_decimal / Decimal("100"))
-                    item_vat_rate = vat_rate_decimal
-                    vat_amount = _delivery_money(amount * vat_rate_decimal / Decimal("100"))
+                # Para SitIVA 5 y 6 el importador de Bejerman interpreta el precio unitario
+                # y Item_Importe como importes con IVA incluido. El neto, la tasa y el
+                # IVA siguen discriminados: poner la tasa en cero rompería la factura
+                # posterior. Los demás clientes mantienen el contrato de precio neto.
+                item_unit_price = unit_price_decimal
+                gross_amount = quantity_decimal * item_unit_price
+                discount_amount = _delivery_money(gross_amount * discount_decimal / Decimal("100"))
+                amount = _delivery_money(gross_amount - discount_amount)
+                final_unit_price = item_unit_price * (Decimal("1") - discount_decimal / Decimal("100"))
+                item_vat_rate = vat_rate_decimal
+                vat_amount = _delivery_money(amount * vat_rate_decimal / Decimal("100"))
+                imported_unit_price = (
+                    item_unit_price * (Decimal("1") + vat_rate_decimal / Decimal("100"))
+                    if customer_uses_gross_unit_price
+                    else item_unit_price
+                )
+                imported_amount = amount + vat_amount if customer_uses_gross_unit_price else amount
                 total += amount
                 tax_total += vat_amount
                 items.append(
@@ -3267,7 +3594,7 @@ def build_delivery_remito_comprobante(
                         "Item_CantidadUM1": signed_line_quantity if article_code else 0,
                         "Item_CantidadUM2": 0,
                         "Item_DescripArticulo": article_name[:250],
-                        "Item_PrecioUnitario": _delivery_unit_price_number(item_unit_price),
+                        "Item_PrecioUnitario": _delivery_unit_price_number(imported_unit_price),
                         "Item_TasaIVAInscrip": float(item_vat_rate),
                         "Item_TasaIVANoInscrip": 0,
                         "Item_ImporteIVAInscrip": _delivery_money_number(vat_amount),
@@ -3284,7 +3611,7 @@ def build_delivery_remito_comprobante(
                         "Item_Deposito": (line_deposit or profile["deposit"]) if article_code else None,
                         "Item_Partida": line_partida or " ",
                         "Item_TasaDescPorItem": discount_percent,
-                        "Item_Importe": _delivery_money_number(amount),
+                        "Item_Importe": _delivery_money_number(imported_amount),
                         "Item_FechaEntrega": issue_date,
                         "Item_Kit": None,
                         "Item_RenglonKit": 0,
@@ -3294,40 +3621,24 @@ def build_delivery_remito_comprobante(
                 )
                 sort_order += 1
                 if article_code and discount_percent > 0:
-                    items.append(
-                        legend_line(
-                            item_common(
-                                profile["type"],
-                                config["letter"],
-                                profile["pointOfSale"],
-                                issue_date,
-                                request.get("customerCode"),
-                                sort_order,
-                            ),
+                    sort_order = append_remito_legend_lines(
+                        items,
+                        tipo=profile["type"],
+                        letter=config["letter"],
+                        point=profile["pointOfSale"],
+                        issue_date=issue_date,
+                        customer_code=request.get("customerCode"),
+                        sort_order=sort_order,
+                        lines=[
                             _delivery_discount_legend(
                                 discount_percent,
                                 float(final_unit_price),
                                 float(amount),
                                 item_currency,
                                 line_quantity,
-                            ),
-                        )
-                    )
-                    sort_order += 1
-                if is_service_release:
-                    items.append(
-                        item_separator_line(
-                            item_common(
-                                profile["type"],
-                                config["letter"],
-                                profile["pointOfSale"],
-                                issue_date,
-                                request.get("customerCode"),
-                                sort_order,
                             )
-                        )
+                        ],
                     )
-                    sort_order += 1
     notes = "\n".join(part for part in (as_string(request.get("notes")), f"NEXORA {request.get('groupId')}", f"Órdenes {', '.join(as_string(order.get('orderNumber')) for order in orders)}") if part)
     comprobante = {
             "Comprobante_Tipo": profile["type"],
@@ -3367,7 +3678,7 @@ def build_delivery_remito_comprobante(
         "comprobante": comprobante,
         "profile": profile,
         "lineCount": len(items),
-        "amountMode": "tax_included" if tax_included_rt else "tax_discriminated",
+        "amountMode": "tax_discriminated",
     }
 
 

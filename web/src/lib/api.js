@@ -62,8 +62,8 @@ import { MOTIVO_OPTIONS } from "./constants";
     if (pathname.includes("/api/cobranzas/remitos/") && pathname.includes("/pdf/")) {
       return {
         title: "Preparando PDF de remito",
-        status: "Consultando Bejerman",
-        detail: "NEXORA está esperando el PDF del remito.",
+        status: "Preparando el PDF en NEXORA",
+        detail: "NEXORA está preparando el PDF del remito para abrirlo cuando esté listo.",
       };
     }
     if (pathname.includes("/api/cobranzas/remitos/")) {
@@ -104,8 +104,8 @@ import { MOTIVO_OPTIONS } from "./constants";
     if (pathname.includes("/api/ordenes-entrega/remito-bejerman/") && pathname.includes("/pdf/")) {
       return {
         title: "Preparando PDF de remito",
-        status: "Consultando Bejerman",
-        detail: "NEXORA está esperando el PDF del remito.",
+        status: "Preparando el PDF en NEXORA",
+        detail: "NEXORA está preparando el PDF del remito para abrirlo cuando esté listo.",
       };
     }
     if (pathname.includes("/api/ordenes-entrega/remito-bejerman/historial/")) {
@@ -113,6 +113,13 @@ import { MOTIVO_OPTIONS } from "./constants";
         title: "Consultando historial de remitos",
         status: "Buscando datos en Bejerman",
         detail: "NEXORA está cargando el historial solicitado.",
+      };
+    }
+    if (pathname.includes("/api/ordenes-entrega/partidas-masivas/")) {
+      return {
+        title: "Validando partidas",
+        status: "Consultando el stock en Bejerman",
+        detail: "NEXORA está revisando cada partida de la lista.",
       };
     }
     if (pathname.includes("/api/ordenes-entrega/bejerman-")) {
@@ -201,6 +208,57 @@ import { MOTIVO_OPTIONS } from "./constants";
     return String(contentType || "").toLowerCase().includes("html") || value.startsWith("<!doctype") || value.startsWith("<html");
   }
 
+  function looksLikeBejermanInternalError(text) {
+    const normalized = String(text || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+    return [
+      "invalid column name",
+      "multi-part identifier",
+      "order by items must appear",
+      "error en la ejecucion",
+      "exception has been thrown by the target of an invocation",
+    ].some((marker) => normalized.includes(marker));
+  }
+
+  function httpErrorMessage(res, data, contentType = "") {
+    const status = Number(res?.status);
+    const gatewayUnavailable = [502, 503, 504].includes(status);
+    const htmlResponse = typeof data === "string" && looksLikeHtmlResponse(data, contentType);
+    if (gatewayUnavailable) {
+      return status === 504
+        ? "El servidor no respondió a tiempo. Reintentá en unos minutos."
+        : "El servidor no está disponible en este momento. Reintentá en unos minutos.";
+    }
+    if (htmlResponse) return `No se pudo completar la solicitud (HTTP ${res.status}).`;
+    return typeof data === "string" ? data : data?.detail || JSON.stringify(data);
+  }
+
+  // Las consultas de catálogo/stock pueden cruzar el proxy antes de que NEXORA
+  // reciba una respuesta de Bejerman. Nunca se debe propagar la página HTML del
+  // gateway al operador: una caída temporal no significa que no haya partidas.
+  export function bejermanLookupErrorMessage(error, fallback = "No se pudo consultar Bejerman.") {
+    const status = Number(error?.status || error?.response?.status);
+    const contentType = error?.response?.headers?.get?.("content-type") || "";
+    const responseData = typeof error?.data === "string" ? error.data : "";
+    const message = String(error?.message || "").trim();
+    const gatewayUnavailable = [502, 503, 504].includes(status);
+    const htmlResponse = looksLikeHtmlResponse(responseData, contentType) || looksLikeHtmlResponse(message, contentType);
+    if (gatewayUnavailable || htmlResponse) {
+      const base = String(fallback || "No se pudo consultar Bejerman").replace(/[.\s]+$/, "");
+      const detail = status === 504
+        ? "Bejerman no respondió a tiempo"
+        : "Bejerman no está disponible en este momento";
+      return `${base}: ${detail}. Reintentá en unos minutos.`;
+    }
+    if (looksLikeBejermanInternalError(message)) {
+      const base = String(fallback || "No se pudo consultar Bejerman").replace(/[.\s]+$/, "");
+      return `${base}: Bejerman devolvió un error interno. Podés completar los datos manualmente o reintentar en unos minutos.`;
+    }
+    return message || fallback;
+  }
+
   /* ===== Token en memoria (compatibilidad) ===== */
   let token = null;
   export const setToken = (t) => {
@@ -276,8 +334,7 @@ import { MOTIVO_OPTIONS } from "./constants";
     }
 
     if (!res.ok) {
-      const msg =
-        typeof data === "string" ? data : data.detail || JSON.stringify(data);
+      const msg = httpErrorMessage(res, data, ct);
       const err = new Error(`${res.status} ${res.statusText}: ${msg}`);
       err.status = res.status;
       err.data = data;
@@ -716,6 +773,10 @@ export const postModelo = (brandId, payloadOrNombre) => {
     api.post("/api/ingresos/ris/preflight/customer-fix/", payload);
   export const postRisPreflightArticleFix = (payload) =>
     api.post("/api/ingresos/ris/preflight/article-fix/", payload);
+  export const postIngresoConflictoEvidencia = (payload) =>
+    api.post("/api/ingresos/conflictos/evidencia/", payload);
+  export const postIngresoConflictoResolver = (payload) =>
+    api.post("/api/ingresos/conflictos/resolver/", payload);
   export const postIngresoRisEmitir = (ingresoId) =>
     api.post(`/api/ingresos/${ingresoId}/ris/emitir/`);
   export const getIngresoRisPdfBlob = (ingresoId) =>
@@ -854,6 +915,10 @@ export const postModelo = (brandId, payloadOrNombre) => {
     params.set("code", code || "");
     const companyKey = opts?.company_key || opts?.companyKey || "";
     if (companyKey) params.set("company_key", companyKey);
+    // Un mismo N/S puede traer dos equipos (el humidificador va con la serie del CPAP).
+    // `device_id` fija cuál, cuando el operador ya eligió.
+    const deviceId = opts?.device_id || opts?.deviceId || "";
+    if (deviceId) params.set("device_id", String(deviceId));
     return api.get(`/api/scan/lookup/?${params.toString()}`);
   };
   // Entregar (requiere remito; opcional factura y fecha; si resolucion=cambio: serial_confirm requerido)
@@ -878,6 +943,8 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const getAprobadosYReparados = () =>
     api.get("/api/ingresos/aprobados-reparados/");
   export const getLiberados = () => api.get("/api/ingresos/liberados/");
+  // Sólo los ids de cada cola, para el indicador de novedades del menú.
+  export const getColasNovedades = () => api.get("/api/colas/novedades/");
   export const getTecnicos = () => api.get("/api/catalogos/tecnicos/");
 
   export const getWorkResumen = (params = {}) => {
@@ -923,8 +990,24 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const putBejermanPdfOutputSettings = (payload = {}) =>
     api.put("/api/bejerman/pdf-output-settings/", payload);
 
-  export const postBejermanJobRetry = (jobId) =>
-    api.post(`/api/bejerman/jobs/${jobId}/retry/`, {});
+  // `{ move_from: "STL" }` cambia antes el origen al depósito donde Bejerman tiene el equipo.
+  export const postBejermanJobRetry = (jobId, payload = {}) =>
+    api.post(`/api/bejerman/jobs/${jobId}/retry/`, payload || {});
+
+  // Cierra una operación que no puede terminar bien nunca (tipo sin implementación,
+  // movimiento que alguien ya hizo a mano en Bejerman). El motivo es obligatorio.
+  export const postBejermanJobCancel = (jobId, reason) =>
+    api.post(`/api/bejerman/jobs/${jobId}/cancel/`, { reason });
+
+  // «Ver en Bejerman»: dónde tiene Bejerman el equipo de la operación. Sólo lee.
+  export const postBejermanJobDiagnose = (jobId) =>
+    api.post(`/api/bejerman/jobs/${jobId}/diagnose/`, {});
+
+  // Stock de una partida en todos los depósitos de Bejerman. Sólo lee.
+  export const getBejermanPartidaStock = (params = {}) => {
+    const qs = buildQuery(params);
+    return api.get(`/api/bejerman/partidas/stock/${qs ? `?${qs}` : ""}`);
+  };
 
   export const getBejermanPdfQueueStatus = (params = {}) => {
     const qs = buildQuery(params);
@@ -1059,6 +1142,18 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const postDeliveryOrderRemitos = (orderId, payload = {}) =>
     api.post(`/api/ordenes-entrega/${encodeURIComponent(orderId)}/remitos/`, payload);
 
+  // Busca en Bejerman el remito ya emitido para un equipo, por serie o por MG: el
+  // operador tiene el equipo en la mano, no el número de comprobante.
+  export const getBejermanRemitosBySerial = ({ serial, flow, companyKey, ingresoId, since } = {}) => {
+    const params = new URLSearchParams();
+    params.set("serial", String(serial ?? "").trim());
+    if (flow) params.set("flow", flow);
+    if (companyKey) params.set("companyKey", companyKey);
+    if (ingresoId) params.set("ingresoId", String(ingresoId));
+    if (since) params.set("since", since);
+    return api.get(`/api/bejerman/remitos/buscar-por-serie/?${params.toString()}`);
+  };
+
   export const postDeliveryOrderDelivered = (orderId, payload = {}) =>
     api.post(`/api/ordenes-entrega/${encodeURIComponent(orderId)}/entregar/`, payload);
 
@@ -1083,6 +1178,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const patchDeliveryOrderRemitoLocation = (orderId, payload = {}) =>
     api.patch(`/api/ordenes-entrega/${encodeURIComponent(orderId)}/remito-ubicacion/`, payload);
 
+  export const patchDeliveryOrderPriority = (orderId, priority) =>
+    api.patch(`/api/ordenes-entrega/${encodeURIComponent(orderId)}/prioridad/`, { priority });
+
   export const patchDeliveryOrderCommercialCorrection = (orderId, payload = {}) =>
     api.patch(`/api/ordenes-entrega/${encodeURIComponent(orderId)}/correccion-comercial/`, payload);
 
@@ -1098,8 +1196,31 @@ export const postModelo = (brandId, payloadOrNombre) => {
       { partidas }
     );
 
+  // Devuelve `{jobId, status}`, no el remito: la emisión corre fuera del request.
+  // Ver `lib/delivery-remito-job.js` para el porqué (pestañas congeladas).
   export const postDeliveryOrderBejermanRemito = (payload = {}) =>
     api.post("/api/ordenes-entrega/remito-bejerman/", payload);
+
+  export const getDeliveryOrderBejermanRemitoJob = (jobId) =>
+    api.get(`/api/ordenes-entrega/remito-bejerman/jobs/${encodeURIComponent(jobId)}/`, {
+      // El sondeo no debe encender el aviso global de "NEXORA está hablando con
+      // Bejerman": ya hay un modal contándolo, y el cartel parpadearía cada segundo.
+      skipBejermanActivity: true,
+    });
+
+  // La consulta simple no toca Bejerman (es la cola de jobs en la base) y no debe
+  // levantar el aviso global; el reintento sí lo toca y puede tardar.
+  export const postDeliveryOrderBejermanRemitoPreflight = (payload = {}) =>
+    api.post("/api/ordenes-entrega/remito-bejerman/preflight/", payload, {
+      skipBejermanActivity: !payload?.retry,
+      bejermanActivity: payload?.retry
+        ? {
+            title: "Sincronizando stock",
+            status: "Reintentando la transferencia en Bejerman",
+            detail: "NEXORA está reintentando mover el equipo al depósito de entrega.",
+          }
+        : null,
+    });
 
   export const getDeliveryOrderRemitoHistory = (params = {}) => {
     const qs = buildQuery(params);
@@ -1120,6 +1241,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
     const qs = buildQuery(params);
     return api.get(`/api/ordenes-entrega/bejerman-articulos-stock/${qs ? `?${qs}` : ""}`);
   };
+
+  export const postDeliveryOrderPartidasMasivasValidar = (payload) =>
+    api.post("/api/ordenes-entrega/partidas-masivas/validar/", payload);
 
   export const getDeliveryOrderRentalAvailableEquipment = (params = {}) => {
     const qs = buildQuery(params);
@@ -1226,6 +1350,20 @@ export const postModelo = (brandId, payloadOrNombre) => {
   };
   export const postDeviceDirectCreate = (payload) =>
     api.post("/api/devices/alta-directa/", payload);
+  // Unidades del stock real de Bejerman para dar de alta un equipo propio nuevo: la serie
+  // sale de la partida que ya está en el depósito, no se tipea.
+  export const getDeviceStockCandidatos = ({ q = "", deposito = "", empresa = "" } = {}) =>
+    api.get(
+      `/api/devices/stock-candidatos/?q=${encodeURIComponent(q || "")}` +
+        `&deposito=${encodeURIComponent(deposito || "")}` +
+        `&empresa=${encodeURIComponent(empresa || "")}`
+    );
+  // Alta masiva de equipos propios: una lista de N/S + MG de un mismo modelo. `validar` no graba
+  // nada; el alta vuelve a validar y, si pasa, mueve el stock VAL->STL en un solo lote.
+  export const getDeviceAltaMasivaConfig = () => api.get("/api/devices/alta-masiva/");
+  export const postDeviceAltaMasivaValidar = (payload) =>
+    api.post("/api/devices/alta-masiva/validar/", payload);
+  export const postDeviceAltaMasiva = (payload) => api.post("/api/devices/alta-masiva/", payload);
   export const postDevicePreventivoPlan = (deviceId, payload) =>
     api.post(`/api/equipos/${deviceId}/preventivo-plan/`, payload);
   export const patchDevicePreventivoPlan = (deviceId, payload) =>
@@ -1275,11 +1413,14 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const patchDeviceIdentificadores = patchDeviceEditable;
   export const postDevicesMerge = (payload) =>
     api.post("/api/devices/merge/", payload);
-  // Check garantía de reparación por N/S
-  export const checkGarantiaReparacion = (numero_serie, numero_interno) => {
+  // Check garantía de reparación por N/S.
+  // El tipo de equipo es opcional y desempata los equipos que comparten serie: el
+  // humidificador entra con la del CPAP y no hereda la garantía de reparación del CPAP.
+  export const checkGarantiaReparacion = (numero_serie, numero_interno, tipo_equipo = "") => {
     const params = new URLSearchParams();
     if (numero_serie) params.set("numero_serie", numero_serie);
     if (numero_interno) params.set("numero_interno", numero_interno);
+    if (tipo_equipo) params.set("tipo_equipo", tipo_equipo);
     const qs = params.toString();
     return api.get(`/api/equipos/garantia-reparacion/${qs ? `?${qs}` : ""}`);
   };
@@ -1326,6 +1467,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
     const qs = remito ? `?remito=${encodeURIComponent(remito)}` : "";
     return api.get(`/api/ingresos/${id}/alquiler/remito/${qs}`);
   }
+
+  export const getIngresoAlquilerRemitoPdfBlob = (id) =>
+    getBlob(`/api/ingresos/${id}/alquiler/remito/pdf/`);
 
   export async function postIngresoAlquilerRemitoAccion(id, payload) {
     return api.post(`/api/ingresos/${id}/alquiler/remito/accion/`, payload);
@@ -1419,7 +1563,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
     api.post(`/api/quotes/${ingresoId}/no-aplica/quitar/`);
 
   // === GET binario (Blob) con auth y cookies ===
-  export async function getBlob(path, opts = {}) {
+  // Devuelve tambin los headers: algunos endpoints (el lote de rdenes de
+  // salida) responden el PDF y cuentan aparte qu sali y qu fall.
+  export async function getBlobWithMeta(path, opts = {}) {
     const res = await fetchWithAuth(path, {
       method: "GET",
       ...opts,
@@ -1444,7 +1590,12 @@ export const postModelo = (brandId, payloadOrNombre) => {
       err.response = res;
       throw err;
     }
-    return await res.blob();
+    return { blob: await res.blob(), headers: res.headers };
+  }
+
+  export async function getBlob(path, opts = {}) {
+    const { blob } = await getBlobWithMeta(path, opts);
+    return blob;
   }
 
   export const postQuoteAnular = (ingresoId) =>
@@ -1455,6 +1606,23 @@ export const postModelo = (brandId, payloadOrNombre) => {
     // body = { resolucion: "reparado" | "no_reparado" | "no_se_encontro_falla" | "presupuesto_rechazado" | "cambio", serial_cambio?: string }
     return api.post(`/api/ingresos/${id}/cerrar/`, body);
   }
+
+  // Cambio de equipo (permuta / parte de pago): se entrega otro equipo y el que trajo el
+  // cliente queda para SEPID. Vincula el equipo entregado de verdad, no una serie suelta.
+  // Lista el stock real de Bejerman (partidas de artículos de equipo), no la tabla local
+  // de equipos: lo que se entrega en un cambio es una unidad vendible.
+  export const getCambioEquipoCandidatos = (ingresoId, term = "", deposito = "") =>
+    api.get(
+      `/api/ingresos/${ingresoId}/cambio-equipo/candidatos/?q=${encodeURIComponent(term || "")}` +
+        `&deposito=${encodeURIComponent(deposito || "")}`
+    );
+
+  // body = { device_id } o { partida, article_code } + destino_viejo y numero_interno_mg
+  export const postCambioEquipo = (ingresoId, body) =>
+    api.post(`/api/ingresos/${ingresoId}/cambio-equipo/`, body);
+
+  export const deleteCambioEquipo = (ingresoId) =>
+    api.del(`/api/ingresos/${ingresoId}/cambio-equipo/`);
 
   // Marcar controlado sin defecto (equipos propios revisados sin falla)
   export async function postMarcarControladoSinDefecto(id) {

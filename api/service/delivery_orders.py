@@ -16,9 +16,11 @@ from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 
 from .bejerman_sdk import bejerman_customer_code_for, is_occasional_customer_name
+from .constants import is_rental_shelf_location_name
 from .bejerman_particular_customers import disable_particular_customer_if_idle
 from .notifications import active_users_for_notification, emit_notification, notification_email_recipients_for_users
 from .notification_email_outbox import queue_notification_email
+from .permissions import resolve_effective_permissions
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,15 @@ PREPARABLE_STATUSES = {"pendiente_armado", "armado_pendiente_entrega"}
 PARTIDA_QUANTITY_TOLERANCE = Decimal("0.0001")
 RENTAL_STOCK_DEPOSIT = "STL"
 RENTAL_UNAVAILABLE_STATES = {"entregado", "alquilado", "baja", "vendido_pendiente_entrega", "vendido_entregado"}
+# Cada motivo va en dos géneros porque el sujeto cambia: "la OS ..." cuando el equipo
+# pasó por taller, "el NS ..." cuando es un equipo dado de alta con su MG y sin OS.
+RENTAL_UNAVAILABLE_STATE_REASONS = {
+    "alquilado": ("ya figura alquilada", "ya figura alquilado"),
+    "entregado": ("ya figura entregada", "ya figura entregado"),
+    "baja": ("figura dada de baja", "figura dado de baja"),
+    "vendido_pendiente_entrega": ("figura vendida y pendiente de entrega", "figura vendido y pendiente de entrega"),
+    "vendido_entregado": ("figura vendida y entregada", "figura vendido y entregado"),
+}
 DELIVERY_TYPE_LABELS = {
     "sale": "Venta",
     "service_release": "Servicio técnico",
@@ -264,11 +275,13 @@ def _user_role(user_id: int | None) -> str:
     return _clean_text(row[0] if row else "").lower()
 
 
-def _require_supervisor(actor_user_id: int | None) -> None:
-    if _user_role(actor_user_id) != "supervisor":
+def _require_commercial_correction_permission(actor_user_id: int | None) -> None:
+    role = _user_role(actor_user_id)
+    permissions = resolve_effective_permissions(user_id=actor_user_id, role=role)
+    if not permissions.get("action.delivery_order.correct_commercial_terms", False):
         raise DeliveryOrderError(
-            "SUPERVISOR_REQUIRED",
-            "Solo el rol supervisor puede corregir precio o plazo de una orden entregada.",
+            "DELIVERY_ORDER_COMMERCIAL_CORRECTION_FORBIDDEN",
+            "No tenés permiso para corregir el precio o el plazo de una orden de entrega.",
             status_code=403,
         )
 
@@ -344,6 +357,13 @@ def _validate_order_partidas_ready(order: dict[str, Any], actor_user_id: int | N
                     status_code=409,
                 )
             if _item_can_omit_catalog_partida(order, item):
+                # El artículo no lleva partida, así que su stock nunca pasa por
+                # `_validate_delivery_partidas_stock` (valida por partida). Sin este chequeo
+                # el renglón llega sin stock hasta la emisión y el que avisa es Bejerman,
+                # con el remito rechazado entero y el cliente esperando: el 12/08/2026 el
+                # artículo 1208009 tenía 18 en VAL para un renglón de 19 y el RT recién
+                # falló al cargar el remito.
+                _validate_order_article_stock_ready(order, item, index, quantity, actor_user_id, stock_cache)
                 continue
             if (
                 delivery_type in {"sale", "demo"}
@@ -441,6 +461,21 @@ def _normalize_order_items(
                 "articleName": _optional_text(item.get("articleName")),
                 "articleRequiresPartida": article_requires_partida,
                 "description": description,
+                "remitoArticleLegend": _optional_text(
+                    item.get("remitoArticleLegend")
+                    if "remitoArticleLegend" in item
+                    else item.get("remito_article_legend")
+                    if "remito_article_legend" in item
+                    else item.get("accessories")
+                    if "accessories" in item
+                    else item.get("equipmentAccessories")
+                    if "equipmentAccessories" in item
+                    else current_item.get("remitoArticleLegend")
+                    if current_item and "remitoArticleLegend" in current_item
+                    else current_item.get("remito_article_legend")
+                    if current_item
+                    else None
+                ),
                 "quantity": quantity,
                 "unitPrice": _decimal(item.get("unitPrice"), "0") if item.get("unitPrice") not in (None, "") else None,
                 "priceCurrency": price_currency,
@@ -513,11 +548,19 @@ def _delivery_article_available_quantity(
     company_key: str,
     actor_user_id: int | None,
     cache: dict[str, Any],
+    *,
+    force_refresh: bool = False,
 ) -> Decimal:
     """Stock real disponible de un artículo en un depósito, sumado en crudo por
     articleCode (sin agrupar por partida) — a diferencia de `_delivery_partida_stock_lots`,
     sirve para artículos que no llevan partida (article_requires_partida=false), que
-    build_article_stock_lots descarta por no tener partida informada."""
+    build_article_stock_lots descarta por no tener partida informada.
+
+    `force_refresh` saltea el cache de stock (30 s, y uno por worker de gunicorn):
+    para *mostrar* números alcanza con el cache, pero para *bloquear* una emisión no,
+    porque el flujo normal del depósito es corregir el stock a mano en Bejerman y
+    volver enseguida a NEXORA. Se baja el depósito una sola vez por tanda: los demás
+    artículos del mismo depósito ya leen el volcado recién traído."""
     from .bejerman_sdk import BejermanSDKClient
     from . import bejerman_catalog_cache
 
@@ -526,9 +569,13 @@ def _delivery_article_available_quantity(
     if client is None:
         client = BejermanSDKClient(company_key=company_key, actor_user_id=actor_user_id)
         company_cache["client"] = client
+    refreshed_deposits = company_cache.setdefault("refreshed_deposits", set())
+    refresh_now = force_refresh and deposit_code not in refreshed_deposits
+    if refresh_now:
+        refreshed_deposits.add(deposit_code)
     target = article_code.casefold()
     total = Decimal("0")
-    for row in bejerman_catalog_cache.stock_rows(client, company_key, deposit_code):
+    for row in bejerman_catalog_cache.stock_rows(client, company_key, deposit_code, force_refresh=refresh_now):
         if str(row.get("articleCode") or "").casefold() != target:
             continue
         total += _decimal(row.get("availableQuantity"), "0")
@@ -541,7 +588,9 @@ def _validate_delivery_partidas_stock(
     delivery_type: str,
     actor_user_id: int | None,
 ) -> None:
-    if delivery_type not in {"sale", "demo"}:
+    # Las reparaciones tambien se validan: el RSS sale de STC y una partida que no esta
+    # ahi no falla al guardar, falla recien al emitir el remito con la orden ya cerrada.
+    if delivery_type not in {"sale", "demo", "service_release"}:
         return
 
     default_deposit = remito_profile_for_type(delivery_type).deposit_code
@@ -568,6 +617,12 @@ def _validate_delivery_partidas_stock(
                 continue
             article_code = _optional_text(item.get("articleCode"))
             if not article_code:
+                if delivery_type == "service_release":
+                    # La orden de una reparación se crea sola al liberar el equipo y su modelo
+                    # puede no tener todavía artículo mapeado. Sin artículo no hay stock contra
+                    # el cual comparar la partida, y el remito lo exige igual antes de emitir:
+                    # bloquear acá dejaría al operador sin poder ni editar la orden.
+                    continue
                 raise DeliveryOrderError(
                     "DELIVERY_ORDER_PARTIDA_ARTICLE_REQUIRED",
                     f"Seleccione un artículo Bejerman antes de cargar partidas en el renglón {item_index}.",
@@ -611,12 +666,17 @@ def _validate_delivery_partidas_stock(
                 }
             lot = lots_by_key[lookup_key].get(request["partida"].casefold())
             if not lot or _stock_quantity(lot.get("availableQuantity")) <= 0:
+                detail = (
+                    f"La partida {request['partida']} no figura con stock positivo para el artículo "
+                    f"{request['articleCode']} en el depósito {request['depositCode']}."
+                )
+                if delivery_type == "service_release":
+                    # El equipo entra a STC recién cuando corre el job de stock que dispara
+                    # "liberado": si todavía no terminó, la partida existe pero sigue en STR.
+                    detail += " Revise que haya terminado la sincronización de stock del equipo liberado."
                 raise DeliveryOrderError(
                     "DELIVERY_ORDER_PARTIDA_NOT_FOUND",
-                    (
-                        f"La partida {request['partida']} no figura con stock positivo para el artículo "
-                        f"{request['articleCode']} en el depósito {request['depositCode']}."
-                    ),
+                    detail,
                     status_code=409,
                 )
             request["lot"] = lot
@@ -626,6 +686,13 @@ def _validate_delivery_partidas_stock(
         raise
     except Exception as exc:
         logger.warning("delivery_order_partida_stock_validation_failed", exc_info=True)
+        if delivery_type == "service_release":
+            # En una venta el operador elige la partida contra el stock, así que sin stock no
+            # hay nada que elegir. En una reparación la partida ya está fijada por la serie del
+            # equipo: si Bejerman no responde, bloquear también dejaría al operador sin poder
+            # editar el cliente o los comentarios de la orden. El chequeo de fondo es el
+            # preflight del remito.
+            return
         raise DeliveryOrderError(
             "DELIVERY_ORDER_PARTIDA_STOCK_UNAVAILABLE",
             "No se pudo verificar stock Bejerman para validar las partidas.",
@@ -928,12 +995,16 @@ def seller_fields_for_delivery_order(
 
 
 def actor_is_delivery_discount_admin(actor_user_id: int | None) -> bool:
+    """Quién puede cargar descuentos por renglón en una orden de entrega.
+
+    Es el permiso editable `action.delivery_order.edit_discounts`. Por defecto lo tienen
+    jefatura, admin, supervisor y ventas: la lista de roles que antes estaba escrita acá.
+    """
     if actor_user_id is None:
         return False
-    with connection.cursor() as cur:
-        cur.execute("SELECT LOWER(TRIM(COALESCE(rol, ''))) FROM users WHERE id = %s", [actor_user_id])
-        row = cur.fetchone()
-    return bool(row and row[0] in {"jefe", "admin", "supervisor", "ventas"})
+    role = _user_role(actor_user_id)
+    permissions = resolve_effective_permissions(user_id=actor_user_id, role=role)
+    return bool(permissions.get("action.delivery_order.edit_discounts", False))
 
 
 def _assert_item_discounts_allowed(
@@ -1082,7 +1153,11 @@ _ENTREGA_SOURCE_ESTADOS = ("liberado", "vendido_pendiente_entrega")
 
 
 def _sync_service_release_ingresos_delivery(
-    ingreso_ids: list[int], remito: str, actor_user_id: int | None
+    ingreso_ids: list[int],
+    remito: str,
+    actor_user_id: int | None,
+    *,
+    fecha_entrega: Any = None,
 ) -> list[int]:
     """Refleja en `ingresos` la entrega ya registrada en una orden de entrega.
 
@@ -1090,6 +1165,11 @@ def _sync_service_release_ingresos_delivery(
     de entregar en vez de facturar. Solo toca ingresos que todavia estan en
     un estado "de partida" (liberado / vendido pendiente de entrega) y nunca
     pisa un remito_salida que ya haya sido cargado por otra via.
+
+    `fecha_entrega` existe para el backfill: en el circuito la entrega esta pasando ahora,
+    pero al corregir una que quedo atras hay que sellar cuando paso de verdad. La garantia
+    de reparacion se calcula con `MAX(fecha_entrega)` a 90 dias, asi que poner hoy haria
+    pasar por reciente una entrega de junio.
     """
     ids: list[int] = []
     for ingreso_id in ingreso_ids:
@@ -1120,14 +1200,14 @@ def _sync_service_release_ingresos_delivery(
 
         synced_ids: list[int] = []
         for ingreso_id in eligible_ids:
-            deteccion = resolve_ingreso_entrega_estado(ingreso_id)
+            deteccion = resolve_ingreso_entrega_estado(ingreso_id, remito_salida=remito)
             estado_to = deteccion["estado_to"]
             sets = [
                 "estado = %s",
                 "remito_salida = COALESCE(NULLIF(remito_salida, ''), %s)",
-                "fecha_entrega = COALESCE(fecha_entrega, CURRENT_TIMESTAMP)",
+                "fecha_entrega = COALESCE(fecha_entrega, %s, CURRENT_TIMESTAMP)",
             ]
-            params: list[Any] = [estado_to, remito]
+            params: list[Any] = [estado_to, remito, fecha_entrega]
             if deteccion["set_alquilado"]:
                 sets.append("alquilado = true")
             if deteccion["clear_alquilado"]:
@@ -1158,6 +1238,102 @@ def _sync_service_release_ingresos_delivery(
                 )
                 """,
                 [ingreso_id, estado_to, actor_user_id, comentario, ingreso_id, estado_to],
+            )
+            synced_ids.append(ingreso_id)
+    return synced_ids
+
+
+# Estados en los que el equipo ya salio por otra puerta: marcarlo alquilado seria mentir.
+_ALQUILER_BLOCKED_ESTADOS = ("baja", "entregado", "vendido_entregado", "vendido_pendiente_entrega")
+
+
+def _sync_rental_ingresos_delivery(
+    ingreso_ids: list[int],
+    remito: str,
+    actor_user_id: int | None,
+    *,
+    alquiler_a: str = "",
+    alquiler_fecha: Any = None,
+) -> list[int]:
+    """Marca alquilado el equipo cuyo RTA quedo registrado solo en la orden de entrega.
+
+    Espejo de `_sync_service_release_ingresos_delivery` para el alquiler y por el mismo
+    motivo: el circuito ya marca el equipo al registrar el remito, pero las ordenes
+    anteriores al 25/08/2026 se quedaron con el numero puesto y el equipo sin marcar, o sea
+    figurando disponible en la Estanteria de Alquiler con el cliente ya usandolo.
+
+    `alquiler_fecha` es la del comprobante, no la de hoy: un alquiler de julio sellado con
+    la fecha del backfill falsea cualquier cuenta de dias alquilados.
+
+    No pisa nada ya cargado —el operador que lo corrigio a mano gana— ni toca un equipo que
+    ya salio por venta o baja. Quien llama decide la elegibilidad del equipo (por ejemplo,
+    descartar los que reingresaron despues del remito): aca solo se escribe.
+    """
+    ids: list[int] = []
+    for ingreso_id in ingreso_ids:
+        _append_unique_int(ids, ingreso_id)
+    remito = _optional_text(remito)
+    if not ids or not remito:
+        return []
+
+    from .bejerman_delivery import _dash_location_id
+
+    dash_id = _dash_location_id()
+    cliente = _clean_text(alquiler_a)
+    synced_ids: list[int] = []
+    # El `FOR UPDATE` de abajo necesita transacción, y un backfill corre en autocommit: sin
+    # esto el UPDATE del equipo se compromete solo y un fallo posterior deja el alquiler
+    # marcado sin su evento. Pasó el 08/09/2026 con la columna generada de `ingreso_events`.
+    with transaction.atomic(), connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, estado
+              FROM ingresos
+             WHERE id = ANY(%s)
+             ORDER BY id
+             FOR UPDATE
+            """,
+            [ids],
+        )
+        for row in _rows(cur):
+            if (row.get("estado") or "").strip().lower() in _ALQUILER_BLOCKED_ESTADOS:
+                continue
+            ingreso_id = int(row["id"])
+            sets = [
+                "estado = 'alquilado'",
+                "alquilado = TRUE",
+                "alquiler_a = COALESCE(NULLIF(alquiler_a, ''), NULLIF(%s, ''))",
+                "alquiler_remito = COALESCE(NULLIF(alquiler_remito, ''), %s)",
+                "remito_salida = COALESCE(NULLIF(remito_salida, ''), %s)",
+                "alquiler_fecha = COALESCE(alquiler_fecha, %s)",
+            ]
+            params: list[Any] = [cliente, remito, remito, alquiler_fecha]
+            if dash_id is not None:
+                # El equipo alquilado no vive en ningun deposito nuestro: ver
+                # `_sync_rental_ingresos_after_remito`, que hace lo mismo en el circuito.
+                sets.append("ubicacion_id = %s")
+                params.append(dash_id)
+            params.append(ingreso_id)
+            cur.execute("UPDATE ingresos SET " + ", ".join(sets) + " WHERE id = %s", params)
+            # Sólo `ticket_id`: en producción `ingreso_events.ingreso_id` es una columna
+            # generada que lo espeja, y escribirla revienta con "cannot insert a non-DEFAULT
+            # value into a generated column". Es el mismo INSERT que
+            # `_insert_rental_delivery_event`, que nunca la nombró.
+            cur.execute(
+                """
+                INSERT INTO ingreso_events (ticket_id, a_estado, usuario_id, comentario)
+                SELECT %s, 'alquilado', %s, %s
+                 WHERE NOT EXISTS (
+                    SELECT 1 FROM ingreso_events
+                     WHERE ticket_id = %s AND a_estado = 'alquilado'
+                 )
+                """,
+                [
+                    ingreso_id,
+                    actor_user_id,
+                    f"Alquiler registrado por RTA Bejerman {remito}",
+                    ingreso_id,
+                ],
             )
             synced_ids.append(ingreso_id)
     return synced_ids
@@ -1465,6 +1641,7 @@ def serialize_order(row: dict[str, Any]) -> dict[str, Any]:
         "remitoPrintUrl": _delivery_order_remito_print_path(order_id) if has_remito else "",
         "bejermanRemitoGroupId": row.get("bejerman_remito_group_id") or "",
         "remitoLocation": row.get("remito_location") or "",
+        "remitoGeneralLegend": row.get("remito_general_legend") or "",
         "invoiceNumber": row.get("invoice_number") or "",
         "billingPostponedUntil": _iso(row.get("billing_postponed_until")),
         "billingPostponedByUserId": row.get("billing_postponed_by_user_id"),
@@ -1487,6 +1664,7 @@ def serialize_order(row: dict[str, Any]) -> dict[str, Any]:
         "invoicedAt": _iso(row.get("invoiced_at")),
         "cancelledAt": _iso(row.get("cancelled_at")),
         "createdAt": _iso(row.get("created_at")),
+        "effectiveSortAt": _iso(row.get("effective_sort_at") or row.get("created_at")),
         "updatedAt": _iso(row.get("updated_at")),
         "serviceReleaseCount": len(service_release_references),
         "serviceReleaseReferences": service_release_references,
@@ -1527,6 +1705,7 @@ def _serialize_item(row: dict[str, Any]) -> dict[str, Any]:
         "articleName": row.get("article_name") or "",
         "articleRequiresPartida": _nullable_bool(row.get("article_requires_partida")),
         "description": row.get("description") or "",
+        "remitoArticleLegend": row.get("remito_article_legend") or "",
         "quantity": float(row.get("quantity") or 0),
         "unitPrice": float(row["unit_price"]) if row.get("unit_price") is not None else None,
         "priceCurrency": _price_currency(row.get("price_currency")),
@@ -2387,6 +2566,10 @@ def _delivery_order_notification(order_id: str, actor_user_id: int | None, kind:
     try:
         order = get_delivery_order(order_id, include_events=False)
         totals = delivery_order_billing_totals(order)
+        # Una orden se crea una sola vez, pero puede quedar lista para facturar
+        # más de una vez (remito nuevo, reemisión). Sin discriminar por remito el
+        # ON CONFLICT del segundo aviso lo descartaba para siempre.
+        dedupe_suffix = ""
         if kind == "created":
             notification_key = "sales_order_created"
             roles = ["recepcion"]
@@ -2400,6 +2583,7 @@ def _delivery_order_notification(order_id: str, actor_user_id: int | None, kind:
         elif kind == "remito_ready":
             notification_key = "sales_order_remito_ready"
             roles = ["cobranzas"]
+            dedupe_suffix = f":{str(order.get('remitoNumber') or '-').strip()}"
             title = f"Entrega lista para facturar {order.get('orderNumber') or order_id}"
             body = (
                 f"{order.get('customerName') or '-'} - remito {order.get('remitoNumber') or '-'}. "
@@ -2429,7 +2613,7 @@ def _delivery_order_notification(order_id: str, actor_user_id: int | None, kind:
             href=href,
             entity_type="delivery_order",
             entity_id=order_id,
-            dedupe_key=f"{notification_key}:sales_order:{order_id}",
+            dedupe_key=f"{notification_key}:sales_order:{order_id}{dedupe_suffix}",
             payload={
                 "orderId": order_id,
                 "orderNumber": order.get("orderNumber"),
@@ -2442,7 +2626,7 @@ def _delivery_order_notification(order_id: str, actor_user_id: int | None, kind:
                 "billingUrl": delivery_order_billing_url(order),
                 "remitoPrintUrl": delivery_order_remito_print_url(order),
             },
-            push=kind == "created",
+            push=True,
         )
         email_queued = 0
         if kind == "remito_ready":
@@ -2741,6 +2925,27 @@ def process_due_delivery_order_billing_postponements(limit: int = 100) -> dict[s
     return {"due": len(due_rows), "notifications": inserted}
 
 
+DELIVERY_ORDER_URGENT_FIRST_SQL = "CASE WHEN o.priority = 'urgente' THEN 0 ELSE 1 END ASC"
+DELIVERY_ORDER_EFFECTIVE_RECENCY_SQL = """
+    CASE
+      WHEN o.delivery_type = 'service_release' THEN GREATEST(
+        o.created_at,
+        COALESCE((
+          SELECT MAX(
+            COALESCE((
+              SELECT MAX(ie.ts)
+                FROM ingreso_events ie
+               WHERE ie.ingreso_id = oi.ingreso_id
+                 AND ie.a_estado = 'liberado'
+            ), oi.created_at)
+          )
+            FROM delivery_order_items oi
+           WHERE oi.order_id = o.id
+        ), o.created_at)
+      )
+      ELSE o.created_at
+    END
+"""
 DELIVERY_ORDER_SORT_MAP = {
     "orden": "NULLIF(LOWER(BTRIM(COALESCE(o.order_number, ''))), '')",
     "cliente": "NULLIF(LOWER(BTRIM(COALESCE(o.customer_name, ''))), '')",
@@ -2770,26 +2975,31 @@ DELIVERY_ORDER_SORT_MAP = {
     """,
     "remito": "NULLIF(LOWER(BTRIM(COALESCE(o.remito_number, ''))), '')",
     "factura": "NULLIF(LOWER(BTRIM(COALESCE(o.invoice_number, ''))), '')",
-    "fecha": "COALESCE(o.order_date::timestamptz, o.created_at)",
+    "fecha": DELIVERY_ORDER_EFFECTIVE_RECENCY_SQL,
 }
 
 
-def delivery_order_order_sql(sort_raw: Any, pending_billing_requested: bool = False) -> str:
+def delivery_order_order_sql(sort_raw: Any, billing_queue_requested: bool = False) -> str:
+    # Las urgentes van siempre primero. Debajo, ventas y servicio técnico quedan
+    # intercaladas según el criterio elegido (por defecto, la más nueva arriba).
     raw = _optional_text(sort_raw) or ""
     sort_field = raw[1:] if raw.startswith("-") else raw
     sort_expression = DELIVERY_ORDER_SORT_MAP.get(sort_field)
     if sort_expression:
         direction = "DESC" if raw.startswith("-") else "ASC"
-        return f"{sort_expression} {direction} NULLS LAST, o.id {direction}"
-    if pending_billing_requested:
-        return """
+        return f"{DELIVERY_ORDER_URGENT_FIRST_SQL}, {sort_expression} {direction} NULLS LAST, o.id {direction}"
+    if billing_queue_requested:
+        # La cola de Facturación atiende primero lo urgente y después lo más viejo.
+        return f"""
+          {DELIVERY_ORDER_URGENT_FIRST_SQL},
           COALESCE(g.generated_at, o.order_date::timestamptz, g.created_at, o.delivered_at, o.created_at) ASC,
           o.order_date ASC NULLS LAST,
           o.created_at ASC,
           o.id ASC
         """
-    return """
-          o.created_at DESC,
+    return f"""
+          {DELIVERY_ORDER_URGENT_FIRST_SQL},
+          {DELIVERY_ORDER_EFFECTIVE_RECENCY_SQL} DESC,
           o.id DESC
         """
 
@@ -2948,7 +3158,9 @@ def list_delivery_orders(filters: dict[str, Any] | None = None) -> dict[str, Any
     limit = max(1, min(200, int(filters.get("limit") or 80)))
     offset = max(0, int(filters.get("offset") or 0))
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
-    order_sql = delivery_order_order_sql(filters.get("sort"), pending_billing_requested)
+    # El orden de cola (más viejo primero) es sólo para Facturación; filtrar por estado
+    # desde Órdenes de entrega mantiene el "más nuevo arriba".
+    order_sql = delivery_order_order_sql(filters.get("sort"), pending_billing_filter or postponed_billing_filter)
     join_sql = "LEFT JOIN bejerman_remito_groups g ON g.id = o.bejerman_remito_group_id" if pending_billing_requested else ""
 
     with connection.cursor() as cur:
@@ -2964,7 +3176,7 @@ def list_delivery_orders(filters: dict[str, Any] | None = None) -> dict[str, Any
         total = int(cur.fetchone()[0])
         cur.execute(
             f"""
-            SELECT o.*
+            SELECT o.*, {DELIVERY_ORDER_EFFECTIVE_RECENCY_SQL} AS effective_sort_at
             FROM delivery_orders o
             {join_sql}
             {where_sql}
@@ -3157,7 +3369,9 @@ def get_delivery_order(
 
 
 @transaction.atomic
-def create_delivery_order(payload: dict[str, Any], actor_user_id: int | None) -> dict[str, Any]:
+def create_delivery_order(
+    payload: dict[str, Any], actor_user_id: int | None, *, validate_partida_stock: bool = True
+) -> dict[str, Any]:
     delivery_type = normalize_delivery_type(payload.get("deliveryType") or payload.get("delivery_type"))
     company_key = normalize_company_key(payload.get("companyKey") or payload.get("company_key"))
     status = normalize_status(payload.get("status") or "pendiente_armado")
@@ -3210,7 +3424,7 @@ def create_delivery_order(payload: dict[str, Any], actor_user_id: int | None) ->
         )
         rental_header = rental_header_from_contexts(rental_contexts)
         equipment_serial = rental_header.get("equipmentSerial")
-    else:
+    elif validate_partida_stock:
         _validate_delivery_partidas_stock(items, company_key, delivery_type, actor_user_id)
     payload_has_seller_code = "sellerCode" in payload or "seller_code" in payload
     payload_seller_code = payload.get("sellerCode") if "sellerCode" in payload else payload.get("seller_code")
@@ -3232,7 +3446,7 @@ def create_delivery_order(payload: dict[str, Any], actor_user_id: int | None) ->
               ingreso_id, device_id, equipment_model, equipment_serial, equipment_internal_number,
               seller_name, seller_code, order_date, operation_company_label, raw_pedido,
               commercial_terms, commercial_price, commercial_exchange_rate, price_currency, commercial_condition, commercial_deadline,
-              status, priority, remito_number, remito_location, invoice_number,
+              status, priority, remito_number, remito_location, remito_general_legend, invoice_number,
               created_by_user_id, prepared_at, delivered_at, invoiced_at
             )
             VALUES (
@@ -3242,7 +3456,7 @@ def create_delivery_order(payload: dict[str, Any], actor_user_id: int | None) ->
               %s, %s, %s, %s, %s, %s,
               %s, %s, %s, %s, %s,
               %s, %s, %s, %s, %s,
-              %s, %s, %s, %s, %s,
+              %s, %s, %s, %s, %s, %s,
               %s,
               CASE WHEN %s IN ('armado_pendiente_entrega','entregado_pendiente_facturacion','entregado_no_facturable','facturado') THEN CURRENT_TIMESTAMP ELSE NULL END,
               CASE WHEN %s IN ('entregado_pendiente_facturacion','entregado_no_facturable','facturado') THEN CURRENT_TIMESTAMP ELSE NULL END,
@@ -3288,6 +3502,7 @@ def create_delivery_order(payload: dict[str, Any], actor_user_id: int | None) ->
                 priority,
                 remito_number,
                 "recepcion" if remito_number else _optional_text(payload.get("remitoLocation")),
+                _optional_text(payload.get("remitoGeneralLegend") or payload.get("remito_general_legend")),
                 invoice_number,
                 actor_user_id,
                 status,
@@ -3300,11 +3515,11 @@ def create_delivery_order(payload: dict[str, Any], actor_user_id: int | None) ->
             cur.execute(
                 """
                 INSERT INTO delivery_order_items (
-                  id, order_id, ingreso_id, device_id, article_code, article_name, article_requires_partida, description, quantity, unit_price, price_currency, discount_percent,
+                  id, order_id, ingreso_id, device_id, article_code, article_name, article_requires_partida, description, remito_article_legend, quantity, unit_price, price_currency, discount_percent,
                   source_text, partida, partida_expiration_date, stock_deposit_code,
                   stock_available_quantity, stock_checked_at, sort_order
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 [
                     item_id,
@@ -3315,6 +3530,7 @@ def create_delivery_order(payload: dict[str, Any], actor_user_id: int | None) ->
                     _optional_text(item.get("articleName")),
                     item["articleRequiresPartida"],
                     item["description"],
+                    _optional_text(item.get("remitoArticleLegend") or item.get("remito_article_legend")),
                     item["quantity"],
                     item["unitPrice"],
                     item["priceCurrency"],
@@ -3607,6 +3823,7 @@ def update_delivery_order(order_id: str, payload: dict[str, Any], actor_user_id:
                    price_currency = %s,
                    commercial_condition = %s,
                    commercial_deadline = %s,
+                   remito_general_legend = %s,
                    priority = %s,
                    status = %s
              WHERE id = %s
@@ -3650,6 +3867,13 @@ def update_delivery_order(order_id: str, payload: dict[str, Any], actor_user_id:
                     else current.get("commercialCondition")
                 ),
                 _optional_text(payload.get("commercialDeadline") if "commercialDeadline" in payload else current.get("commercialDeadline")),
+                _optional_text(
+                    payload.get("remitoGeneralLegend")
+                    if "remitoGeneralLegend" in payload
+                    else payload.get("remito_general_legend")
+                    if "remito_general_legend" in payload
+                    else current.get("remitoGeneralLegend")
+                ),
                 priority,
                 next_status,
                 order_id,
@@ -3671,6 +3895,7 @@ def update_delivery_order(order_id: str, payload: dict[str, Any], actor_user_id:
                            article_name = %s,
                            article_requires_partida = %s,
                            description = %s,
+                           remito_article_legend = %s,
                            quantity = %s,
                            unit_price = %s,
                            price_currency = %s,
@@ -3691,6 +3916,7 @@ def update_delivery_order(order_id: str, payload: dict[str, Any], actor_user_id:
                         item["articleName"],
                         item["articleRequiresPartida"],
                         item["description"],
+                        _optional_text(item.get("remitoArticleLegend") or item.get("remito_article_legend")),
                         item["quantity"],
                         item["unitPrice"],
                         item["priceCurrency"],
@@ -3713,11 +3939,11 @@ def update_delivery_order(order_id: str, payload: dict[str, Any], actor_user_id:
                 cur.execute(
                     """
                     INSERT INTO delivery_order_items (
-                      id, order_id, ingreso_id, device_id, article_code, article_name, article_requires_partida, description, quantity, unit_price, price_currency, discount_percent,
+                      id, order_id, ingreso_id, device_id, article_code, article_name, article_requires_partida, description, remito_article_legend, quantity, unit_price, price_currency, discount_percent,
                       source_text, partida, partida_expiration_date, stock_deposit_code,
                       stock_available_quantity, stock_checked_at, sort_order
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     [
                         item_id,
@@ -3728,6 +3954,7 @@ def update_delivery_order(order_id: str, payload: dict[str, Any], actor_user_id:
                         item["articleName"],
                         item["articleRequiresPartida"],
                         item["description"],
+                        _optional_text(item.get("remitoArticleLegend") or item.get("remito_article_legend")),
                         item["quantity"],
                         item["unitPrice"],
                         item["priceCurrency"],
@@ -3902,7 +4129,7 @@ def _commercial_correction_metadata(
 
 @transaction.atomic
 def correct_delivery_order_commercial_terms(order_id: str, payload: dict[str, Any], actor_user_id: int | None) -> dict[str, Any]:
-    _require_supervisor(actor_user_id)
+    _require_commercial_correction_permission(actor_user_id)
     current = get_delivery_order(order_id, include_events=False, for_update=True)
     _assert_commercial_correction_state(current)
 
@@ -4066,6 +4293,31 @@ def mark_prepared(order_id: str, actor_user_id: int | None, remito_number: str |
                 order_id,
             ],
         )
+    if should_register_manual_remito and manual_remito_metadata:
+        # Tercera puerta al mismo agujero que ya se tapo en `register_delivery_order_remitos`
+        # (alquiler el 25/08, entrega de servicio el 02/09): aca el comprobante se registra
+        # dentro de `mark_prepared`, asi que sin estos syncs el numero queda colgado de la
+        # orden y el equipo nunca se marca ni como alquilado ni como entregado.
+        from .bejerman_delivery import (
+            _sync_rental_devices_after_remito,
+            _sync_rental_ingresos_after_remito,
+            _sync_service_release_ingresos_after_remito,
+        )
+
+        manual_group_id = _optional_text(manual_remito_metadata.get("groupId"))
+        if manual_group_id and effective_remito:
+            manual_delivery_type = normalize_delivery_type(current.get("deliveryType"))
+            if manual_delivery_type == "rental":
+                _sync_rental_ingresos_after_remito(
+                    [order_id], manual_group_id, actor_user_id, effective_remito, None
+                )
+                _sync_rental_devices_after_remito(
+                    [order_id], manual_group_id, actor_user_id, effective_remito
+                )
+            elif manual_delivery_type == "service_release":
+                _sync_service_release_ingresos_after_remito(
+                    [order_id], manual_group_id, actor_user_id, effective_remito
+                )
     create_event(
         order_id,
         actor_user_id,
@@ -4665,6 +4917,40 @@ def update_remito_location(order_id: str, actor_user_id: int | None, remito_loca
 
 
 @transaction.atomic
+def update_delivery_order_priority(order_id: str, actor_user_id: int | None, priority: Any) -> dict[str, Any]:
+    """Marca o quita la urgencia de una orden ya creada, sin tocar nada más.
+
+    Las de servicio técnico nacen siempre "normal" y la urgencia se decide después a mano.
+    "Editar orden" reescribe la orden entera (renglones, partidas, validación de stock), así
+    que para algo tan chico como la prioridad va por acá. Mientras la orden siga pendiente de
+    entrega se puede cambiar aunque ya tenga remito: la urgencia es de la entrega física.
+    """
+    next_priority = normalize_priority(priority)
+    current = get_delivery_order(order_id, include_events=False, for_update=True)
+    if current.get("status") not in EDITABLE_STATUSES:
+        raise DeliveryOrderError(
+            "DELIVERY_ORDER_PRIORITY_LOCKED",
+            "Sólo se puede cambiar la urgencia de una orden pendiente de entrega.",
+            status_code=409,
+        )
+    previous_priority = current.get("priority") or "normal"
+    if previous_priority == next_priority:
+        return get_delivery_order(order_id)
+    with connection.cursor() as cur:
+        cur.execute(
+            "UPDATE delivery_orders SET priority = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+            [next_priority, order_id],
+        )
+    create_event(
+        order_id,
+        actor_user_id,
+        "delivery_order_priority_updated",
+        metadata={"previousPriority": previous_priority, "priority": next_priority},
+    )
+    return get_delivery_order(order_id)
+
+
+@transaction.atomic
 def update_item_article(order_id: str, item_id: str, actor_user_id: int | None, payload: dict[str, Any]) -> dict[str, Any]:
     current = get_delivery_order(order_id, include_events=False, for_update=True)
     _assert_order_editable(current)
@@ -4855,11 +5141,6 @@ def _article_code_key(value: Any) -> str:
     return "".join(char for char in _clean_text(value).upper() if char not in {" ", "-"})
 
 
-def is_rental_shelf_location_name(value: Any) -> bool:
-    text = _clean_text(value).casefold()
-    return "estanter" in text and "alquiler" in text
-
-
 def _equipment_label(row: dict[str, Any]) -> str:
     model_text = " ".join(
         part
@@ -4891,19 +5172,29 @@ def _equipment_detail(row: dict[str, Any]) -> str:
     return " - ".join(part for part in parts if part) or "Equipo"
 
 
-def _article_mapping_for_equipment(row: dict[str, Any], company_key: str = "SEPID") -> dict[str, Any] | None:
-    model_id = row.get("model_id")
-    if not model_id:
-        return None
-    from .bejerman_companies import require_company
-    from .bejerman_sync import normalize_article_variant
-
-    variant = (
+def _equipment_mapping_variant(row: dict[str, Any]) -> str:
+    return (
         _optional_text(row.get("equipo_variante"))
         or _optional_text(row.get("device_variante"))
         or _optional_text(row.get("modelo_variante"))
         or ""
     )
+
+
+def article_mappings_for_equipment_rows(
+    rows: list[dict[str, Any]], company_key: str = "SEPID"
+) -> dict[tuple[Any, str], dict[str, Any]]:
+    """Mapeo modelo+variante -> artículo Bejerman para un lote de filas de equipo.
+
+    Resolverlos fila por fila era un N+1 en los listados de equipos, que trabajan
+    sobre cientos de candidatos. Se indexa por `(model_id, variante_norm)`;
+    `article_mapping_from_rows` resuelve cada fila contra el índice.
+    """
+    from .bejerman_companies import require_company
+
+    model_ids = sorted({row.get("model_id") for row in rows if row.get("model_id")})
+    if not model_ids:
+        return {}
     try:
         resolved_company = require_company(company_key or "SEPID").key
     except ValueError:
@@ -4912,21 +5203,40 @@ def _article_mapping_for_equipment(row: dict[str, Any], company_key: str = "SEPI
         with connection.cursor() as cur:
             cur.execute(
                 """
-                SELECT article_code, article_description
+                SELECT DISTINCT ON (model_id, variante_norm)
+                       model_id, variante_norm, article_code, article_description
                   FROM bejerman_article_mappings
-                 WHERE model_id = %s
-                   AND variante_norm = %s
+                 WHERE model_id = ANY(%s)
                    AND company_key = %s
-                 ORDER BY CASE WHEN match_source = 'manual' THEN 0 ELSE 1 END,
+                 ORDER BY model_id,
+                          variante_norm,
+                          CASE WHEN match_source = 'manual' THEN 0 ELSE 1 END,
                           confirmed_at DESC NULLS LAST,
                           updated_at DESC
-                 LIMIT 1
                 """,
-                [model_id, normalize_article_variant(variant), resolved_company],
+                [list(model_ids), resolved_company],
             )
-            return _one(cur)
+            return {
+                (model_id, variante_norm): {
+                    "article_code": article_code,
+                    "article_description": article_description,
+                }
+                for model_id, variante_norm, article_code, article_description in cur.fetchall()
+            }
     except DatabaseError:
+        return {}
+
+
+def article_mapping_from_rows(
+    mappings: dict[tuple[Any, str], dict[str, Any]], row: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Mapeo de una fila de equipo dentro del índice de `article_mappings_for_equipment_rows`."""
+    from .bejerman_sync import normalize_article_variant
+
+    model_id = row.get("model_id")
+    if not model_id:
         return None
+    return mappings.get((model_id, normalize_article_variant(_equipment_mapping_variant(row))))
 
 
 def rental_equipment_context(ingreso_id: int) -> dict[str, Any] | None:
@@ -4976,7 +5286,8 @@ def rental_item_from_context(row: dict[str, Any], mapping: dict[str, Any], *, st
     return {
         "ingresoId": row.get("ingreso_id"),
         "deviceId": row.get("device_id"),
-        "sourceReference": service_order_reference(row.get("ingreso_id")),
+        # El equipo dado de alta con su MG y sin OS se nombra por el MG.
+        "sourceReference": service_order_reference(row.get("ingreso_id")) or _optional_text(row.get("equipment_internal_number")),
         "companyKey": normalize_company_key(row.get("company_key") or "SEPID"),
         "ownerCustomerId": row.get("owner_customer_id"),
         "ownerCustomerName": row.get("owner_customer_name") or "",
@@ -5003,74 +5314,268 @@ def rental_item_from_context(row: dict[str, Any], mapping: dict[str, Any], *, st
     }
 
 
-def _rental_equipment_contexts_by_serial(serial: str) -> list[dict[str, Any]]:
-    serial_text = _optional_text(serial)
-    if not serial_text:
-        return []
+def _rental_equipment_context_by_serial_sql(where_sql: str) -> str:
+    """Contexto de alquiler de las OS de un equipo, filtrado por `where_sql` sobre `d`.
+
+    Lo comparten la búsqueda de un NS al guardar y la de todos los NS de STL juntos que arma
+    el recuadro "NS disponibles": los dos tienen que leer exactamente las mismas filas.
+    """
     company_expr = "COALESCE(t.empresa_bejerman, 'SEPID')" if _has_table_column("ingresos", "empresa_bejerman") else "'SEPID'"
     has_location = _has_table_column("ingresos", "ubicacion_id")
     has_alquilado = _has_table_column("ingresos", "alquilado")
     location_select = "t.ubicacion_id, COALESCE(loc.nombre, '') AS ubicacion_nombre" if has_location else "NULL AS ubicacion_id, '' AS ubicacion_nombre"
     location_join = "LEFT JOIN locations loc ON loc.id = t.ubicacion_id" if has_location else ""
     alquilado_expr = "COALESCE(t.alquilado, FALSE)" if has_alquilado else "FALSE"
+    return f"""
+        SELECT t.id AS ingreso_id,
+               t.device_id,
+               t.estado,
+               {alquilado_expr} AS alquilado,
+               {company_expr} AS company_key,
+               {location_select},
+               COALESCE(t.equipo_variante, '') AS equipo_variante,
+               c.id AS owner_customer_id,
+               COALESCE(c.razon_social, '') AS owner_customer_name,
+               COALESCE(d.numero_serie, '') AS equipment_serial,
+               COALESCE(d.numero_interno, '') AS equipment_internal_number,
+               d.model_id,
+               COALESCE(d.variante, '') AS device_variante,
+               COALESCE(m.nombre, '') AS modelo,
+               COALESCE(m.tipo_equipo, '') AS tipo_equipo,
+               COALESCE(m.variante, '') AS modelo_variante,
+               COALESCE(b.nombre, '') AS marca
+          FROM ingresos t
+          JOIN devices d ON d.id = t.device_id
+          JOIN customers c ON c.id = d.customer_id
+          LEFT JOIN models m ON m.id = d.model_id
+          LEFT JOIN marcas b ON b.id = d.marca_id
+          {location_join}
+         WHERE {where_sql}
+    """
+
+
+def _rental_equipment_contexts_by_serial(serial: str) -> list[dict[str, Any]]:
+    serial_text = _optional_text(serial)
+    if not serial_text:
+        return []
     with connection.cursor() as cur:
         cur.execute(
-            f"""
-            SELECT t.id AS ingreso_id,
-                   t.device_id,
-                   t.estado,
-                   {alquilado_expr} AS alquilado,
-                   {company_expr} AS company_key,
-                   {location_select},
-                   COALESCE(t.equipo_variante, '') AS equipo_variante,
-                   c.id AS owner_customer_id,
-                   COALESCE(c.razon_social, '') AS owner_customer_name,
-                   COALESCE(d.numero_serie, '') AS equipment_serial,
-                   COALESCE(d.numero_interno, '') AS equipment_internal_number,
-                   d.model_id,
-                   COALESCE(d.variante, '') AS device_variante,
-                   COALESCE(m.nombre, '') AS modelo,
-                   COALESCE(m.tipo_equipo, '') AS tipo_equipo,
-                   COALESCE(m.variante, '') AS modelo_variante,
-                   COALESCE(b.nombre, '') AS marca
-              FROM ingresos t
-              JOIN devices d ON d.id = t.device_id
-              JOIN customers c ON c.id = d.customer_id
-              LEFT JOIN models m ON m.id = d.model_id
-              LEFT JOIN marcas b ON b.id = d.marca_id
-              {location_join}
-             WHERE LOWER(TRIM(COALESCE(d.numero_serie, ''))) = LOWER(TRIM(%s))
-             ORDER BY t.id DESC
-             LIMIT 20
-            """,
+            _rental_equipment_context_by_serial_sql("LOWER(TRIM(COALESCE(d.numero_serie, ''))) = LOWER(TRIM(%s))")
+            + " ORDER BY t.id DESC LIMIT 20",
             [serial_text],
         )
         return _rows(cur)
 
 
-def _rental_context_available(row: dict[str, Any]) -> bool:
+def _rental_device_context_sql(where_sql: str) -> str:
+    """Mismo shape que `rental_equipment_context` pero armado desde `devices`, sin OS.
+
+    Alquilar no exige ingreso: un equipo nuevo se da de alta en Equipos con su MG y se
+    marca alquilado ahí. Sólo se resuelven por acá los equipos que **no** tienen ningún
+    ingreso; el que ya pasó por taller sigue resolviéndose por su OS, que es la que lleva
+    el estado del circuito.
+    """
+    alquilado_expr = "COALESCE(d.alquilado, FALSE)" if _has_table_column("devices", "alquilado") else "FALSE"
+    mg_estado_expr = "COALESCE(d.mg_estado, 'activo')" if _has_table_column("devices", "mg_estado") else "'activo'"
+    has_location = _has_table_column("devices", "ubicacion_id")
+    location_select = "d.ubicacion_id, COALESCE(loc.nombre, '') AS ubicacion_nombre" if has_location else "NULL AS ubicacion_id, '' AS ubicacion_nombre"
+    location_join = "LEFT JOIN locations loc ON loc.id = d.ubicacion_id" if has_location else ""
+    return f"""
+        SELECT NULL::integer AS ingreso_id,
+               d.id AS device_id,
+               '' AS estado,
+               {alquilado_expr} AS alquilado,
+               {mg_estado_expr} AS mg_estado,
+               'SEPID' AS company_key,
+               {location_select},
+               COALESCE(d.variante, '') AS equipo_variante,
+               c.id AS owner_customer_id,
+               COALESCE(c.razon_social, '') AS owner_customer_name,
+               COALESCE(d.numero_serie, '') AS equipment_serial,
+               COALESCE(d.numero_interno, '') AS equipment_internal_number,
+               d.model_id,
+               COALESCE(d.variante, '') AS device_variante,
+               COALESCE(m.nombre, '') AS modelo,
+               COALESCE(m.tipo_equipo, '') AS tipo_equipo,
+               COALESCE(m.variante, '') AS modelo_variante,
+               COALESCE(b.nombre, '') AS marca
+          FROM devices d
+          LEFT JOIN customers c ON c.id = d.customer_id
+          LEFT JOIN models m ON m.id = d.model_id
+          LEFT JOIN marcas b ON b.id = d.marca_id
+          {location_join}
+         WHERE {where_sql}
+           AND NOT EXISTS (SELECT 1 FROM ingresos i WHERE i.device_id = d.id)
+    """
+
+
+def _rental_device_contexts_by_serial(serial: str) -> list[dict[str, Any]]:
+    serial_text = _optional_text(serial)
+    if not serial_text:
+        return []
+    with connection.cursor() as cur:
+        cur.execute(
+            _rental_device_context_sql("LOWER(TRIM(COALESCE(d.numero_serie, ''))) = LOWER(TRIM(%s))")
+            + " ORDER BY d.id DESC LIMIT 20",
+            [serial_text],
+        )
+        return _rows(cur)
+
+
+def rental_device_context(device_id: int) -> dict[str, Any] | None:
+    with connection.cursor() as cur:
+        cur.execute(_rental_device_context_sql("d.id = %s"), [device_id])
+        return _one(cur)
+
+
+def _rental_location_label(row: dict[str, Any]) -> str:
+    # La ubicación "-" (id 10) es la de los equipos que ya no están en la casa: nombrarla
+    # tal cual deja el mensaje diciendo "está en -".
+    name = _clean_text(row.get("ubicacion_nombre"))
+    return name if name and name != "-" else "sin ubicación"
+
+
+def _rental_context_blocker(row: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Por qué ese equipo no sirve para alquilar, o None si sirve.
+
+    Devuelve el código de error y el motivo ya redactado, en femenino (sujeto "la OS") y
+    en masculino (sujeto "el NS", para el equipo sin OS). Son cortes distintos —
+    alquilado, OS cerrada, otra ubicación, MG vendido— y hasta el 25/08/2026 todos
+    contestaban "NS no vinculado a una OS disponible", que no decía cuál era ni qué hacer.
+    """
+    if bool(row.get("alquilado")):
+        return ("RENTAL_EQUIPMENT_NOT_AVAILABLE", *RENTAL_UNAVAILABLE_STATE_REASONS["alquilado"])
+    mg_estado = _clean_text(row.get("mg_estado")).lower()
+    if mg_estado and mg_estado != "activo":
+        motivo = "figura dado de baja del parque MG por venta"
+        return "RENTAL_EQUIPMENT_MG_INACTIVE", motivo, motivo
     estado = _clean_text(row.get("estado")).lower()
-    return (
-        estado not in RENTAL_UNAVAILABLE_STATES
-        and not bool(row.get("alquilado"))
-        and is_rental_shelf_location_name(row.get("ubicacion_nombre"))
-    )
+    if estado in RENTAL_UNAVAILABLE_STATES:
+        generico = f"figura en estado {estado}"
+        return ("RENTAL_EQUIPMENT_NOT_AVAILABLE", *RENTAL_UNAVAILABLE_STATE_REASONS.get(estado, (generico, generico)))
+    if not is_rental_shelf_location_name(row.get("ubicacion_nombre")):
+        motivo = f"está en {_rental_location_label(row)}, no en Estantería de Alquiler"
+        return "RENTAL_EQUIPMENT_NOT_IN_SHELF", motivo, motivo
+    return None
+
+
+def _rental_context_available(row: dict[str, Any]) -> bool:
+    return _rental_context_blocker(row) is None
+
+
+def _rental_blocker_hint(code: str) -> str:
+    if code == "RENTAL_EQUIPMENT_NOT_IN_SHELF":
+        return "Movelo a Estantería de Alquiler o elegí otro equipo."
+    if code == "RENTAL_EQUIPMENT_MG_INACTIVE":
+        return "Reactivá el MG desde Equipos o elegí otro equipo."
+    return "Elegí un equipo disponible en Estantería de Alquiler."
+
+
+def _rental_equipment_label(row: dict[str, Any]) -> str:
+    """Cómo nombrar el equipo en un mensaje: por su OS si la tiene, si no por su MG o serie.
+
+    Devuelve la frase con artículo ("La OS-00011" / "El equipo MG 7283") porque el género
+    cambia según el caso; los mensajes que la usan están redactados para no depender de él.
+    """
+    order_label = service_order_reference(row.get("ingreso_id"))
+    if order_label:
+        return f"La {order_label}"
+    identifier = _optional_text(row.get("equipment_internal_number")) or _optional_text(row.get("equipment_serial"))
+    return f"El equipo {identifier}" if identifier else "El equipo"
+
+
+def _rental_context_blocker_error(row: dict[str, Any], serial: str | None = None, extra: str = "") -> DeliveryOrderError | None:
+    blocker = _rental_context_blocker(row)
+    if not blocker:
+        return None
+    code, reason_os, reason_equipo = blocker
+    order_label = service_order_reference(row.get("ingreso_id"))
+    if order_label:
+        subject = f"El NS {serial} está en la {order_label}, que {reason_os}" if serial else f"La {order_label} {reason_os}"
+    else:
+        subject = f"El NS {serial} {reason_equipo}" if serial else f"{_rental_equipment_label(row)} {reason_equipo}"
+    return DeliveryOrderError(code, f"{subject}.{extra} {_rental_blocker_hint(code)}", status_code=409)
 
 
 def _assert_rental_context_available(row: dict[str, Any], label: str) -> None:
-    estado = _clean_text(row.get("estado")).lower()
-    if estado in RENTAL_UNAVAILABLE_STATES or bool(row.get("alquilado")):
-        raise DeliveryOrderError(
-            "RENTAL_EQUIPMENT_NOT_AVAILABLE",
-            f"NS no vinculado a una OS disponible: {label}",
+    error = _rental_context_blocker_error(row, label)
+    if error:
+        raise error
+
+
+def _serial_for_internal_number(identifier: str) -> str:
+    """Traduce un MG a la serie. Bejerman sólo conoce la serie como partida, pero el
+    operador suele tener a mano el MG, que es lo que está pegado en el equipo."""
+    text = _optional_text(identifier)
+    if not text:
+        return ""
+    with connection.cursor() as cur:
+        cur.execute(
+            r"""
+            SELECT COALESCE(numero_serie, '')
+              FROM devices
+             WHERE UPPER(REGEXP_REPLACE(COALESCE(numero_interno, ''), '\s+', '', 'g'))
+                 = UPPER(REGEXP_REPLACE(%s, '\s+', '', 'g'))
+               AND COALESCE(numero_serie, '') <> ''
+             LIMIT 2
+            """,
+            [text],
+        )
+        rows = cur.fetchall()
+    # Con dos equipos bajo el mismo MG no se adivina: que el operador escriba la serie.
+    return _optional_text(rows[0][0]) if len(rows) == 1 else ""
+
+
+def _device_exists_by_serial(serial: str) -> bool:
+    """Sólo para redactar el error: separa "esa serie no existe en NEXORA" de
+    "existe como equipo pero nunca se le hizo un ingreso"."""
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT 1
+              FROM devices
+             WHERE LOWER(TRIM(COALESCE(numero_serie, ''))) = LOWER(TRIM(%s))
+             LIMIT 1
+            """,
+            [serial],
+        )
+        return cur.fetchone() is not None
+
+
+def _rental_serial_unlinked_error(serial: str, *, device_exists: bool | None = None) -> DeliveryOrderError:
+    # Los equipos sin OS ya se resuelven por `_rental_device_contexts_by_serial`, así que
+    # acá sólo cae el equipo que tiene OS pero que ninguna de las dos consultas puede
+    # armar: le falta el cliente, que es lo único que ambas necesitan.
+    if device_exists is None:
+        device_exists = _device_exists_by_serial(serial)
+    if device_exists:
+        return DeliveryOrderError(
+            "RENTAL_EQUIPMENT_WITHOUT_CUSTOMER",
+            f"El NS {serial} está dado de alta como equipo pero no tiene cliente cargado. Completalo en Equipos.",
             status_code=409,
         )
-    if not is_rental_shelf_location_name(row.get("ubicacion_nombre")):
-        raise DeliveryOrderError(
-            "RENTAL_EQUIPMENT_NOT_IN_SHELF",
-            f"El NS {label} no está en Estantería de Alquiler",
-            status_code=409,
-        )
+    # Se llega acá con el stock de Bejerman ya verificado (resolve_rental_item_partidas
+    # valida STL antes), así que el NS existe allá y no acá: el caso típico es el equipo
+    # nuevo que alguien pasó a STL por transferencia sin darlo de alta en Equipos.
+    return DeliveryOrderError(
+        "RENTAL_EQUIPMENT_NOT_REGISTERED",
+        (
+            f"El NS {serial} tiene stock en {RENTAL_STOCK_DEPOSIT} pero no está dado de alta como equipo en NEXORA. "
+            "Dalo de alta en Equipos con su MG."
+        ),
+        status_code=409,
+    )
+
+
+def _rental_serial_unavailable_error(serial: str, rows: list[dict[str, Any]]) -> DeliveryOrderError:
+    others = f" Las otras {len(rows) - 1} OS con ese NS tampoco están disponibles." if len(rows) > 1 else ""
+    # rows viene ordenado por OS descendente: el motivo que importa es el de la última.
+    error = _rental_context_blocker_error(rows[0], serial, others) if rows else None
+    return error or DeliveryOrderError(
+        "RENTAL_EQUIPMENT_NOT_AVAILABLE",
+        f"El NS {serial} no está disponible para alquilar.",
+        status_code=409,
+    )
 
 
 def _resolve_rental_context_for_partida(partida: str, ingreso_id: int | None, device_id: int | None) -> dict[str, Any]:
@@ -5091,53 +5596,235 @@ def _resolve_rental_context_for_partida(partida: str, ingreso_id: int | None, de
 
     rows = _rental_equipment_contexts_by_serial(partida_text)
     if not rows:
-        raise DeliveryOrderError(
-            "RENTAL_EQUIPMENT_NOT_FOUND",
-            f"NS no vinculado a una OS disponible: {partida_text}",
-            status_code=409,
-        )
+        # Equipo nuevo dado de alta con su MG y sin OS: alquilar no exige ingreso.
+        rows = _rental_device_contexts_by_serial(partida_text)
+    if not rows:
+        raise _rental_serial_unlinked_error(partida_text)
     available = next((row for row in rows if _rental_context_available(row)), None)
     if not available:
-        raise DeliveryOrderError(
-            "RENTAL_EQUIPMENT_NOT_AVAILABLE",
-            f"NS no vinculado a una OS disponible: {partida_text}",
-            status_code=409,
-        )
+        raise _rental_serial_unavailable_error(partida_text, rows)
     if device_id and int(available.get("device_id") or 0) != int(device_id):
         raise DeliveryOrderError("RENTAL_EQUIPMENT_MISMATCH", f"El NS {partida_text} no corresponde al equipo seleccionado", status_code=409)
     return available
 
 
-def _rental_duplicate_reservation(ingreso_id: int, order_id: str | None = None) -> str | None:
-    partida_column_exists = _has_table_column("delivery_order_item_partidas", "ingreso_id")
+def _rental_serial_verdict(
+    serial: str,
+    rows: list[dict[str, Any]],
+    *,
+    device_exists: bool,
+    order_id: str | None,
+) -> tuple[dict[str, Any] | None, DeliveryOrderError | None]:
+    """El equipo de un NS elegido sin OS ni equipo, o el error con que lo rechaza el guardado.
+
+    Es la rama por serie de `_resolve_rental_context_for_partida` más el control de reserva de
+    `resolve_rental_item_partidas`, pero con las filas ya consultadas: `rows` son las OS del NS
+    o, si no tiene ninguna, sus equipos sin OS.
+    """
+    if not rows:
+        return None, _rental_serial_unlinked_error(serial, device_exists=device_exists)
+    available = next((row for row in rows if _rental_context_available(row)), None)
+    if not available:
+        return None, _rental_serial_unavailable_error(serial, rows)
+    ingreso_id = _optional_int(available.get("ingreso_id"))
+    device_id = None if ingreso_id else _optional_int(available.get("device_id"))
+    duplicate = _rental_duplicate_reservation(ingreso_id, order_id, device_id=device_id)
+    if duplicate:
+        error = DeliveryOrderError("RENTAL_EQUIPMENT_RESERVED", f"NS ya reservado en la orden {duplicate}: {serial}", status_code=409)
+        return available, error
+    return available, None
+
+
+def rental_stock_lot_availability(serials: list[Any], order_id: str | None = None) -> list[dict[str, Any] | None]:
+    """Si cada NS con stock en STL se puede alquilar, con el mismo criterio que el guardado.
+
+    El recuadro "NS disponibles" listaba el stock de Bejerman tal cual y NEXORA recién miraba el
+    equipo al guardar, así que ofrecía NS que después rechazaba: E2321905419 tenía stock en STL
+    por un remito manual que no lo descontó y figuraba alquilado desde 2024 (OS 25863).
+
+    Devuelve una entrada por serie, en el mismo orden (None para la vacía). Las series se buscan
+    todas juntas porque se consulta cada vez que se abre un renglón; sólo la reserva va de a un
+    equipo, y únicamente para los que están disponibles.
+    """
+    keys = [_clean_text(serial).lower() for serial in serials]
+    originals: dict[str, str] = {}
+    for serial, key in zip(serials, keys):
+        if key:
+            originals.setdefault(key, _clean_text(serial))
+    if not originals:
+        return [None for _ in keys]
+    wanted = sorted(originals)
+    serial_filter = "LOWER(TRIM(COALESCE(d.numero_serie, ''))) = ANY(%s)"
+    with connection.cursor() as cur:
+        cur.execute(_rental_equipment_context_by_serial_sql(serial_filter) + " ORDER BY t.id DESC", [wanted])
+        equipment_rows = _rows(cur)
+        cur.execute(_rental_device_context_sql(serial_filter) + " ORDER BY d.id DESC", [wanted])
+        device_rows = _rows(cur)
+        cur.execute(
+            """
+            SELECT DISTINCT LOWER(TRIM(COALESCE(numero_serie, '')))
+              FROM devices
+             WHERE LOWER(TRIM(COALESCE(numero_serie, ''))) = ANY(%s)
+            """,
+            [wanted],
+        )
+        existing = {row[0] for row in cur.fetchall()}
+
+    equipment_by_serial: dict[str, list[dict[str, Any]]] = {}
+    device_by_serial: dict[str, list[dict[str, Any]]] = {}
+    for grouped, source in ((equipment_by_serial, equipment_rows), (device_by_serial, device_rows)):
+        for row in source:
+            grouped.setdefault(_clean_text(row.get("equipment_serial")).lower(), []).append(row)
+
+    verdicts: dict[str, dict[str, Any]] = {}
+    for key, serial in originals.items():
+        # Mismo tope que la búsqueda de a un NS (LIMIT 20), que es la que redacta el error al guardar.
+        rows = (equipment_by_serial.get(key) or device_by_serial.get(key) or [])[:20]
+        context, error = _rental_serial_verdict(serial, rows, device_exists=key in existing, order_id=order_id)
+        verdicts[key] = {
+            "available": error is None,
+            "code": error.code if error else None,
+            "reason": str(error) if error else None,
+            "equipmentInternalNumber": _optional_text((context or {}).get("equipment_internal_number")),
+        }
+    return [verdicts.get(key) if key else None for key in keys]
+
+
+def rental_partida_from_identifier(order_id: str, identifier: Any, actor_user_id: int | None) -> dict[str, Any]:
+    """Cuelga el equipo de un renglón de alquiler a partir de su NS o su MG.
+
+    Es para el remito que Bejerman **ya** emitió: el stock salió de STL en ese momento, así
+    que pedir stock ahora dejaría sin registrar justamente el caso para el que existe esta
+    pantalla. Por eso no pasa por `resolve_rental_item_partidas`, que valida STL.
+    """
+    text = _optional_text(identifier)
+    if not text:
+        raise DeliveryOrderError("RENTAL_SERIAL_REQUIRED", "Indicá el N/S o el MG del equipo que salió", status_code=409)
+    serial = text
+    rows = _rental_equipment_contexts_by_serial(serial)
+    if not rows:
+        rows = _rental_device_contexts_by_serial(serial)
+    if not rows:
+        alternative = _serial_for_internal_number(text)
+        if alternative:
+            serial = alternative
+            rows = _rental_equipment_contexts_by_serial(serial) or _rental_device_contexts_by_serial(serial)
+    if not rows:
+        raise _rental_serial_unlinked_error(serial)
+    # Se toma el contexto disponible si lo hay; si no, el más reciente. No se aplica el
+    # bloqueo de disponibilidad: el equipo ya salió, describimos un hecho pasado.
+    context = next((row for row in rows if _rental_context_available(row)), rows[0])
+
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id
+              FROM delivery_order_items
+             WHERE order_id = %s
+               AND NOT EXISTS (
+                 SELECT 1 FROM delivery_order_item_partidas p WHERE p.order_item_id = delivery_order_items.id
+               )
+             ORDER BY sort_order, id
+             LIMIT 1
+            """,
+            [order_id],
+        )
+        item_row = _one(cur)
+        if not item_row:
+            raise DeliveryOrderError(
+                "DELIVERY_ORDER_ITEM_NOT_FOUND",
+                "Todos los renglones de la orden ya tienen su equipo cargado.",
+                status_code=409,
+            )
+        item_id = item_row["id"]
+        insert_item_partidas(
+            cur,
+            item_id,
+            [
+                {
+                    "partida": _optional_text(context.get("equipment_serial")) or serial,
+                    "assignedQuantity": Decimal("1"),
+                    "stockDepositCode": RENTAL_STOCK_DEPOSIT,
+                    "ingresoId": _optional_int(context.get("ingreso_id")),
+                    "deviceId": _optional_int(context.get("device_id")),
+                    "sortOrder": 0,
+                }
+            ],
+        )
+    create_event(
+        order_id,
+        actor_user_id,
+        "delivery_order_item_partidas_updated",
+        metadata={
+            "itemId": item_id,
+            "count": 1,
+            "source": "manual_remito_lookup",
+            "partida": _optional_text(context.get("equipment_serial")) or serial,
+        },
+    )
+    return context
+
+
+def rental_items_missing_equipment(order: dict[str, Any]) -> list[int]:
+    """Renglones de alquiler sin equipo identificado, por número de renglón."""
+    faltantes: list[int] = []
+    for index, item in enumerate(order.get("items") or [], start=1):
+        if not isinstance(item, dict):
+            continue
+        partidas = [row for row in (item.get("partidas") or []) if isinstance(row, dict) and _optional_text(row.get("partida"))]
+        if not partidas and not _optional_text(item.get("partida")):
+            faltantes.append(index)
+    return faltantes
+
+
+def _rental_duplicate_reservation(
+    ingreso_id: int | None,
+    order_id: str | None = None,
+    *,
+    device_id: int | None = None,
+) -> str | None:
+    """Si el equipo ya está tomado por otra orden de alquiler, devuelve su número.
+
+    Se busca por OS cuando el equipo la tiene y por `device_id` cuando no (equipo dado de
+    alta con su MG y sin ingreso). Se mantienen separados a propósito: buscar siempre por
+    device haría saltar como "reservado" a equipos con varias OS que hoy conviven.
+    """
+    key_column = "ingreso_id" if ingreso_id else "device_id"
+    key_value = ingreso_id if ingreso_id else device_id
+    if not key_value:
+        return None
+    params: list[Any] = []
+    items_exists_sql = "FALSE"
+    if _has_table_column("delivery_order_items", key_column):
+        items_exists_sql = f"""
+        EXISTS (
+          SELECT 1
+            FROM delivery_order_items doi
+           WHERE doi.order_id = o.id
+             AND doi.{key_column} = %s
+        )
+        """
+        params.append(key_value)
+    partida_column_exists = _has_table_column("delivery_order_item_partidas", key_column)
     partida_exists_sql = "FALSE"
-    params: list[Any] = [ingreso_id]
     if partida_column_exists:
-        partida_exists_sql = """
+        partida_exists_sql = f"""
         EXISTS (
           SELECT 1
             FROM delivery_order_items doi_partida
             JOIN delivery_order_item_partidas doip ON doip.order_item_id = doi_partida.id
            WHERE doi_partida.order_id = o.id
-             AND doip.ingreso_id = %s
+             AND doip.{key_column} = %s
         )
         """
-        params.append(ingreso_id)
+        params.append(key_value)
     params.extend([order_id, order_id])
     with connection.cursor() as cur:
         cur.execute(
             f"""
             SELECT o.order_number
               FROM delivery_orders o
-             WHERE (
-                    EXISTS (
-                      SELECT 1
-                        FROM delivery_order_items doi
-                       WHERE doi.order_id = o.id
-                         AND doi.ingreso_id = %s
-                    )
-                    OR {partida_exists_sql}
-                   )
+             WHERE ({items_exists_sql} OR {partida_exists_sql})
                AND o.delivery_type = 'rental'
                AND o.status NOT IN ('facturado', 'cancelado')
                AND (%s IS NULL OR o.id <> %s)
@@ -5196,11 +5883,18 @@ def resolve_rental_item_partidas(
         if _optional_text(lot.get("partida"))
     }
     resolved: list[dict[str, Any]] = []
-    seen_ingresos: set[int] = set()
+    seen_equipment: set[tuple[str, int | None]] = set()
     checked_at = timezone.now().isoformat()
     for row in normalized_partidas:
         partida_text = _optional_text(row.get("partida"))
         lot = lots_by_partida.get((partida_text or "").casefold())
+        if not lot:
+            # Puede haber escrito el MG en vez de la serie: para Bejerman la partida es
+            # siempre la serie, así que se traduce antes de darlo por sin stock.
+            serial_from_mg = _serial_for_internal_number(partida_text or "")
+            if serial_from_mg:
+                partida_text = serial_from_mg
+                lot = lots_by_partida.get(serial_from_mg.casefold())
         if not lot:
             raise DeliveryOrderError(
                 "RENTAL_STL_STOCK_REQUIRED",
@@ -5221,15 +5915,19 @@ def resolve_rental_item_partidas(
             _optional_int(row.get("ingresoId") or row.get("ingreso_id")),
             _optional_int(row.get("deviceId") or row.get("device_id")),
         )
-        ingreso_id = int(context.get("ingreso_id"))
-        if ingreso_id in seen_ingresos:
+        ingreso_id = _optional_int(context.get("ingreso_id"))
+        context_device_id = _optional_int(context.get("device_id"))
+        # El equipo sin OS se identifica por su device: la clave de repetido y de reserva
+        # tiene que seguir al equipo físico, tenga OS o no.
+        equipment_key = ("ingreso", ingreso_id) if ingreso_id else ("device", context_device_id)
+        if equipment_key in seen_equipment:
             raise DeliveryOrderError(
                 "RENTAL_EQUIPMENT_DUPLICATED",
-                f"La OS {ingreso_id} está repetida en la orden",
+                f"{_rental_equipment_label(context)} aparece dos veces en la orden",
                 status_code=409,
             )
-        seen_ingresos.add(ingreso_id)
-        duplicate = _rental_duplicate_reservation(ingreso_id, order_id)
+        seen_equipment.add(equipment_key)
+        duplicate = _rental_duplicate_reservation(ingreso_id, order_id, device_id=None if ingreso_id else context_device_id)
         if duplicate:
             raise DeliveryOrderError(
                 "RENTAL_EQUIPMENT_RESERVED",
@@ -5241,7 +5939,7 @@ def resolve_rental_item_partidas(
             {
                 **row,
                 "ingresoId": ingreso_id,
-                "deviceId": int(context.get("device_id")),
+                "deviceId": context_device_id,
                 "partida": _optional_text(lot.get("partida")) or partida_text,
                 "partidaExpirationDate": lot.get("expirationDate") or row.get("partidaExpirationDate"),
                 "stockDepositCode": RENTAL_STOCK_DEPOSIT,
@@ -5284,7 +5982,13 @@ def validate_rental_delivery_items_ready(
             order_id=order_id,
         )
         for row in resolved_rows:
-            context = rental_equipment_context(int(row["ingresoId"]))
+            ingreso_id = _optional_int(row.get("ingresoId"))
+            device_id = _optional_int(row.get("deviceId"))
+            context = (
+                rental_equipment_context(int(ingreso_id))
+                if ingreso_id
+                else (rental_device_context(int(device_id)) if device_id else None)
+            )
             if context:
                 contexts.append(context)
     return contexts
@@ -5313,11 +6017,35 @@ def resolve_present_rental_item_partidas(
     return resolved_items
 
 
+def _rental_equipment_lines(item: dict[str, Any]) -> list[tuple[dict[str, Any], bool]]:
+    """Los datos del equipo pueden venir en el propio renglón (un NS por renglón, formato viejo)
+    o en sus filas de partida, que es lo que manda la UI desde que un renglón admite varios NS:
+    ahí el renglón viaja con partida/depósito/stock en null y hay que mirar fila por fila.
+    El booleano marca ese origen, porque una fila cargada a mano todavía no tiene OS asociada."""
+    rows = [row for row in (item.get("partidas") or []) if isinstance(row, dict)]
+    if not rows:
+        return [(item, False)]
+    return [
+        (
+            {
+                "ingresoId": row.get("ingresoId") or row.get("ingreso_id"),
+                "deviceId": row.get("deviceId") or row.get("device_id"),
+                "partida": row.get("partida"),
+                "quantity": row.get("assignedQuantity"),
+                "stockDepositCode": row.get("stockDepositCode"),
+                "stockAvailableQuantity": row.get("stockAvailableQuantity"),
+            },
+            True,
+        )
+        for row in rows
+    ]
+
+
 def validate_rental_delivery_items(items: list[dict[str, Any]], *, order_id: str | None = None) -> list[dict[str, Any]]:
     if not items:
         raise DeliveryOrderError("RENTAL_EQUIPMENT_REQUIRED", "La orden de alquiler necesita al menos un artículo")
 
-    seen_ingresos: set[int] = set()
+    seen_equipment: set[tuple[str, int]] = set()
     contexts: list[dict[str, Any]] = []
     for index, item in enumerate(items, start=1):
         if not _optional_text(item.get("articleCode") or item.get("article_code")):
@@ -5327,57 +6055,71 @@ def validate_rental_delivery_items(items: list[dict[str, Any]], *, order_id: str
                 status_code=409,
             )
 
-        ingreso_id = item.get("ingresoId")
-        device_id = item.get("deviceId")
-        partida = _optional_text(item.get("partida"))
-        if not ingreso_id and not device_id and not partida:
-            continue
-        if not ingreso_id or not device_id:
-            raise DeliveryOrderError(
-                "RENTAL_EQUIPMENT_REQUIRED",
-                f"El renglón {index} debe estar vinculado a un equipo de alquiler o quedar sin NS hasta preparación",
-                status_code=409,
+        for line, from_partida_row in _rental_equipment_lines(item):
+            ingreso_id = line.get("ingresoId")
+            device_id = line.get("deviceId")
+            partida = _optional_text(line.get("partida"))
+            if not ingreso_id and not device_id and not partida:
+                continue
+            # El equipo alcanza: un equipo nuevo dado de alta con su MG no tiene OS.
+            if not device_id:
+                if from_partida_row:
+                    # NS tipeado a mano: no trae equipo y lo resuelve por serie
+                    # resolve_rental_item_partidas, que corre inmediatamente después.
+                    continue
+                raise DeliveryOrderError(
+                    "RENTAL_EQUIPMENT_REQUIRED",
+                    f"El renglón {index} debe estar vinculado a un equipo de alquiler o quedar sin NS hasta preparación",
+                    status_code=409,
+                )
+            equipment_key = ("ingreso", int(ingreso_id)) if ingreso_id else ("device", int(device_id))
+            row = (
+                rental_equipment_context(int(ingreso_id))
+                if ingreso_id
+                else rental_device_context(int(device_id))
             )
-        if ingreso_id in seen_ingresos:
-            raise DeliveryOrderError("RENTAL_EQUIPMENT_DUPLICATED", f"La OS {ingreso_id} está repetida en la orden")
-        seen_ingresos.add(ingreso_id)
+            equipment_label = _rental_equipment_label(row or {"ingreso_id": ingreso_id}) or f"El renglón {index}"
+            if equipment_key in seen_equipment:
+                raise DeliveryOrderError("RENTAL_EQUIPMENT_DUPLICATED", f"{equipment_label} aparece dos veces en la orden")
+            seen_equipment.add(equipment_key)
 
-        if abs(_decimal(item.get("quantity"), "0") - Decimal("1")) > PARTIDA_QUANTITY_TOLERANCE:
-            raise DeliveryOrderError("RENTAL_QUANTITY_INVALID", f"El renglón {index} de alquiler debe tener cantidad 1")
-        if (_optional_text(item.get("stockDepositCode")) or "").upper() != RENTAL_STOCK_DEPOSIT:
-            raise DeliveryOrderError("RENTAL_STL_REQUIRED", f"El renglón {index} debe salir del depósito STL")
-        if (item.get("stockAvailableQuantity") is None) or item["stockAvailableQuantity"] <= 0:
-            raise DeliveryOrderError("RENTAL_STL_STOCK_REQUIRED", f"La OS {ingreso_id} no tiene stock disponible en STL", status_code=409)
+            if abs(_decimal(line.get("quantity"), "0") - Decimal("1")) > PARTIDA_QUANTITY_TOLERANCE:
+                raise DeliveryOrderError("RENTAL_QUANTITY_INVALID", f"El renglón {index} de alquiler debe tener cantidad 1")
+            if (_optional_text(line.get("stockDepositCode")) or "").upper() != RENTAL_STOCK_DEPOSIT:
+                raise DeliveryOrderError("RENTAL_STL_REQUIRED", f"El renglón {index} debe salir del depósito STL")
+            if (line.get("stockAvailableQuantity") is None) or line["stockAvailableQuantity"] <= 0:
+                raise DeliveryOrderError("RENTAL_STL_STOCK_REQUIRED", f"{equipment_label} no tiene stock disponible en STL", status_code=409)
 
-        row = rental_equipment_context(int(ingreso_id))
-        if not row:
-            raise DeliveryOrderError("RENTAL_EQUIPMENT_NOT_FOUND", f"No se encontró la OS {ingreso_id}", status_code=404)
-        if int(row.get("device_id") or 0) != int(device_id):
-            raise DeliveryOrderError("RENTAL_EQUIPMENT_MISMATCH", f"La OS {ingreso_id} no corresponde al equipo seleccionado", status_code=409)
-        estado = _clean_text(row.get("estado")).lower()
-        if estado in RENTAL_UNAVAILABLE_STATES or bool(row.get("alquilado")):
-            raise DeliveryOrderError("RENTAL_EQUIPMENT_NOT_AVAILABLE", f"La OS {ingreso_id} no está disponible para alquilar", status_code=409)
-        if not is_rental_shelf_location_name(row.get("ubicacion_nombre")):
-            raise DeliveryOrderError(
-                "RENTAL_EQUIPMENT_NOT_IN_SHELF",
-                f"La OS {ingreso_id} no está en Estantería de Alquiler",
-                status_code=409,
+            if not row:
+                raise DeliveryOrderError(
+                    "RENTAL_EQUIPMENT_NOT_FOUND",
+                    f"No se encontró la OS {ingreso_id}" if ingreso_id else f"No se encontró el equipo {device_id}",
+                    status_code=404,
+                )
+            if int(row.get("device_id") or 0) != int(device_id):
+                raise DeliveryOrderError("RENTAL_EQUIPMENT_MISMATCH", f"{equipment_label} no corresponde al equipo seleccionado", status_code=409)
+            blocker_error = _rental_context_blocker_error(row, partida or None)
+            if blocker_error:
+                raise blocker_error
+
+            serial = _optional_text(row.get("equipment_serial"))
+            if not serial:
+                raise DeliveryOrderError("RENTAL_SERIAL_REQUIRED", f"{equipment_label} no tiene número de serie para usar como partida", status_code=409)
+            if not partida or partida.casefold() != serial.casefold():
+                raise DeliveryOrderError("RENTAL_PARTIDA_MISMATCH", f"La partida del renglón {index} debe ser la serie del equipo", status_code=409)
+
+            duplicate = _rental_duplicate_reservation(
+                int(ingreso_id) if ingreso_id else None,
+                order_id,
+                device_id=None if ingreso_id else int(device_id),
             )
-
-        serial = _optional_text(row.get("equipment_serial"))
-        if not serial:
-            raise DeliveryOrderError("RENTAL_SERIAL_REQUIRED", f"La OS {ingreso_id} no tiene número de serie para usar como partida", status_code=409)
-        if not partida or partida.casefold() != serial.casefold():
-            raise DeliveryOrderError("RENTAL_PARTIDA_MISMATCH", f"La partida del renglón {index} debe ser la serie del equipo", status_code=409)
-
-        duplicate = _rental_duplicate_reservation(int(ingreso_id), order_id)
-        if duplicate:
-            raise DeliveryOrderError(
-                "RENTAL_EQUIPMENT_RESERVED",
-                f"La OS {ingreso_id} ya está reservada en la orden {duplicate}",
-                status_code=409,
-            )
-        contexts.append(row)
+            if duplicate:
+                raise DeliveryOrderError(
+                    "RENTAL_EQUIPMENT_RESERVED",
+                    f"{equipment_label} ya figura en la orden {duplicate}",
+                    status_code=409,
+                )
+            contexts.append(row)
     return contexts
 
 
@@ -5391,7 +6133,12 @@ def rental_header_from_contexts(contexts: list[dict[str, Any]]) -> dict[str, Any
         "equipmentModel": _equipment_label(first),
         "equipmentSerial": _optional_text(first.get("equipment_serial")),
         "equipmentInternalNumber": _optional_text(first.get("equipment_internal_number")),
-        "sourceReference": service_order_reference(first.get("ingreso_id")) if len(contexts) == 1 else f"Alquiler {len(contexts)} equipos",
+        "sourceReference": (
+            # El equipo sin OS no tiene número de orden de servicio: se lo nombra por su MG.
+            (service_order_reference(first.get("ingreso_id")) or _optional_text(first.get("equipment_internal_number")))
+            if len(contexts) == 1
+            else f"Alquiler {len(contexts)} equipos"
+        ),
     }
 
 
@@ -5453,22 +6200,26 @@ def _article_mapping_for_service_release(row: dict[str, Any]) -> dict[str, Any] 
     except ValueError:
         resolved_company = "SEPID"
     try:
-        with connection.cursor() as cur:
-            cur.execute(
-                """
-                SELECT article_code, article_description
-                  FROM bejerman_article_mappings
-                 WHERE model_id = %s
-                   AND variante_norm = %s
-                   AND company_key = %s
-                 ORDER BY CASE WHEN match_source = 'manual' THEN 0 ELSE 1 END,
-                          confirmed_at DESC NULLS LAST,
-                          updated_at DESC
-                 LIMIT 1
-                """,
-                [model_id, normalize_article_variant(variant), resolved_company],
-            )
-            return _one(cur)
+        # Este mapeo es opcional. Si su esquema todavía no está disponible, el
+        # rollback del savepoint debe ocurrir antes de aplicar el fallback para
+        # que la transacción exterior de la orden siga siendo utilizable.
+        with transaction.atomic():
+            with connection.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT article_code, article_description
+                      FROM bejerman_article_mappings
+                     WHERE model_id = %s
+                       AND variante_norm = %s
+                       AND company_key = %s
+                     ORDER BY CASE WHEN match_source = 'manual' THEN 0 ELSE 1 END,
+                              confirmed_at DESC NULLS LAST,
+                              updated_at DESC
+                     LIMIT 1
+                    """,
+                    [model_id, normalize_article_variant(variant), resolved_company],
+                )
+                return _one(cur)
     except DatabaseError:
         return None
 
@@ -5516,6 +6267,9 @@ def _service_release_item_payload(row: dict[str, Any], mapping: dict[str, Any] |
         "quantity": 1,
         "sourceText": equipment_detail,
         "partida": _optional_text(row.get("equipment_serial")) or "",
+        # Sin esto el renglón queda sin depósito y el modal de edición asume VAL, que es el
+        # depósito de venta: la serie del equipo reparado vive en STC y nunca la encuentra.
+        "stockDepositCode": remito_profile_for_type("service_release").deposit_code,
     }
 
 
@@ -5610,13 +6364,10 @@ def _find_compatible_open_service_release_order_id(row: dict[str, Any]) -> str |
     raw_pedido = _service_release_raw_pedido(row)
     params: list[Any] = [
         company_key,
-        raw_pedido,
         service_release_max_items_per_order(),
-        customer_code,
-        customer_code,
-        customer_code,
         customer_id,
-        customer_id,
+        customer_code,
+        customer_code,
     ]
     # Dos equipos del mismo particular si van juntos; los de dos particulares distintos no,
     # porque el remito viaja con un solo propietario como cliente ocasional.
@@ -5631,6 +6382,9 @@ def _find_compatible_open_service_release_order_id(row: dict[str, Any]) -> str |
                    )
         """
         params.append(propietario_doc)
+    # Las órdenes importadas del portal viejo no reciben liberaciones nuevas: venían marcadas
+    # "urgente" de origen y con fecha de junio, y la liberación que caía adentro heredaba las
+    # dos cosas y quedaba primera en Órdenes de entrega (pasó con OS-29842 y OS-29773).
     with connection.cursor() as cur:
         cur.execute(
             f"""
@@ -5640,17 +6394,17 @@ def _find_compatible_open_service_release_order_id(row: dict[str, Any]) -> str |
                AND o.status IN ('pendiente_armado', 'armado_pendiente_entrega')
                AND NULLIF(BTRIM(COALESCE(o.remito_number, '')), '') IS NULL
                AND o.bejerman_remito_group_id IS NULL
-               AND COALESCE(o.company_key, 'SEPID') = %s
-               AND LOWER(BTRIM(COALESCE(o.raw_pedido, ''))) = LOWER(BTRIM(%s))
-               AND (
-                    SELECT COUNT(*)
-                      FROM delivery_order_items doi
-                     WHERE doi.order_id = o.id
-                   ) < %s
-               AND (
-                    (%s <> '' AND UPPER(BTRIM(COALESCE(o.bejerman_customer_code, ''))) = UPPER(BTRIM(%s)))
-                    OR (%s = '' AND %s IS NOT NULL AND o.customer_id = %s)
-                   )
+               AND COALESCE(o.source_system, '') <> 'portal'
+           AND COALESCE(o.company_key, 'SEPID') = %s
+           AND (
+                SELECT COUNT(*)
+                  FROM delivery_order_items doi
+                 WHERE doi.order_id = o.id
+               ) < %s
+           AND (
+                (o.customer_id IS NOT NULL AND o.customer_id = %s)
+                OR (%s <> '' AND UPPER(BTRIM(COALESCE(o.bejerman_customer_code, ''))) = UPPER(BTRIM(%s)))
+               )
                {occasional_sql}
              ORDER BY o.created_at ASC NULLS LAST, o.id ASC
              LIMIT 1
@@ -5672,6 +6426,11 @@ def _upsert_service_release_order_item(
     ingreso_id = _optional_int(item.get("ingresoId"))
     article_code = _optional_text(item.get("articleCode"))
     partida = _optional_text(item.get("partida"))
+    # La cantidad y la fecha del chequeo sí se limpian (son una foto de stock que envejece),
+    # pero el depósito es configuración del circuito: si se anula, el modal vuelve a VAL.
+    deposit_code = _optional_text(item.get("stockDepositCode")) or remito_profile_for_type(
+        "service_release"
+    ).deposit_code
     cur.execute(
         """
         SELECT doi.id
@@ -5717,7 +6476,7 @@ def _upsert_service_release_order_item(
                    source_text = %s,
                    partida = %s,
                    partida_expiration_date = NULL,
-                   stock_deposit_code = NULL,
+                   stock_deposit_code = %s,
                    stock_available_quantity = NULL,
                    stock_checked_at = NULL
              WHERE id = %s
@@ -5730,6 +6489,7 @@ def _upsert_service_release_order_item(
                 item["description"],
                 item["sourceText"],
                 partida,
+                deposit_code,
                 item_id,
             ],
         )
@@ -5745,7 +6505,7 @@ def _upsert_service_release_order_item(
           description, quantity, unit_price, price_currency, discount_percent, source_text, partida,
           partida_expiration_date, stock_deposit_code, stock_available_quantity, stock_checked_at, sort_order
         )
-        VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, 1, NULL, 'ARS', 0, %s, %s, NULL, NULL, NULL, NULL, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, NULL, %s, 1, NULL, 'ARS', 0, %s, %s, NULL, %s, NULL, NULL, %s)
         """,
         [
             item_id,
@@ -5757,6 +6517,7 @@ def _upsert_service_release_order_item(
             item["description"],
             item["sourceText"],
             partida,
+            deposit_code,
             sort_order,
         ],
     )
@@ -5835,12 +6596,40 @@ def _refresh_service_release_order(order_id: str, row: dict[str, Any], mapping: 
     return get_delivery_order(order_id)
 
 
+def _ingreso_belongs_to_rental_fleet(ingreso_id: int) -> bool:
+    # Import diferido: bejerman_sync es pesado y delivery_orders se importa desde las views.
+    from .bejerman_sync import ingreso_targets_rental_stock
+
+    try:
+        # La consulta puede fallar en instalaciones todavía incompletas. El savepoint
+        # debe cerrarse antes de capturar el error para no contaminar la transacción
+        # exterior que protege la agrupación de órdenes de servicio.
+        with transaction.atomic():
+            return bool(ingreso_targets_rental_stock(ingreso_id))
+    except Exception:
+        # Ante la duda no se frena la liberación del equipo: se cae al comportamiento viejo.
+        logger.exception(
+            "No se pudo determinar si el equipo es propio; se sigue con la orden de salida",
+            extra={"ingreso_id": ingreso_id},
+        )
+        return False
+
+
 @transaction.atomic
 def ensure_service_release_order_for_ingreso(ingreso_id: int, actor_user_id: int | None = None) -> dict[str, Any] | None:
     row = _service_release_context(ingreso_id)
     if not row:
         return None
     if _clean_text(row.get("estado")).lower() not in {"liberado", "vendido_pendiente_entrega"}:
+        return None
+    # Un equipo propio NO sale por RSS: el RSS es la salida de un equipo de CLIENTE.
+    # Un MG sale por RTA/RTN cuando se alquila, o por RT si se vende, y esos los carga
+    # comercial. Sin esta guarda el RSS pide la partida en STC --donde un MG no puede
+    # estar, ver el deposito del perfil de service_release-- Bejerman la rechaza por
+    # inexistente y el recovery termina dando de alta una unidad fantasma en STC y
+    # reemitiendo con ActualizaStock=N, con lo cual la salida ni siquiera mueve stock.
+    # Caso real: MG 4552 / MZJ5S121776, RSS 00004-00005202 del 04/09/2026.
+    if _ingreso_belongs_to_rental_fleet(ingreso_id):
         return None
 
     mapping = _article_mapping_for_service_release(row)
@@ -5856,7 +6645,10 @@ def ensure_service_release_order_for_ingreso(ingreso_id: int, actor_user_id: int
 
     payload = _service_release_order_payload(ingreso_id, row, mapping)
     try:
-        return create_delivery_order(payload, actor_user_id)
+        # El alta es automática al liberar el equipo y el movimiento de stock a STC puede
+        # estar todavía en curso, así que acá no se consulta Bejerman. La partida se valida
+        # cuando un operador guarda la orden desde el modal.
+        return create_delivery_order(payload, actor_user_id, validate_partida_stock=False)
     except IntegrityError:
         existing_id = _existing_service_release_order_id(ingreso_id)
         if existing_id:

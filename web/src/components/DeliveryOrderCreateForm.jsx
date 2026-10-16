@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  bejermanLookupErrorMessage,
   getClientesBasico,
   getDeliveryOrderBejermanArticleStock,
   getDeliveryOrderBejermanArticles,
@@ -9,7 +10,22 @@ import {
   postDeliveryOrder,
 } from "../lib/api";
 import { useAuth } from "../context/AuthContext";
-import { deliveryOrderItemCanOmitPartida, deliveryOrderItemRequiresPartida } from "../lib/delivery-orders";
+import {
+  DELIVERY_ORDER_STOCK_LOTS_LIMIT,
+  deliveryOrderAppendRentalEquipment,
+  deliveryOrderDefaultDeposit,
+  deliveryOrderFindStockLot,
+  deliveryOrderItemCanOmitPartida,
+  deliveryOrderItemRequiresPartida,
+  deliveryOrderPartidaIsFixedEquipment,
+  deliveryOrderRentalEquipmentKey,
+  deliveryOrderRentalLotBlockReason,
+  deliveryOrderSelectedRentalKeys,
+  deliveryOrderSplitRentalLots,
+  deliveryOrderUsedPartidaKeys,
+} from "../lib/delivery-orders";
+import { applyPartidasMasivas } from "../lib/partidas-masivas.js";
+import DeliveryOrderPartidasMasivas from "./DeliveryOrderPartidasMasivas.jsx";
 
 const BEJERMAN_COMPANIES = [
   { key: "SEPID", label: "SEPID" },
@@ -28,15 +44,21 @@ const RENTAL_SELLER_CODE = "ADM";
 // descarga por la cantidad de caracteres tipeados.
 const ARTICLE_SEARCH_DEBOUNCE_MS = 350;
 const ARTICLE_SEARCH_MIN_CHARS = 2;
+// El atajo de equipos de alquiler cruza los candidatos locales contra el stock y
+// las partidas de Bejerman, así que vale el mismo debounce que el buscador de
+// artículos: sin él cada tecla dispara ese cruce entero de nuevo.
+const RENTAL_SEARCH_DEBOUNCE_MS = 350;
 const REMITO_PROFILE_BY_TYPE = {
   sale: "RT / MC / VAL",
   rental: "RTA / ALQ / STL",
   demo: "RTN / DEMO / VAL",
+  service_release: "RSS / REP / STC",
 };
 const QUANTITY_TOLERANCE = 0.0001;
 const FALLBACK_DEPOSITS = [
   { code: "VAL", label: "VAL" },
   { code: "STL", label: "STL" },
+  { code: "STC", label: "STC" },
 ];
 const PLANNING_STATUS_LABELS = {
   pendiente_stock: "Pendiente de stock",
@@ -67,6 +89,7 @@ const emptyItem = (priceCurrency = "ARS") => ({
   articleCode: "",
   articleName: "",
   description: "",
+  remitoArticleLegend: "",
   unitPrice: "",
   priceCurrency: normalizePriceCurrency(priceCurrency),
   discountPercent: "",
@@ -86,6 +109,7 @@ const initialForm = (defaultSellerCode = "") => {
     customerName: "",
     customerSearch: "",
     deliveryType: "sale",
+    remitoGeneralLegend: "",
     status: "pendiente_armado",
     priority: "normal",
     sellerCode: seller.code,
@@ -187,7 +211,7 @@ function sellerFromOrder(order) {
 }
 
 function defaultDepositForDeliveryType(deliveryType) {
-  return clean(deliveryType) === "rental" ? "STL" : "VAL";
+  return deliveryOrderDefaultDeposit(deliveryType);
 }
 
 function normalizeDepositOption(item) {
@@ -240,18 +264,19 @@ function lotExpiration(lot) {
 function lotLabel(lot) {
   const pieces = [
     clean(lot?.partida),
+    clean(lot?.equipmentInternalNumber),
     `Stock ${formatQuantity(lotAvailableQuantity(lot), 0)}`,
     lotExpiration(lot) ? `Vto. ${lotExpiration(lot)}` : "",
   ];
   return pieces.filter(Boolean).join(" - ");
 }
 
-function lotDraft(lot, assignedQuantity = "1") {
+function lotDraft(lot, assignedQuantity = "1", fallbackDeposit = "") {
   return {
     partida: clean(lot?.partida),
     assignedQuantity: String(assignedQuantity),
     partidaExpirationDate: lotExpiration(lot),
-    stockDepositCode: clean(lot?.stockDepositCode || lot?.depositCode) || "VAL",
+    stockDepositCode: clean(lot?.stockDepositCode || lot?.depositCode) || clean(fallbackDeposit) || "VAL",
     stockAvailableQuantity: String(lotAvailableQuantity(lot)),
     stockCheckedAt: clean(lot?.stockCheckedAt),
   };
@@ -346,6 +371,7 @@ function itemFromOrderItem(item) {
     articleCode: clean(item?.articleCode),
     articleName: clean(item?.articleName),
     description: clean(item?.description || item?.sourceText || item?.articleName || item?.articleCode),
+    remitoArticleLegend: clean(item?.remitoArticleLegend || item?.accessories || ""),
     unitPrice: item?.unitPrice == null ? "" : String(item.unitPrice),
     priceCurrency: normalizePriceCurrency(item?.priceCurrency),
     discountPercent: Number(item?.discountPercent || 0) > 0 ? String(item.discountPercent) : "",
@@ -369,6 +395,7 @@ function equipmentItemFromOption(option) {
     articleCode: clean(option?.articleCode),
     articleName: clean(option?.articleName),
     description: clean(option?.description || option?.equipmentDetail || option?.equipmentModel),
+    remitoArticleLegend: clean(option?.remitoArticleLegend || option?.accessories || ""),
     unitPrice: "",
     priceCurrency: "ARS",
     discountPercent: "",
@@ -405,6 +432,7 @@ function formFromOrder(order, defaultSellerCode = "") {
     customerName: clean(order.customerName),
     customerSearch: clean(order.customerName),
     deliveryType,
+    remitoGeneralLegend: clean(order.remitoGeneralLegend || (deliveryType === "rental" ? "Se entrega en alquiler" : "")),
     status: clean(order.status) || "pendiente_armado",
     priority: clean(order.priority) || "normal",
     sellerCode: seller.code,
@@ -460,6 +488,13 @@ function suppressEnterSubmit(event) {
   if (event.key === "Enter") event.preventDefault();
 }
 
+// Las listas de sugerencias tienen scroll propio: sin esto el resaltado que se mueve
+// con las flechas se va abajo del recorte y parece que la navegación no hace nada.
+// Es una función estable a propósito, así React sólo la llama al montar la opción.
+function keepOptionVisible(node) {
+  node?.scrollIntoView({ block: "nearest" });
+}
+
 export default function DeliveryOrderCreateForm({
   initialOrder = null,
   onCreated,
@@ -493,12 +528,17 @@ export default function DeliveryOrderCreateForm({
   const [loadingCustomers, setLoadingCustomers] = useState(false);
   const [customerActiveIndex, setCustomerActiveIndex] = useState(0);
   const [articleOptions, setArticleOptions] = useState({});
+  const [articleActiveIndex, setArticleActiveIndex] = useState({});
   const [articleLoading, setArticleLoading] = useState({});
   const [articleEmpty, setArticleEmpty] = useState({});
   const [articleStock, setArticleStock] = useState({});
   const [articleUnavailable, setArticleUnavailable] = useState(false);
   const [partidaScanWarnings, setPartidaScanWarnings] = useState({});
+  // Renglones con la carga masiva de partidas abierta.
+  const [bulkPartidasOpenByItem, setBulkPartidasOpenByItem] = useState({});
   const partidaInputRefs = useRef({});
+  const customerSearchRef = useRef(null);
+  const customerNameRef = useRef(null);
   const articleSearchTimers = useRef({});
   const articleSearchSeq = useRef({});
   useEffect(() => {
@@ -511,8 +551,14 @@ export default function DeliveryOrderCreateForm({
   const [error, setError] = useState("");
   const effectiveCompanyKey = useMemo(() => normalizeCompanyKey(form.companyKey), [form.companyKey]);
   const isRental = form.deliveryType === "rental";
+  // En una reparación la partida es la serie del equipo del cliente: no se puede reemplazar
+  // por otra del mismo artículo sin entregarle a alguien el equipo equivocado.
+  const isFixedEquipmentPartida = deliveryOrderPartidaIsFixedEquipment(form.deliveryType);
+  // El equipo dado de alta con su MG no tiene OS: la clave del atajo sigue al equipo,
+  // si no todos los equipos sin OS comparten la clave vacía y el atajo esconde de más.
+  const rentalEquipmentKey = (option) => deliveryOrderRentalEquipmentKey(option);
   const selectedRentalIngresoIds = useMemo(
-    () => new Set((form.items || []).map((item) => clean(item.ingresoId)).filter(Boolean)),
+    () => deliveryOrderSelectedRentalKeys(form.items),
     [form.items]
   );
   const sellerOptions = useMemo(
@@ -521,6 +567,10 @@ export default function DeliveryOrderCreateForm({
   );
   const headerDisabled = saving || readOnlyHeader;
   const itemDisabled = saving || readOnlyItems;
+  // Al cargar partidas los artículos quedan fijos, pero el depósito no: es de donde Recepción
+  // saca las partidas, y trabarlo dejaba buscando en el VAL que eligió Ventas al crear la orden
+  // aunque el stock estuviera en SAR. El guardado valida cada partida contra su depósito.
+  const depositLocked = readOnlyItems && !isPartidasMode;
   const canEditPlanningStatus =
     !readOnlyHeader &&
     !isPartidasMode &&
@@ -537,11 +587,13 @@ export default function DeliveryOrderCreateForm({
     setCustomerSearchOpen(false);
     setCustomerActiveIndex(0);
     setArticleOptions({});
+    setArticleActiveIndex({});
     setArticleLoading({});
     setArticleEmpty({});
     setArticleStock({});
     setArticleUnavailable(false);
     setPartidaScanWarnings({});
+    setBulkPartidasOpenByItem({});
     partidaInputRefs.current = {};
     setRentalSearch("");
     setRentalEquipment({ items: [], loading: false, unavailable: false, warning: "" });
@@ -551,32 +603,37 @@ export default function DeliveryOrderCreateForm({
   useEffect(() => {
     if (!isRental) return undefined;
     let active = true;
+    // La carga inicial va derecho; sólo se difiere lo que se dispara tecleando.
+    const delay = rentalSearch ? RENTAL_SEARCH_DEBOUNCE_MS : 0;
     setRentalEquipment((current) => ({ ...current, loading: true, warning: "" }));
-    getDeliveryOrderRentalAvailableEquipment({
-      q: rentalSearch,
-      limit: 80,
-      companyKey: effectiveCompanyKey,
-    })
-      .then((data) => {
-        if (!active) return;
-        setRentalEquipment({
-          items: Array.isArray(data?.items) ? data.items : [],
-          loading: false,
-          unavailable: Boolean(data?.unavailable),
-          warning: clean(data?.warning),
-        });
+    const timer = window.setTimeout(() => {
+      getDeliveryOrderRentalAvailableEquipment({
+        q: rentalSearch,
+        limit: 80,
+        companyKey: effectiveCompanyKey,
       })
-      .catch((err) => {
-        if (!active) return;
-        setRentalEquipment({
-          items: [],
-          loading: false,
-          unavailable: true,
-          warning: err?.message || "No se pudieron consultar equipos de alquiler disponibles.",
+        .then((data) => {
+          if (!active) return;
+          setRentalEquipment({
+            items: Array.isArray(data?.items) ? data.items : [],
+            loading: false,
+            unavailable: Boolean(data?.unavailable),
+            warning: clean(data?.warning),
+          });
+        })
+        .catch((err) => {
+          if (!active) return;
+          setRentalEquipment({
+            items: [],
+            loading: false,
+            unavailable: true,
+            warning: bejermanLookupErrorMessage(err, "No se pudieron consultar equipos de alquiler disponibles."),
+          });
         });
-      });
+    }, delay);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, [isRental, rentalSearch, effectiveCompanyKey]);
 
@@ -626,6 +683,13 @@ export default function DeliveryOrderCreateForm({
       return Math.min(current, filteredCustomers.length - 1);
     });
   }, [filteredCustomers.length]);
+
+  // Los mensajes personalizados dejan el campo inválido hasta limpiarlos a mano:
+  // se limpian con cada cambio de valor, incluso cuando lo cambia selectCustomer.
+  useEffect(() => {
+    if (customerSearchRef.current) customerSearchRef.current.setCustomValidity("");
+    if (customerNameRef.current) customerNameRef.current.setCustomValidity("");
+  }, [form.customerSearch, form.customerName]);
 
   const setAllItemDeposits = (nextDeposit) => {
     const normalized = clean(nextDeposit).toUpperCase() || defaultDepositForDeliveryType(form.deliveryType);
@@ -712,6 +776,7 @@ export default function DeliveryOrderCreateForm({
       if (value !== "rental") setAllItemDeposits(nextDeposit);
       setArticleStock({});
       setPartidaScanWarnings({});
+      setBulkPartidasOpenByItem({});
       setRentalSearch("");
     } else if (field === "companyKey") {
       setArticleStock({});
@@ -726,9 +791,14 @@ export default function DeliveryOrderCreateForm({
             : current.deliveryType === "rental"
               ? sellerByCode(currentUserSellerCode)
               : currentSeller;
+        const nextGeneralLegend =
+          value === "rental"
+            ? (clean(current.remitoGeneralLegend) || "Se entrega en alquiler")
+            : current.remitoGeneralLegend;
         return {
           ...current,
           deliveryType: value,
+          remitoGeneralLegend: nextGeneralLegend,
           sellerCode: nextSeller.code,
           sellerName: nextSeller.label,
           items: value === "rental"
@@ -799,10 +869,28 @@ export default function DeliveryOrderCreateForm({
 
   const updateItem = (index, changes) => {
     if (readOnlyItems) return;
-    setForm((current) => ({
-      ...current,
-      items: current.items.map((item, itemIndex) => (itemIndex === index ? { ...item, ...changes } : item)),
-    }));
+    setForm((current) => {
+      const targetItem = current.items[index];
+      const targetArticleCode = clean(changes?.articleCode ?? targetItem?.articleCode);
+      const isArticleLegendChange = Object.prototype.hasOwnProperty.call(changes || {}, "remitoArticleLegend");
+
+      return {
+        ...current,
+        items: current.items.map((item, itemIndex) => {
+          if (itemIndex === index) {
+            return { ...item, ...changes };
+          }
+          if (
+            isArticleLegendChange &&
+            targetArticleCode &&
+            clean(item.articleCode).toUpperCase() === targetArticleCode.toUpperCase()
+          ) {
+            return { ...item, remitoArticleLegend: changes.remitoArticleLegend };
+          }
+          return item;
+        }),
+      };
+    });
   };
 
   const updatePartida = (itemIndex, partidaIndex, changes) => {
@@ -876,9 +964,19 @@ export default function DeliveryOrderCreateForm({
     }
 
     const scannedKey = partidaMatchKey(scannedPartida);
-    const matchingLot = (stockLots || []).find((lot) => partidaMatchKey(lot?.partida) === scannedKey);
-    if (!matchingLot) {
+    // Sin lote y sin `missing`, la partida quedó afuera de un listado recortado: entra como se
+    // escaneó y la valida el guardado, que consulta el depósito completo.
+    const { lot: matchingLot, missing } = deliveryOrderFindStockLot(stockLots, scannedPartida, {
+      truncated: stockState?.truncated,
+    });
+    if (missing) {
       setPartidaScanWarning(itemIndex, partidaIndex, "La partida escaneada no figura para este artículo en el depósito seleccionado.");
+      focusPartidaInput(itemIndex, partidaIndex);
+      return;
+    }
+    const blockReason = deliveryOrderRentalLotBlockReason(matchingLot);
+    if (blockReason) {
+      setPartidaScanWarning(itemIndex, partidaIndex, blockReason);
       focusPartidaInput(itemIndex, partidaIndex);
       return;
     }
@@ -904,8 +1002,17 @@ export default function DeliveryOrderCreateForm({
 
     const available = lotAvailableQuantity(matchingLot);
     const assignedQuantity = Math.min(1, remaining, available > 0 ? available : 1);
+    const draft = matchingLot
+      ? lotDraft(matchingLot, assignedQuantity, depositCode)
+      : {
+          partida: scannedPartida,
+          assignedQuantity: String(assignedQuantity),
+          partidaExpirationDate: "",
+          stockAvailableQuantity: "",
+          stockCheckedAt: "",
+        };
     const nextRows = rows.map((row, rowIndex) =>
-      rowIndex === partidaIndex ? { ...row, ...lotDraft(matchingLot, assignedQuantity) } : row
+      rowIndex === partidaIndex ? { ...row, ...draft } : row
     );
     const remainingAfterScan = remaining - assignedQuantity;
     let nextFocusIndex = partidaIndex;
@@ -942,13 +1049,23 @@ export default function DeliveryOrderCreateForm({
     if (!clean(item.articleCode) || stockState?.loading || stockState?.unavailable) return;
     const lots = Array.isArray(stockLots) ? stockLots : [];
     if (!stockState || !lots.length) return;
-    const matchingLot = lots.find((lot) => partidaMatchKey(lot?.partida) === partidaMatchKey(partida));
-    if (!matchingLot) {
+    const { lot: matchingLot, missing } = deliveryOrderFindStockLot(lots, partida, { truncated: stockState.truncated });
+    if (missing) {
       setPartidaScanWarning(itemIndex, partidaIndex, "La partida no figura para este artículo en el depósito seleccionado.");
       return;
     }
+    if (!matchingLot) {
+      // Afuera de un listado recortado: queda como se escribió y la valida el guardado.
+      clearPartidaScanWarning(itemIndex, partidaIndex);
+      return;
+    }
+    const blockReason = deliveryOrderRentalLotBlockReason(matchingLot);
+    if (blockReason) {
+      setPartidaScanWarning(itemIndex, partidaIndex, blockReason);
+      return;
+    }
     const assignedQuantity = clean(row.assignedQuantity) || "1";
-    updatePartida(itemIndex, partidaIndex, lotDraft(matchingLot, assignedQuantity));
+    updatePartida(itemIndex, partidaIndex, lotDraft(matchingLot, assignedQuantity, depositCode));
     clearPartidaScanWarning(itemIndex, partidaIndex);
   };
 
@@ -962,14 +1079,29 @@ export default function DeliveryOrderCreateForm({
 
   const addRentalEquipment = (option) => {
     if (readOnlyItems) return;
-    const ingresoId = clean(option?.ingresoId);
-    if (!ingresoId || selectedRentalIngresoIds.has(ingresoId)) return;
+    if (!clean(option?.ingresoId) && !clean(option?.deviceId)) return;
+    const key = rentalEquipmentKey(option);
+    if (key && selectedRentalIngresoIds.has(key)) return;
+
+    const { items: nextItems, targetIndex, added } = deliveryOrderAppendRentalEquipment(
+      form.items,
+      option,
+      {
+        priceCurrency: form.priceCurrency,
+        fallbackDeposit: "STL",
+      }
+    );
+
+    if (!added) return;
+
     setForm((current) => ({
       ...current,
-      items: current.items.length === 1 && isBlankItem(current.items[0])
-        ? [{ ...equipmentItemFromOption(option), priceCurrency: normalizePriceCurrency(current.priceCurrency) }]
-        : [...current.items, { ...equipmentItemFromOption(option), priceCurrency: normalizePriceCurrency(current.priceCurrency) }],
+      items: nextItems,
     }));
+
+    setPartidasOpenByItem((current) => ({ ...current, [targetIndex]: true }));
+    const articleCode = clean(option?.articleCode);
+    if (articleCode) void loadArticleStock(targetIndex, articleCode, "STL");
   };
 
   const removeItem = (index) => {
@@ -981,11 +1113,14 @@ export default function DeliveryOrderCreateForm({
         : current.items,
     }));
     setArticleOptions((current) => shiftIndexedState(current, index));
+    setArticleActiveIndex((current) => shiftIndexedState(current, index));
     setArticleLoading((current) => shiftIndexedState(current, index));
     setArticleEmpty((current) => shiftIndexedState(current, index));
     setArticleStock((current) => shiftIndexedState(current, index));
     setPartidasOpenByItem((current) => shiftIndexedState(current, index));
     setPartidaScanWarnings({});
+    // La lista pegada vive dentro del panel, que no se corre de renglón junto con los índices.
+    setBulkPartidasOpenByItem({});
     partidaInputRefs.current = {};
   };
 
@@ -1028,6 +1163,45 @@ export default function DeliveryOrderCreateForm({
     setPartidasOpenByItem((current) => ({ ...current, [itemIndex]: false }));
   };
 
+  // Abrir la carga masiva abre también el bloque de partidas: lo que se carga tiene que quedar a la vista.
+  const toggleBulkPartidas = (itemIndex) => {
+    const opening = !bulkPartidasOpenByItem[itemIndex];
+    setBulkPartidasOpenByItem((current) => ({ ...current, [itemIndex]: opening }));
+    if (opening) openPartidas(itemIndex);
+  };
+
+  const applyBulkPartidas = (itemIndex, filas, { adjustQuantity = false } = {}) => {
+    setForm((current) => ({
+      ...current,
+      items: current.items.map((item, index) =>
+        index === itemIndex
+          ? applyPartidasMasivas(item, filas, { adjustQuantity: adjustQuantity && !readOnlyItems })
+          : item
+      ),
+    }));
+    setPartidaScanWarnings({});
+  };
+
+  const clearPartidas = (itemIndex) => {
+    const item = form.items[itemIndex] || {};
+    const count = activePartidas(item).length;
+    const label = isRental ? `los ${count} NS` : `las ${count} partidas`;
+    if (count > 1 && !window.confirm(`¿Quitar ${label} del renglón ${itemIndex + 1}?`)) return;
+    setForm((current) => ({
+      ...current,
+      items: current.items.map((row, index) =>
+        index === itemIndex ? { ...row, partidas: [emptyPartida("1", clean(row.stockDepositCode) || depositCode)] } : row
+      ),
+    }));
+    setPartidaScanWarnings({});
+  };
+
+  const closeArticleOptions = (index) => {
+    setArticleOptions((current) => ({ ...current, [index]: [] }));
+    setArticleActiveIndex((current) => ({ ...current, [index]: 0 }));
+    setArticleEmpty((current) => ({ ...current, [index]: false }));
+  };
+
   const fetchArticleOptions = async (index, q) => {
     // Descarta las respuestas que llegan fuera de orden: sin esto, la búsqueda de
     // "MAS" puede pisar a la de "MASCARA" si el servidor contesta más tarde.
@@ -1043,11 +1217,13 @@ export default function DeliveryOrderCreateForm({
       const items = Array.isArray(data?.items) ? data.items : [];
       setArticleUnavailable(Boolean(data?.unavailable));
       setArticleOptions((current) => ({ ...current, [index]: items }));
+      setArticleActiveIndex((current) => ({ ...current, [index]: 0 }));
       setArticleEmpty((current) => ({ ...current, [index]: items.length === 0 }));
     } catch {
       if (!isCurrent()) return;
       setArticleUnavailable(true);
       setArticleOptions((current) => ({ ...current, [index]: [] }));
+      setArticleActiveIndex((current) => ({ ...current, [index]: 0 }));
       setArticleEmpty((current) => ({ ...current, [index]: true }));
     } finally {
       if (isCurrent()) {
@@ -1078,8 +1254,7 @@ export default function DeliveryOrderCreateForm({
     if (q.length < ARTICLE_SEARCH_MIN_CHARS) {
       // Invalida cualquier búsqueda en vuelo para que no repueble el listado.
       articleSearchSeq.current[index] = (articleSearchSeq.current[index] || 0) + 1;
-      setArticleOptions((current) => ({ ...current, [index]: [] }));
-      setArticleEmpty((current) => ({ ...current, [index]: false }));
+      closeArticleOptions(index);
       setArticleLoading((current) => ({ ...current, [index]: false }));
       return;
     }
@@ -1103,18 +1278,26 @@ export default function DeliveryOrderCreateForm({
     try {
       const data = await getDeliveryOrderBejermanArticleStock({
         articleCode: code,
-        limit: 100,
+        limit: DELIVERY_ORDER_STOCK_LOTS_LIMIT,
         companyKey: effectiveCompanyKey,
         deliveryType: form.deliveryType,
         depositCode: selectedDeposit,
+        // Al editar, los NS de esta misma orden no cuentan como reservados por otra.
+        orderId: initialOrder?.id,
       });
+      const unavailable = Boolean(data?.unavailable);
       setArticleStock((current) => ({
         ...current,
         [index]: {
           items: Array.isArray(data?.items) ? data.items : [],
           loading: false,
-          unavailable: Boolean(data?.unavailable),
-          warning: clean(data?.warning),
+          unavailable,
+          truncated: Boolean(data?.truncated),
+          warning: clean(data?.warning) || (
+            unavailable
+              ? `No se pudieron consultar ${isRental ? "los NS" : "las partidas"} de Bejerman. Reintentá en unos minutos.`
+              : ""
+          ),
           depositCode: clean(data?.depositCode) || selectedDeposit,
         },
       }));
@@ -1125,7 +1308,10 @@ export default function DeliveryOrderCreateForm({
           items: [],
           loading: false,
           unavailable: true,
-          warning: err?.message || "No se pudo verificar stock Bejerman.",
+          warning: bejermanLookupErrorMessage(
+            err,
+            `No se pudieron consultar ${isRental ? "los NS" : "las partidas"} de Bejerman.`,
+          ),
           depositCode: selectedDeposit,
         },
       }));
@@ -1133,17 +1319,19 @@ export default function DeliveryOrderCreateForm({
   };
 
   useEffect(() => {
-    if (!partidasRequired && !partidasOpenByDefault) return;
     form.items.forEach((item, index) => {
       const articleCode = clean(item.articleCode);
-      if (articleCode) {
+      // Un renglón que ya trae partidas muestra el bloque abierto sin pasar por openPartidas:
+      // sin esto el panel de sugerencias arranca vacío al editar una orden ya cargada.
+      const partidasVisible = partidasRequired || partidasOpenByDefault || activePartidas(item).length > 0;
+      if (articleCode && partidasVisible) {
         void loadArticleStock(index, articleCode, clean(item.stockDepositCode) || depositCode);
       }
     });
   }, [initialOrder?.id, partidasRequired, partidasOpenByDefault, effectiveCompanyKey, depositCode]);
 
   const changeDeposit = (event) => {
-    if (readOnlyItems) return;
+    if (depositLocked) return;
     const nextDeposit = clean(event.target.value).toUpperCase() || defaultDepositForDeliveryType(form.deliveryType);
     setDepositCode(nextDeposit);
     setAllItemDeposits(nextDeposit);
@@ -1160,12 +1348,16 @@ export default function DeliveryOrderCreateForm({
     if (readOnlyItems) return;
     setPartidaScanWarnings({});
     const articleCode = clean(article?.code);
+    const existingLegend = form.items.find(
+      (it, idx) => idx !== index && articleCode && clean(it.articleCode).toUpperCase() === articleCode.toUpperCase() && clean(it.remitoArticleLegend)
+    )?.remitoArticleLegend || "";
     const articleName = clean(article?.name || article?.description || articleCode);
     const articleRequiresPartida = deliveryOrderItemRequiresPartida(article);
     updateItem(index, {
       articleCode,
       articleName,
       description: clean(article?.description) || articleName || articleCode,
+      remitoArticleLegend: existingLegend || clean(form.items[index]?.remitoArticleLegend),
       partida: "",
       partidaExpirationDate: "",
       stockDepositCode: depositCode,
@@ -1174,11 +1366,46 @@ export default function DeliveryOrderCreateForm({
       articleRequiresPartida,
       partidas: [emptyPartida("1", depositCode)],
     });
-    setArticleOptions((current) => ({ ...current, [index]: [] }));
-    setArticleEmpty((current) => ({ ...current, [index]: false }));
+    closeArticleOptions(index);
     setArticleStock((current) => ({ ...current, [index]: null }));
     if (partidasRequired || partidasOpenByItem[index]) {
       void loadArticleStock(index, articleCode, depositCode);
+    }
+  };
+
+  // Mientras busca, el listado anterior queda oculto detrás de "Buscando artículos...":
+  // navegarlo a ciegas con las flechas terminaría eligiendo un artículo que no se ve.
+  const articleOptionsFor = (index) =>
+    readOnlyItems || articleLoading[index] ? [] : articleOptions[index] || [];
+
+  // El índice guardado puede quedar fuera de rango si llegó una tanda más corta.
+  const articleActiveFor = (index, options) =>
+    options.length ? Math.min(Math.max(articleActiveIndex[index] || 0, 0), options.length - 1) : 0;
+
+  const handleArticleSearchKeyDown = (event, index) => {
+    const options = articleOptionsFor(index);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (!options.length) return;
+      event.preventDefault();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const next = (articleActiveFor(index, options) + step + options.length) % options.length;
+      setArticleActiveIndex((current) => ({ ...current, [index]: next }));
+      return;
+    }
+    if (event.key === "Escape") {
+      if (!options.length) return;
+      event.preventDefault();
+      closeArticleOptions(index);
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (options.length) chooseArticle(index, options[articleActiveFor(index, options)]);
+      return;
+    }
+    // Tab no se cancela: elige lo resaltado y sigue al campo siguiente.
+    if (event.key === "Tab" && options.length) {
+      chooseArticle(index, options[articleActiveFor(index, options)]);
     }
   };
 
@@ -1194,7 +1421,34 @@ export default function DeliveryOrderCreateForm({
     const remaining = Math.max(0, requested - assignedOther);
     const available = lotAvailableQuantity(lot);
     const assigned = available > 0 ? Math.min(remaining || requested, available) : remaining || requested;
-    updatePartida(itemIndex, partidaIndex, lotDraft(lot, assigned));
+
+    // Si después de asignar esta partida todavía quedan cantidades pendientes,
+    // agregar automáticamente una fila vacía para que el usuario pueda seguir
+    // seleccionando sin tener que hacer clic en "Agregar partida" cada vez.
+    const remainingAfterChoice = remaining - assigned;
+    if (remainingAfterChoice > QUANTITY_TOLERANCE) {
+      const draft = lotDraft(lot, assigned, depositCode);
+      const nextRows = currentRows.map((row, index) =>
+        index === partidaIndex ? { ...row, ...draft } : row
+      );
+      const nextEmptyIndex = nextRows.findIndex((row, index) => index !== partidaIndex && !clean(row.partida));
+      let nextFocusIndex;
+      if (nextEmptyIndex >= 0) {
+        nextFocusIndex = nextEmptyIndex;
+      } else {
+        nextFocusIndex = nextRows.length;
+        nextRows.push(emptyPartida(String(remainingAfterChoice), clean(lot?.stockDepositCode || lot?.depositCode) || clean(item.stockDepositCode) || depositCode));
+      }
+      setForm((current) => ({
+        ...current,
+        items: current.items.map((currentItem, index) =>
+          index === itemIndex ? { ...currentItem, partidas: nextRows } : currentItem
+        ),
+      }));
+      focusPartidaInput(itemIndex, nextFocusIndex);
+    } else {
+      updatePartida(itemIndex, partidaIndex, lotDraft(lot, assigned, depositCode));
+    }
   };
 
   const buildPartidasPayloadForItem = (item) =>
@@ -1248,17 +1502,24 @@ export default function DeliveryOrderCreateForm({
         seenPartidas.add(rowPartidaKey);
         const stockState = articleStock[index];
         const stockLots = Array.isArray(stockState?.items) ? stockState.items : [];
-        if (clean(item.articleCode) && stockState && !stockState.loading && !stockState.unavailable && stockLots.length) {
-          const matchingLot = stockLots.find((lot) => partidaMatchKey(lot?.partida) === rowPartidaKey);
-          if (!matchingLot) {
+        if (clean(item.articleCode) && stockState && !stockState.loading && !stockState.unavailable) {
+          const { lot: matchingLot, missing } = deliveryOrderFindStockLot(stockLots, rowPartida, {
+            truncated: stockState.truncated,
+          });
+          if (missing) {
             return isRental
               ? `NS sin stock en STL: ${rowPartida}.`
               : `La partida ${rowPartida} no figura para este artículo en el depósito seleccionado.`;
           }
-          if (quantityNumber(row.assignedQuantity, 0) - lotAvailableQuantity(matchingLot) > QUANTITY_TOLERANCE) {
-            return isRental
-              ? `NS sin stock suficiente en STL: ${rowPartida}.`
-              : `La partida ${rowPartida} no tiene stock suficiente en el depósito seleccionado.`;
+          // Sin lote, la partida quedó afuera de un listado recortado: la valida el guardado.
+          if (matchingLot) {
+            const blockReason = deliveryOrderRentalLotBlockReason(matchingLot);
+            if (blockReason) return blockReason;
+            if (quantityNumber(row.assignedQuantity, 0) - lotAvailableQuantity(matchingLot) > QUANTITY_TOLERANCE) {
+              return isRental
+                ? `NS sin stock suficiente en STL: ${rowPartida}.`
+                : `La partida ${rowPartida} no tiene stock suficiente en el depósito seleccionado.`;
+            }
           }
         }
         assigned += quantityNumber(row.assignedQuantity, 0);
@@ -1285,6 +1546,7 @@ export default function DeliveryOrderCreateForm({
           articleName: clean(item.articleName) || null,
           articleRequiresPartida: deliveryOrderItemRequiresPartida(item),
           description,
+          remitoArticleLegend: clean(item.remitoArticleLegend) || null,
           quantity: quantityOf(item.quantity),
           unitPrice: decimalTextOrNull(item.unitPrice),
           priceCurrency: normalizePriceCurrency(item.priceCurrency, form.priceCurrency),
@@ -1358,6 +1620,7 @@ export default function DeliveryOrderCreateForm({
       customerName: clean(form.customerName),
       bejermanCustomerCode: customer?.cod_empresa || initialOrder?.bejermanCustomerCode || "",
       deliveryType: form.deliveryType,
+      remitoGeneralLegend: clean(form.remitoGeneralLegend) || null,
       ...(canEditPlanningStatus ? { status: form.status } : {}),
       priority: form.priority,
       sellerName: sellerNameForCode(effectiveSellerCode, form.sellerName),
@@ -1384,10 +1647,12 @@ export default function DeliveryOrderCreateForm({
         setDepositCode(depositFromForm(resetForm));
         setCustomerSearchOpen(false);
         setArticleOptions({});
+        setArticleActiveIndex({});
         setArticleLoading({});
         setArticleEmpty({});
         setArticleStock({});
         setArticleUnavailable(false);
+        setBulkPartidasOpenByItem({});
         setRentalSearch("");
         setRentalEquipment({ items: [], loading: false, unavailable: false, warning: "" });
       }
@@ -1423,7 +1688,12 @@ export default function DeliveryOrderCreateForm({
         <label className="relative text-sm md:col-span-2">
           <span className="mb-1 block text-xs uppercase text-gray-500">Cliente</span>
           <input
+            ref={customerSearchRef}
             value={form.customerSearch}
+            required={!clean(form.customerName)}
+            onInvalid={(event) => {
+              event.target.setCustomValidity("Elegí un cliente de la lista.");
+            }}
             onFocus={() => {
               if (readOnlyHeader) return;
               setCustomerSearchOpen(true);
@@ -1450,6 +1720,7 @@ export default function DeliveryOrderCreateForm({
                   <button
                     key={customer.id}
                     type="button"
+                    ref={customerIndex === customerActiveIndex ? keepOptionVisible : null}
                     onMouseDown={(event) => event.preventDefault()}
                     onMouseEnter={() => setCustomerActiveIndex(customerIndex)}
                     onClick={() => selectCustomer(customer)}
@@ -1471,8 +1742,12 @@ export default function DeliveryOrderCreateForm({
         <label className="text-sm">
           <span className="mb-1 block text-xs uppercase text-gray-500">Cliente en remito</span>
           <input
+            ref={customerNameRef}
             value={form.customerName}
             onChange={update("customerName")}
+            onInvalid={(event) => {
+              event.target.setCustomValidity("Completá el nombre que va impreso en el remito.");
+            }}
             onKeyDown={suppressEnterSubmit}
             className="h-10 w-full rounded border px-3 py-2 disabled:bg-gray-100 disabled:text-gray-600"
             disabled={headerDisabled}
@@ -1590,6 +1865,22 @@ export default function DeliveryOrderCreateForm({
             disabled={headerDisabled}
           />
         </label>
+        <label className="text-sm xl:col-span-2">
+          <span className="mb-1 block text-xs uppercase text-gray-500">Leyenda general en remito</span>
+          <input
+            value={form.remitoGeneralLegend}
+            onChange={update("remitoGeneralLegend")}
+            onKeyDown={suppressEnterSubmit}
+            placeholder={isRental ? "Se entrega en alquiler" : "Leyenda opcional al inicio del remito"}
+            className="h-10 w-full rounded border px-3 py-2 disabled:bg-gray-100 disabled:text-gray-600"
+            disabled={headerDisabled}
+          />
+          {isRental && (
+            <span className="mt-1 block text-xs text-gray-500">
+              Por defecto: &quot;Se entrega en alquiler&quot;. Se imprime una sola vez arriba de todo en cada remito.
+            </span>
+          )}
+        </label>
       </div>
 
       <div className="space-y-3">
@@ -1602,7 +1893,7 @@ export default function DeliveryOrderCreateForm({
                 value={depositCode}
                 onChange={changeDeposit}
                 className="h-8 min-w-[92px] rounded border bg-white px-2 text-sm text-gray-900 disabled:bg-gray-100 disabled:text-gray-600"
-                disabled={itemDisabled || isRental || loadingDeposits || !form.companyKey}
+                disabled={saving || depositLocked || isRental || loadingDeposits || !form.companyKey}
               >
                 {depositOptions.map((option) => (
                   <option key={option.code} value={option.code}>
@@ -1611,11 +1902,6 @@ export default function DeliveryOrderCreateForm({
                 ))}
               </select>
             </label>
-            {!readOnlyItems && (
-              <button type="button" onClick={addItem} className="rounded border px-3 py-1.5 text-sm hover:bg-gray-50">
-                Agregar renglón
-              </button>
-            )}
           </div>
         </div>
         {depositWarning && (
@@ -1652,7 +1938,7 @@ export default function DeliveryOrderCreateForm({
             ) : (
               <div className="mt-3 grid gap-2 md:grid-cols-2">
                 {(rentalEquipment.items || [])
-                  .filter((option) => !selectedRentalIngresoIds.has(clean(option.ingresoId)))
+                  .filter((option) => !selectedRentalIngresoIds.has(rentalEquipmentKey(option)))
                   .slice(0, 12)
                   .map((option) => (
                     <button
@@ -1662,7 +1948,7 @@ export default function DeliveryOrderCreateForm({
                       className="rounded border bg-white px-3 py-2 text-left text-sm hover:bg-gray-50 disabled:opacity-50"
                       disabled={itemDisabled}
                     >
-                      <span className="block font-semibold text-gray-900">{option.sourceReference || formatServiceOrderReference(option.ingresoId)}</span>
+                      <span className="block font-semibold text-gray-900">{option.sourceReference || (option.ingresoId ? formatServiceOrderReference(option.ingresoId) : option.equipmentInternalNumber || option.equipmentSerial)}</span>
                       <span className="mt-0.5 block text-gray-700">{option.equipmentDetail || option.equipmentModel}</span>
                       <span className="mt-1 block text-xs text-gray-500">
                         Serie/partida {option.partida || option.equipmentSerial || "-"} · Artículo {option.articleCode || "-"} · STL {formatQuantity(option.stockAvailableQuantity, 0)}
@@ -1670,7 +1956,7 @@ export default function DeliveryOrderCreateForm({
                     </button>
                   ))}
                 {!rentalEquipment.loading &&
-                  (rentalEquipment.items || []).filter((option) => !selectedRentalIngresoIds.has(clean(option.ingresoId))).length === 0 && (
+                  (rentalEquipment.items || []).filter((option) => !selectedRentalIngresoIds.has(rentalEquipmentKey(option))).length === 0 && (
                     <div className="rounded border bg-white px-3 py-2 text-sm text-gray-500">Sin equipos seleccionables para el filtro actual.</div>
                   )}
               </div>
@@ -1687,24 +1973,37 @@ export default function DeliveryOrderCreateForm({
             : "";
           const stockState = articleStock[index];
           const stockLots = Array.isArray(stockState?.items) ? stockState.items : [];
+          // Un NS puede tener stock en STL y no poder alquilarse (figura alquilado, fuera de la
+          // estantería, sin alta): no se ofrece, se lista aparte con el motivo.
+          const { usable: usableStockLots, blocked: blockedStockLots } = deliveryOrderSplitRentalLots(stockLots);
           const partidaRows = item.partidas || [emptyPartida()];
           const suggestedPartidaIndex = Math.max(0, partidaRows.length - 1);
-          const suggestedPartidaQuery = clean(partidaRows[suggestedPartidaIndex]?.partida).toLowerCase();
-          const usedPartidas = new Set(
-            partidaRows
-              .map((row, rowIndex) => (rowIndex === suggestedPartidaIndex ? "" : clean(row.partida).toLowerCase()))
-              .filter(Boolean)
+          const suggestedRow = partidaRows[suggestedPartidaIndex];
+          const suggestedPartidaQuery = clean(suggestedRow?.partida).toLowerCase();
+          // Las sugerencias son para completar la fila en curso: si su NS ya quedó resuelto contra
+          // el stock (atajo o clic en la sugerencia) sobra ofrecer justo el que ya está elegido.
+          const suggestedRowResolved = Boolean(suggestedPartidaQuery && clean(suggestedRow?.stockCheckedAt));
+          const usedPartidas = deliveryOrderUsedPartidaKeys(
+            form.items,
+            index,
+            suggestedPartidaIndex,
+            stockState?.depositCode || depositCode,
           );
-          const visibleStockLots = stockLots.filter((lot) => {
-            const lotPartida = clean(lot?.partida).toLowerCase();
-            if (lotPartida && usedPartidas.has(lotPartida)) return false;
-            if (!suggestedPartidaQuery) return true;
-            return lotLabel(lot).toLowerCase().includes(suggestedPartidaQuery);
-          });
+          const visibleStockLots = suggestedRowResolved
+            ? []
+            : usableStockLots.filter((lot) => {
+                const lotPartida = clean(lot?.partida).toLowerCase();
+                if (lotPartida && usedPartidas.has(lotPartida)) return false;
+                if (!suggestedPartidaQuery) return true;
+                return lotLabel(lot).toLowerCase().includes(suggestedPartidaQuery);
+              });
           const partidasOpen = !canOmitPartida && (partidasRequired || Boolean(partidasOpenByItem[index]) || stats.hasRows);
+          // Una reparación no elige partidas del stock, y un artículo sin partida no tiene qué cargar.
+          const bulkPartidasAvailable = !canOmitPartida && !isFixedEquipmentPartida;
+          const bulkPartidasOpen = bulkPartidasAvailable && Boolean(bulkPartidasOpenByItem[index]);
           return (
             <div key={item.id || index} className="rounded border bg-gray-50 p-2">
-              <div className={`grid grid-cols-1 gap-2 ${canEditItemDiscounts ? "lg:grid-cols-[82px_minmax(180px,1fr)_minmax(220px,1.25fr)_105px_74px_82px_42px]" : "lg:grid-cols-[82px_minmax(180px,1fr)_minmax(220px,1.25fr)_105px_74px_42px]"}`}>
+              <div className={`grid grid-cols-1 gap-2 ${canEditItemDiscounts ? "lg:grid-cols-[72px_minmax(240px,1.6fr)_minmax(200px,1fr)_96px_66px_72px_38px]" : "lg:grid-cols-[72px_minmax(240px,1.6fr)_minmax(200px,1fr)_96px_66px_38px]"}`}>
                 <input
                   value={item.quantity}
                   onChange={(event) => updateItem(index, { quantity: event.target.value })}
@@ -1717,7 +2016,7 @@ export default function DeliveryOrderCreateForm({
                   <input
                     value={item.articleCode || item.articleName}
                     onChange={(event) => searchArticles(index, event.target.value)}
-                    onKeyDown={suppressEnterSubmit}
+                    onKeyDown={(event) => handleArticleSearchKeyDown(event, index)}
                     placeholder="Buscar por código o detalle"
                     className="w-full rounded border bg-white px-3 py-2 disabled:bg-gray-100 disabled:text-gray-600"
                     disabled={itemDisabled}
@@ -1732,21 +2031,27 @@ export default function DeliveryOrderCreateForm({
                   )}
                   {!readOnlyItems && !articleLoading[index] && (articleOptions[index] || []).length > 0 && (
                     <div className="absolute z-30 mt-1 max-h-56 w-full overflow-y-auto rounded border bg-white shadow-lg">
-                      {(articleOptions[index] || []).map((article) => (
-                        <button
-                          key={`${article.code || article.id || ""}-${article.name || article.description || ""}`}
-                          type="button"
-                          onClick={() => chooseArticle(index, article)}
-                          className="block w-full border-b px-3 py-2 text-left text-sm hover:bg-gray-50"
-                          disabled={saving}
-                        >
-                          <span className="block font-mono text-xs text-sky-700">{article.code || "Sin código"}</span>
-                          <span className="block truncate text-gray-900">{article.name || article.description || "-"}</span>
-                          {article.description && article.description !== article.name && (
-                            <span className="mt-0.5 block line-clamp-2 text-xs text-gray-500">{article.description}</span>
-                          )}
-                        </button>
-                      ))}
+                      {(articleOptions[index] || []).map((article, optionIndex) => {
+                        const optionActive = optionIndex === articleActiveFor(index, articleOptions[index] || []);
+                        return (
+                          <button
+                            key={`${article.code || article.id || ""}-${article.name || article.description || ""}`}
+                            type="button"
+                            ref={optionActive ? keepOptionVisible : null}
+                            onMouseDown={(event) => event.preventDefault()}
+                            onMouseEnter={() => setArticleActiveIndex((current) => ({ ...current, [index]: optionIndex }))}
+                            onClick={() => chooseArticle(index, article)}
+                            className={`block w-full border-b px-3 py-2 text-left text-sm ${optionActive ? "bg-slate-100" : "hover:bg-gray-50"}`}
+                            disabled={saving}
+                          >
+                            <span className="block font-mono text-xs text-sky-700">{article.code || "Sin código"}</span>
+                            <span className="block truncate text-gray-900">{article.name || article.description || "-"}</span>
+                            {article.description && article.description !== article.name && (
+                              <span className="mt-0.5 block line-clamp-2 text-xs text-gray-500">{article.description}</span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                   {!articleLoading[index] && articleEmpty[index] && (
@@ -1806,6 +2111,42 @@ export default function DeliveryOrderCreateForm({
                 )}
               </div>
 
+              <div className="mt-2">
+                <label className="block text-xs text-gray-600">
+                  <span className="font-medium text-gray-700">
+                    {isRental ? "Accesorios del equipo (impreso en remito)" : "Leyenda / accesorios del artículo en remito"}
+                  </span>
+                  <input
+                    value={item.remitoArticleLegend || ""}
+                    onChange={(event) => updateItem(index, { remitoArticleLegend: event.target.value })}
+                    onKeyDown={suppressEnterSubmit}
+                    placeholder={isRental ? "Ej: Bolso, cable de alimentación, tubo corrugado, fuente" : "Aclaración o accesorios para este artículo"}
+                    className="mt-1 h-9 w-full rounded border bg-white px-3 py-1.5 text-sm disabled:bg-gray-100 disabled:text-gray-600"
+                    disabled={itemDisabled}
+                  />
+                  {isRental && item.articleCode && (
+                    <span className="mt-0.5 block text-[11px] text-gray-500">
+                      {clean(item.remitoArticleLegend) ? (
+                        <>
+                          Se imprimirá en el remito como:{" "}
+                          <em>
+                            Los siguientes equipos se entregan con: {clean(item.remitoArticleLegend)}
+                          </em>{" "}
+                          (se sincroniza entre renglones del mismo artículo).
+                        </>
+                      ) : (
+                        "Opcional. Si se deja vacío, no se imprimirá ninguna leyenda para este artículo."
+                      )}
+                    </span>
+                  )}
+                  {!isRental && item.articleCode && clean(item.remitoArticleLegend) && (
+                    <span className="mt-0.5 block text-[11px] text-gray-500">
+                      Se imprimirá en el remito para este artículo (se sincroniza entre renglones del mismo artículo).
+                    </span>
+                  )}
+                </label>
+              </div>
+
               <div className="mt-2 rounded border border-gray-200 bg-white p-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1823,6 +2164,19 @@ export default function DeliveryOrderCreateForm({
                       Asignado {stats.assigned} / {stats.total}
                       {stats.mismatch && stats.overNumber > 0 ? ` · Excede ${stats.over}` : ` · Pendiente ${stats.pending}`}
                     </div>
+                    {bulkPartidasAvailable && (
+                      <button
+                        type="button"
+                        onClick={() => toggleBulkPartidas(index)}
+                        aria-pressed={bulkPartidasOpen}
+                        className={`rounded border px-3 py-1.5 text-sm ${
+                          bulkPartidasOpen ? "border-sky-300 bg-sky-100 text-sky-900" : "bg-white hover:bg-gray-50"
+                        }`}
+                        disabled={saving}
+                      >
+                        Carga masiva
+                      </button>
+                    )}
                     {!canOmitPartida && !partidasOpen ? (
                       <button type="button" onClick={() => openPartidas(index)} className="rounded border bg-white px-3 py-1.5 text-sm hover:bg-gray-50" disabled={saving}>
                         {isRental ? "Indicar NS" : "Indicar partidas"}
@@ -1836,6 +2190,20 @@ export default function DeliveryOrderCreateForm({
                     )}
                   </div>
                 </div>
+                {bulkPartidasOpen && (
+                  <DeliveryOrderPartidasMasivas
+                    items={form.items}
+                    itemIndex={index}
+                    deliveryType={form.deliveryType}
+                    companyKey={effectiveCompanyKey}
+                    depositCode={isRental ? "STL" : clean(item.stockDepositCode) || depositCode}
+                    orderId={initialOrder?.id || ""}
+                    canAdjustQuantity={!readOnlyItems}
+                    disabled={saving}
+                    onApply={(filas, options) => applyBulkPartidas(index, filas, options)}
+                    onClose={() => toggleBulkPartidas(index)}
+                  />
+                )}
                 {partidasRequired && !stats.hasRows && !canOmitPartida && (
                   <div className="mt-2 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
                     {isRental ? "Faltan NS para poder preparar o emitir el RTA." : "Complete las partidas faltantes para poder marcar la orden como preparada."}
@@ -1912,9 +2280,22 @@ export default function DeliveryOrderCreateForm({
                       })}
                     </div>
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                      <button type="button" onClick={() => addPartida(index)} className="rounded border bg-white px-3 py-1.5 text-sm hover:bg-gray-50" disabled={saving}>
-                        {isRental ? "Agregar NS" : "Agregar partida"}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button type="button" onClick={() => addPartida(index)} className="rounded border bg-white px-3 py-1.5 text-sm hover:bg-gray-50" disabled={saving}>
+                          {isRental ? "Agregar NS" : "Agregar partida"}
+                        </button>
+                        {/* Después de una carga masiva, sacar una lista equivocada de a una X no es opción. */}
+                        {stats.lots > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => clearPartidas(index)}
+                            className="rounded border bg-white px-3 py-1.5 text-sm text-red-700 hover:bg-red-50"
+                            disabled={saving}
+                          >
+                            {isRental ? `Quitar los ${stats.lots} NS` : `Quitar las ${stats.lots} partidas`}
+                          </button>
+                        )}
+                      </div>
                       {item.articleCode && (
                         <button
                           type="button"
@@ -1931,7 +2312,14 @@ export default function DeliveryOrderCreateForm({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div>
                             <div className="text-xs font-medium uppercase text-sky-900">{isRental ? "NS disponibles" : "Partidas disponibles"}</div>
-                            <div className="text-xs text-sky-700">Depósito {stockState?.depositCode || depositCode}</div>
+                            {/* El contador va aparte del listado: con el NS ya cargado el filtro deja
+                                una sola tarjeta a la vista y sin esto parece que hay uno solo en el depósito. */}
+                            <div className="text-xs text-sky-700">
+                              Depósito {stockState?.depositCode || depositCode}
+                              {usableStockLots.length > 0
+                                ? ` · ${usableStockLots.length} ${isRental ? (usableStockLots.length === 1 ? "disponible" : "disponibles") : "con stock"}`
+                                : ""}
+                            </div>
                           </div>
                         </div>
                         {stockState?.loading && (
@@ -1940,7 +2328,13 @@ export default function DeliveryOrderCreateForm({
                         {!stockState?.loading && stockState?.warning && (
                           <div className="mt-2 text-xs text-amber-800">{stockState.warning}</div>
                         )}
-                        {!stockState?.loading && visibleStockLots.length > 0 && (
+                        {!stockState?.loading && isFixedEquipmentPartida && (
+                          <div className="mt-2 text-xs text-sky-800">
+                            La partida de una reparación es la serie del equipo del cliente: no se
+                            reemplaza por otra del depósito.
+                          </div>
+                        )}
+                        {!stockState?.loading && !isFixedEquipmentPartida && visibleStockLots.length > 0 && (
                           <div className="mt-2 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
                             {visibleStockLots.slice(0, 12).map((lot) => (
                               <button
@@ -1956,8 +2350,29 @@ export default function DeliveryOrderCreateForm({
                             ))}
                           </div>
                         )}
-                        {!stockState?.loading && stockLots.length > 0 && visibleStockLots.length === 0 && (
-                          <div className="mt-2 text-xs text-sky-800">Sin coincidencias para el filtro ingresado.</div>
+                        {!stockState?.loading && !isFixedEquipmentPartida && usableStockLots.length > 0 && visibleStockLots.length === 0 && (
+                          <div className="mt-2 text-xs text-sky-800">
+                            {suggestedRowResolved
+                              ? `${isRental ? "El NS" : "La partida"} de este renglón ya está tomado del stock.`
+                              : "Sin coincidencias para el filtro ingresado."}
+                          </div>
+                        )}
+                        {!stockState?.loading && stockLots.length > 0 && usableStockLots.length === 0 && (
+                          <div className="mt-2 text-xs text-amber-800">
+                            Ninguno de los NS con stock en {stockState?.depositCode || depositCode} se puede alquilar.
+                          </div>
+                        )}
+                        {/* Sin estos dos avisos el recuadro queda con el título solo, que se lee
+                            como "no hay nada disponible" incluso cuando nunca se consultó. */}
+                        {!stockState && (
+                          <div className="mt-2 text-xs text-sky-800">
+                            Todavía no se consultaron. Use "{isRental ? "Actualizar NS sugeridos" : "Actualizar partidas sugeridas"}".
+                          </div>
+                        )}
+                        {stockState && !stockState.loading && !stockState.warning && stockLots.length === 0 && (
+                          <div className="mt-2 text-xs text-amber-800">
+                            Sin {isRental ? "NS" : "partidas"} con stock en {stockState.depositCode || depositCode} para este artículo.
+                          </div>
                         )}
                       </div>
                     )}
@@ -1972,12 +2387,24 @@ export default function DeliveryOrderCreateForm({
         })}
       </div>
 
+      {!readOnlyItems && (
+        <div className="flex justify-end">
+          <button type="button" onClick={addItem} className="rounded border px-3 py-1.5 text-sm hover:bg-gray-50">
+            Agregar renglón
+          </button>
+        </div>
+      )}
+
       <label className="block text-sm">
-        <span className="mb-1 block text-xs uppercase text-gray-500">Detalle completo de la entrega</span>
+        <span className="mb-1 block text-xs uppercase text-gray-500">Comentarios</span>
+        <span className="mb-1 block text-xs text-gray-500">
+          Instrucciones, referencias u observaciones generales que no corresponden a un renglón.
+        </span>
         <textarea
           value={form.rawPedido}
           onChange={update("rawPedido")}
           rows={4}
+          placeholder="Escribí aquí los comentarios de la entrega."
           className="w-full rounded border px-3 py-2 disabled:bg-gray-100 disabled:text-gray-600"
           disabled={headerDisabled}
         />

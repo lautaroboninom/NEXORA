@@ -8,9 +8,7 @@ import {
   getIngresoHistorial,
   getGeneralEquipos,
   postBajaIngreso,
-  postAltaIngreso,
   postIngresoConvertirPropioMg,
-  postSolicitarBaja,
   postRechazarSolicitudBaja,
   getClientes,
   getClientesBasico,
@@ -28,14 +26,17 @@ import {
   getIngresoRisStatus,
   getIngresoBarcodeBlob,
 } from "../lib/api";
-import { isPendingPdfError, openPdfBlob } from "../lib/pdf";
+import { isPendingPdfError, openPdfBlob, PDF_REPRINT_STEPS, PDF_WAIT_STEPS } from "../lib/pdf";
 import { patrimonialEmailMessage, watchPatrimonialEmail } from "../lib/patrimonialEmail";
 import {
   documentNameFromRis,
   isRisGenerated,
   isRisRegistered,
+  openReservedRisPrintablePdf,
   openRisPrintablePdf,
+  reserveRisPrintWindow,
   risRemitoFrom,
+  risRemitoWithDocumentName,
   waitForRisPdfBlob,
 } from "../lib/ris-print";
 import {
@@ -59,8 +60,9 @@ import {
   nsPreferInternoOf,
 } from "../lib/ui-helpers";
 import { estadoLabel } from "../lib/constants";
-import { canActAsTech, hasAnyRole, isJefe, ROLES } from "../lib/authz";
+import { canActAsTech, ROLES } from "../lib/authz";
 import { can, canAny, PERMISSION_CODES } from "../lib/permissions";
+import { getDeviceSwapState, swapActionLabel } from "../lib/device-swap.js";
 import ArchivosTab from "./ServiceSheet/tabs/ArchivosTab";
 import HistorialTab from "./ServiceSheet/tabs/HistorialTab";
 import PresupuestoTab from "./ServiceSheet/tabs/PresupuestoTab";
@@ -69,7 +71,12 @@ import TestTab from "./ServiceSheet/tabs/TestTab";
 import PrincipalTab from "./ServiceSheet/tabs/PrincipalTab";
 import DerivacionesTab from "./ServiceSheet/tabs/DerivacionesTab";
 import ServiceCriticalStrip from "../components/ServiceCriticalStrip.jsx";
+import DerivadoBadge from "../components/DerivadoBadge.jsx";
 import DeviceIdentifier from "../components/DeviceIdentifier.jsx";
+import ActionMenu from "../components/ActionMenu.jsx";
+import DeviceBajaModal from "../components/DeviceBajaModal.jsx";
+import DeviceSwapModal from "../components/DeviceSwapModal.jsx";
+import { canRequestDeviceBaja, describeBejermanStockJob } from "../lib/device-actions.js";
 import RisProgressModal, {
   waitForRisProgressMinimum,
   waitForRisProgressPaint,
@@ -113,7 +120,7 @@ const HISTORICAL_ACTIONS = {
     label: "Alta de ingreso",
     summary: "Reactivar históricamente una OS dada de baja y recuperar su stock patrimonial.",
     nexora: "Marca la OS como ingresada, la devuelve al Taller y registra el evento y la auditoría.",
-    bejerman: "Para equipos propios MG, encola el movimiento inverso desde baja o desguace.",
+    bejerman: "Para equipos propios MG, encola el movimiento a STR desde el depósito donde el equipo esté hoy (DES si la baja se sincronizó, o el que haya quedado si no).",
     button: "Registrar alta de ingreso",
   },
 };
@@ -414,7 +421,7 @@ export default function ServiceSheet() {
     PERMISSION_CODES.ACTION_INGRESO_FIX_RIS_PREFLIGHT,
     PERMISSION_CODES.ACTION_BEJERMAN_SYNC_MANAGE,
   ]);
-  const canForceBejermanStockFix = hasAnyRole(user, [ROLES.JEFE, ROLES.JEFE_VEEDOR, ROLES.SUPERVISOR]);
+  const canForceBejermanStockFix = can(user, PERMISSION_CODES.ACTION_BEJERMAN_SYNC_FORCE_STOCK_ENTRY);
   const canPrintBarcode = can(user, PERMISSION_CODES.ACTION_INGRESO_PRINT_BARCODE);
   const canBajaAltaPermission = can(user, PERMISSION_CODES.ACTION_INGRESO_BAJA_ALTA);
   const canForceHistorical = can(user, PERMISSION_CODES.ACTION_INGRESO_FORCE_HISTORICAL);
@@ -590,9 +597,8 @@ export default function ServiceSheet() {
   const [editBasics, setEditBasics] = useState(false);
   const [formBasics, setFormBasics] = useState(null);
   const [savingBasics, setSavingBasics] = useState(false);
-  const [actionsOpen, setActionsOpen] = useState(false);
-  const actionsMenuRef = useRef(null);
   const [risBusy, setRisBusy] = useState(false);
+  const [risActionType, setRisActionType] = useState("");
   const [risProgressStatus, setRisProgressStatus] = useState("");
   const [risWaitStartedAt, setRisWaitStartedAt] = useState(0);
   const [risWaitRemito, setRisWaitRemito] = useState("");
@@ -603,10 +609,9 @@ export default function ServiceSheet() {
   const [risPreflightError, setRisPreflightError] = useState("");
   const [barcodeBusy, setBarcodeBusy] = useState(false);
   const [savingBaja, setSavingBaja] = useState(false);
-  const [savingAlta, setSavingAlta] = useState(false);
-  const [solicitarBajaOpen, setSolicitarBajaOpen] = useState(false);
-  const [solicitarBajaMotivo, setSolicitarBajaMotivo] = useState("");
-  const [savingSolicitarBaja, setSavingSolicitarBaja] = useState(false);
+  const [bajaModalOpen, setBajaModalOpen] = useState(false);
+  const [swapModalOpen, setSwapModalOpen] = useState(false);
+  const [bajaModalMode, setBajaModalMode] = useState("baja");
   const [rejectingBajaRequest, setRejectingBajaRequest] = useState(false);
   const [mgModalOpen, setMgModalOpen] = useState(false);
   const [mgSaving, setMgSaving] = useState(false);
@@ -890,9 +895,12 @@ export default function ServiceSheet() {
   // PATCH helper
   async function patch(fields) {
     try {
-      await patchIngreso(id, fields);
+      const res = await patchIngreso(id, fields);
       setData((d) => ({ ...d, ...fields }));
       setErr("");
+      // Quien guarda a veces necesita saber qué más hizo el backend con ese campo
+      // (mover la ubicación a la estantería arrastra el stock a STL).
+      return res;
     } catch (e) {
       const conflict = e?.data?.conflict_type;
       if (conflict) {
@@ -905,12 +913,16 @@ export default function ServiceSheet() {
     }
   }
 
+  // Devuelve el ingreso recién leído: quien refresca a veces necesita el dato al toque
+  // (el modal de salida, para no quedarse con la fila anterior al cambio de equipo).
   async function refreshIngreso(params) {
     try {
       const ing = await getIngreso(id, params || undefined);
       setData(ing);
+      return ing;
     } catch (e) {
       setErr(e?.message || "No se pudo refrescar el ingreso");
+      return null;
     }
   }
 
@@ -965,9 +977,8 @@ export default function ServiceSheet() {
     }
   }
 
-  async function emitirRisIngreso() {
+  async function verRisIngreso() {
     if (risBusy) return;
-    setActionsOpen(false);
     setErr("");
     setManualRisPrint(null);
     if (isRisRegistered(data)) {
@@ -976,14 +987,29 @@ export default function ServiceSheet() {
       setTimeout(() => setToastMsg(""), 2500);
       return;
     }
+    const existingRemito = risRemitoFrom(data);
+    const reservedPrintWindow = reserveRisPrintWindow({
+      title: `${ingressDocumentName} - NEXORA`,
+      heading: `Buscando ${ingressDocumentName}`,
+      message: `Buscando el PDF del ${ingressDocumentName}`,
+      detail: `Esta pestaña abre la impresión del ${ingressDocumentName} cuando el PDF esté listo.`,
+      steps: PDF_REPRINT_STEPS,
+    });
+    const avisar = (status, patch = {}) => {
+      setRisProgressStatus(status);
+      reservedPrintWindow.update({ status, ...patch });
+    };
+    let printWindowUsed = false;
     const progressStartedAt = Date.now();
     try {
       setRisBusy(true);
+      setRisActionType("view");
       await waitForRisProgressPaint();
       let risSource = data;
-      const existingRemito = risRemitoFrom(data);
-      if (!isRisGenerated(risSource) && existingRemito) {
-        setRisProgressStatus(`Buscando PDF del ${ingressDocumentName}...`);
+      if (!isRisGenerated(risSource)) {
+        avisar(`Buscando PDF del ${ingressDocumentName}...`, {
+          detail: "NEXORA está consultando en Bejerman el estado del comprobante.",
+        });
         const status = await getIngresoRisStatus(id);
         risSource = { ...data, ...status, ris: status?.ris || status };
         await refreshIngreso({ strong: 1 });
@@ -995,35 +1021,123 @@ export default function ServiceSheet() {
         return;
       }
       if (!isRisGenerated(risSource)) {
-        setRisProgressStatus(`Validando ${ingressDocumentName}...`);
-        const preflight = await runRisPreflight({ silent: true });
-        if (!preflight?.can_emit) return;
-        const preflightDocumentName = ingressDocumentNameFor(preflight);
-        setRisProgressStatus(`Emitiendo ${preflightDocumentName} en Bejerman...`);
-        await waitForRisProgressPaint();
-        risSource = await postIngresoRisEmitir(id);
-        await refreshIngreso({ strong: 1 });
-        if (isRisRegistered(risSource)) {
-          const remito = risRemitoFrom(risSource);
-          setToastMsg(remito ? `Remito ${remito} registrado en Bejerman.` : "Remito registrado en Bejerman.");
-          setTimeout(() => setToastMsg(""), 2500);
-          return;
-        }
+        // Ver nunca emite: si después de refrescar el estado no está confirmado, se frena acá.
+        setErr(
+          existingRemito
+            ? `Este ingreso ya tiene anotado el remito «${existingRemito}», pero NEXORA no pudo ` +
+              "confirmarlo automáticamente en Bejerman. Revíselo manualmente antes de emitir uno nuevo."
+            : `No se encontró un ${ingressDocumentName} emitido en Bejerman para este ingreso.`,
+        );
+        return;
       }
       const risDocumentName = ingressDocumentNameFor(risSource);
-      const remito = risRemitoFrom(risSource) || risRemitoFrom(data);
-      // A partir de acá el comprobante ya está emitido: sólo falta el archivo, y
-      // esa espera se puede cancelar sin dejar nada a medias.
+      const remito = risRemitoFrom(risSource) || existingRemito;
       const controller = new AbortController();
       risWaitAbortRef.current = controller;
       setRisWaitStartedAt(Date.now());
       setRisWaitRemito(remito || "");
+      reservedPrintWindow.update({
+        step: "pdf",
+        documentLabel: remito ? `Remito ${remito}` : "",
+      });
       const blob = await waitForRisPdfBlob(id, risSource, {
         signal: controller.signal,
+        reservedWindow: reservedPrintWindow,
         onProgress: (progress) => setRisProgressStatus(progress?.status || `Preparando PDF del ${risDocumentName}...`),
       });
-      setRisProgressStatus("Abriendo impresión...");
-      const opened = openRisPrintablePdf(blob, risSource).opened;
+      avisar("Abriendo impresión...", { step: "print", state: "ready" });
+      const opened = openReservedRisPrintablePdf(reservedPrintWindow, blob, risSource).opened;
+      printWindowUsed = opened;
+      if (opened) {
+        setToastMsg(remito ? `${risDocumentName} ${remito} listo para imprimir.` : `${risDocumentName} listo para imprimir.`);
+        setTimeout(() => setToastMsg(""), 2500);
+      } else {
+        setManualRisPrint({ blob, source: risSource, remito });
+        setErr(`El PDF del ${risDocumentName} ya está listo, pero el navegador bloqueó la ventana automática. Use Abrir e imprimir.`);
+      }
+    } catch (e) {
+      if (isPendingPdfError(e)) {
+        setToastMsg(`${e?.message || "Bejerman todavía no devolvió el PDF."} Podés reintentar desde acá.`);
+        setTimeout(() => setToastMsg(""), 6000);
+        return;
+      }
+      setErr(e?.message || `No se pudo recuperar el PDF del ${ingressDocumentName}`);
+    } finally {
+      if (!printWindowUsed) reservedPrintWindow.close();
+      risWaitAbortRef.current = null;
+      setRisWaitStartedAt(0);
+      setRisWaitRemito("");
+      await waitForRisProgressMinimum(progressStartedAt);
+      setRisBusy(false);
+      setRisProgressStatus("");
+      setRisActionType("");
+    }
+  }
+
+  async function emitirRisIngreso() {
+    if (risBusy) return;
+    setErr("");
+    setManualRisPrint(null);
+    const existingRemito = risRemitoFrom(data);
+    if (existingRemito || isRisGenerated(data) || isRisRegistered(data)) {
+      // Ver es ver, no emitir: si ya tiene comprobante, no se emite de nuevo.
+      return verRisIngreso();
+    }
+    const reservedPrintWindow = reserveRisPrintWindow({
+      title: `${ingressDocumentName} - NEXORA`,
+      heading: `Emitiendo ${ingressDocumentName}`,
+      message: `Emitiendo ${ingressDocumentName} en Bejerman`,
+      detail: `Esta pestaña abre la impresión del ${ingressDocumentName} cuando el PDF esté listo.`,
+      steps: PDF_WAIT_STEPS,
+    });
+    const avisar = (status, patch = {}) => {
+      setRisProgressStatus(status);
+      reservedPrintWindow.update({ status, ...patch });
+    };
+    let printWindowUsed = false;
+    const progressStartedAt = Date.now();
+    try {
+      setRisBusy(true);
+      setRisActionType("emit");
+      await waitForRisProgressPaint();
+      avisar(`Validando ${ingressDocumentName}...`, {
+        step: "emit",
+        detail: "NEXORA está revisando artículos, partidas y stock antes de emitir.",
+      });
+      const preflight = await runRisPreflight({ silent: true });
+      if (!preflight?.can_emit) return;
+      const preflightDocumentName = ingressDocumentNameFor(preflight);
+      avisar(`Emitiendo ${preflightDocumentName} en Bejerman...`, {
+        step: "emit",
+        detail: "NEXORA está enviando el comprobante a Bejerman.",
+      });
+      await waitForRisProgressPaint();
+      let risSource = await postIngresoRisEmitir(id);
+      await refreshIngreso({ strong: 1 });
+      if (isRisRegistered(risSource)) {
+        const remito = risRemitoFrom(risSource);
+        setToastMsg(remito ? `Remito ${remito} registrado en Bejerman.` : "Remito registrado en Bejerman.");
+        setTimeout(() => setToastMsg(""), 2500);
+        return;
+      }
+      const risDocumentName = ingressDocumentNameFor(risSource);
+      const remito = risRemitoFrom(risSource) || risRemitoFrom(data);
+      const controller = new AbortController();
+      risWaitAbortRef.current = controller;
+      setRisWaitStartedAt(Date.now());
+      setRisWaitRemito(remito || "");
+      reservedPrintWindow.update({
+        step: "pdf",
+        documentLabel: remito ? `Remito ${remito}` : "",
+      });
+      const blob = await waitForRisPdfBlob(id, risSource, {
+        signal: controller.signal,
+        reservedWindow: reservedPrintWindow,
+        onProgress: (progress) => setRisProgressStatus(progress?.status || `Preparando PDF del ${risDocumentName}...`),
+      });
+      avisar("Abriendo impresión...", { step: "print", state: "ready" });
+      const opened = openReservedRisPrintablePdf(reservedPrintWindow, blob, risSource).opened;
+      printWindowUsed = opened;
       if (opened) {
         setToastMsg(remito ? `${risDocumentName} ${remito} listo para imprimir.` : `${risDocumentName} listo para imprimir.`);
         setTimeout(() => setToastMsg(""), 2500);
@@ -1043,14 +1157,16 @@ export default function ServiceSheet() {
         setTimeout(() => setToastMsg(""), 6000);
         return;
       }
-      setErr(e?.message || `No se pudo emitir o reimprimir el ${ingressDocumentName}`);
+      setErr(e?.message || `No se pudo emitir el ${ingressDocumentName}`);
     } finally {
+      if (!printWindowUsed) reservedPrintWindow.close();
       risWaitAbortRef.current = null;
       setRisWaitStartedAt(0);
       setRisWaitRemito("");
       await waitForRisProgressMinimum(progressStartedAt);
       setRisBusy(false);
       setRisProgressStatus("");
+      setRisActionType("");
     }
   }
 
@@ -1077,7 +1193,6 @@ export default function ServiceSheet() {
     if (barcodeBusy) return;
     try {
       setBarcodeBusy(true);
-      setActionsOpen(false);
       const blob = await getIngresoBarcodeBlob(id);
       openPdfBlob(blob);
     } catch (e) {
@@ -1111,9 +1226,9 @@ export default function ServiceSheet() {
     setRelatedErr("");
     setRelatedLoading(false);
     setManualRisPrint(null);
-    setSolicitarBajaOpen(false);
-    setSolicitarBajaMotivo("");
-    setSavingSolicitarBaja(false);
+    setBajaModalOpen(false);
+    setBajaModalMode("baja");
+    setSavingBaja(false);
     setRejectingBajaRequest(false);
     setHistModalOpen(false);
     setHistSaving(false);
@@ -1217,18 +1332,6 @@ export default function ServiceSheet() {
     return () => window.removeEventListener("keydown", handler);
   }, [relatedOpen]);
 
-  // Cerrar menú de acciones al hacer click fuera
-  useEffect(() => {
-    const handleClickOutside = (ev) => {
-      if (!actionsOpen) return;
-      if (actionsMenuRef.current && !actionsMenuRef.current.contains(ev.target)) {
-        setActionsOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [actionsOpen]);
-
   // Activar edicion basica
   function startEditBasics() {
     const remitoIngresoActual = risRemitoFrom(data) || data?.remito_ingreso || "";
@@ -1246,6 +1349,7 @@ export default function ServiceSheet() {
       comentarios: data?.comentarios || "",
       motivo: data?.motivo || "",
       garantia_reparacion: !!data?.garantia_reparacion,
+      etiq_garantia_ok: !!data?.etiq_garantia_ok,
       equipo_variante: data?.equipo_variante || "",
       garantia: !!data?.garantia,
     });
@@ -1372,6 +1476,7 @@ export default function ServiceSheet() {
     const motivoActual = (data?.motivo || "").trim();
     if (motivoNuevo && motivoNuevo !== motivoActual) diff.motivo = motivoNuevo;
     if ((formBasics.garantia_reparacion ? 1 : 0) !== (data?.garantia_reparacion ? 1 : 0)) diff.garantia_reparacion = !!formBasics.garantia_reparacion;
+    if ((formBasics.etiq_garantia_ok ? 1 : 0) !== (data?.etiq_garantia_ok ? 1 : 0)) diff.etiq_garantia_ok = !!formBasics.etiq_garantia_ok;
     try {
       const norm = (s) => (s || "").toString().trim().toLowerCase();
       const selMarca = marcas.find((m) => String(m.id) === String(marcaIdSel));
@@ -1441,35 +1546,21 @@ export default function ServiceSheet() {
     [],
   );
 
-  async function ejecutarBaja({ askConfirm = true } = {}) {
-    if (savingBaja || savingAlta) return;
-    if (askConfirm) {
-      const ok = window.confirm("¿Dar de baja el equipo? Esto deja el ingreso como baja.");
-      if (!ok) return;
-    }
+  // Camino sin modal: lo usa "Aceptar" del modal de decisión, que ya es la
+  // confirmación. El menú de acciones va por DeviceBajaModal.
+  async function ejecutarBaja() {
+    if (savingBaja) return;
     try {
       setSavingBaja(true);
       const resp = await postBajaIngreso(id);
-      setActionsOpen(false);
       await refreshIngreso({ strong: 1 });
       setTabPersisted("principal");
       setErr("");
-      const job = resp?.bejerman_sync_job || {};
-      const jobStatus = String(job?.status || "").trim().toLowerCase();
-      const jobDetail = String(job?.last_error || job?.detail || "").trim();
-      let base;
-      if (jobStatus === "succeeded") {
-        base = "Baja registrada. La sincronización Bejerman fue completada.";
-      } else if (jobStatus === "blocked") {
-        base = `Baja registrada. La sincronización Bejerman quedó bloqueada${jobDetail ? `: ${jobDetail}` : "."} Revisá la cola Bejerman.`;
-      } else if (jobStatus === "not_queued") {
-        base = `Baja registrada. No se pudo encolar la sincronización Bejerman${jobDetail ? `: ${jobDetail}` : "."}`;
-      } else if (jobStatus) {
-        base = "Baja registrada. La sincronización Bejerman quedó en cola.";
-      } else {
-        base = "Baja registrada.";
-      }
-      anunciarPatrimonial(base, resp?.patrimonial_email, "baja");
+      anunciarPatrimonial(
+        describeBejermanStockJob(resp?.bejerman_sync_job, "Baja"),
+        resp?.patrimonial_email,
+        "baja",
+      );
     } catch (e) {
       setNotice("");
       setErr(e?.message || "No se pudo marcar la baja");
@@ -1478,20 +1569,15 @@ export default function ServiceSheet() {
     }
   }
 
-  async function marcarBaja() {
-    await ejecutarBaja({ askConfirm: true });
-  }
-
   async function aceptarSolicitudBaja() {
-    await ejecutarBaja({ askConfirm: false });
+    await ejecutarBaja();
   }
 
   async function rechazarSolicitudBaja() {
-    if (rejectingBajaRequest || savingBaja || savingAlta) return;
+    if (rejectingBajaRequest || savingBaja) return;
     try {
       setRejectingBajaRequest(true);
       await postRechazarSolicitudBaja(id);
-      setActionsOpen(false);
       await refreshIngreso({ strong: 1 });
       setTabPersisted("principal");
       setErr("");
@@ -1499,72 +1585,6 @@ export default function ServiceSheet() {
       setErr(e?.message || "No se pudo rechazar la solicitud de baja");
     } finally {
       setRejectingBajaRequest(false);
-    }
-  }
-
-  async function marcarAlta() {
-    if (savingAlta || savingBaja) return;
-    const ok = window.confirm("Dar ALTA al equipo? Esta acción cambiará el ingreso a estado ingresado.");
-    if (!ok) return;
-    try {
-      setSavingAlta(true);
-      const resp = await postAltaIngreso(id);
-      setActionsOpen(false);
-      await refreshIngreso({ strong: 1 });
-      setTabPersisted("principal");
-      setErr("");
-      const job = resp?.bejerman_sync_job || {};
-      const jobStatus = String(job?.status || "").trim().toLowerCase();
-      const jobDetail = String(job?.last_error || job?.detail || "").trim();
-      let base;
-      if (jobStatus === "succeeded") {
-        base = "Alta registrada. La sincronización Bejerman fue completada.";
-      } else if (jobStatus === "blocked") {
-        base = `Alta registrada. La sincronización Bejerman quedó bloqueada${jobDetail ? `: ${jobDetail}` : "."} Revisá la cola Bejerman.`;
-      } else if (jobStatus === "not_queued") {
-        base = `Alta registrada. No se pudo encolar la sincronización Bejerman${jobDetail ? `: ${jobDetail}` : "."}`;
-      } else if (jobStatus) {
-        base = "Alta registrada. La sincronización Bejerman quedó en cola.";
-      } else {
-        base = "Alta registrada.";
-      }
-      anunciarPatrimonial(base, resp?.patrimonial_email, "alta");
-    } catch (e) {
-      setNotice("");
-      setErr(e?.message || "No se pudo marcar el alta");
-    } finally {
-      setSavingAlta(false);
-    }
-  }
-
-  async function enviarSolicitudBaja() {
-    if (savingSolicitarBaja) return;
-    const motivo = (solicitarBajaMotivo || "").trim();
-    if (!motivo) {
-      setErr("Debe indicar el motivo para solicitar la BAJA.");
-      return;
-    }
-    try {
-      setSavingSolicitarBaja(true);
-      const resp = await postSolicitarBaja(id, { motivo });
-      if (resp?.already_pending) {
-        setErr("Ya existe una solicitud de BAJA pendiente para este ingreso.");
-      } else if (resp?.already_baja) {
-        setErr("El ingreso ya está en estado BAJA.");
-      } else if (resp && resp.ok && resp.email_sent === false) {
-        setErr("Solicitud de BAJA registrada; no se pudo enviar el correo.");
-      } else {
-        setErr("");
-      }
-      setSolicitarBajaOpen(false);
-      setSolicitarBajaMotivo("");
-      setActionsOpen(false);
-      await refreshIngreso({ strong: 1 });
-      setTabPersisted("principal");
-    } catch (e) {
-      setErr(e?.message || "No se pudo solicitar la baja");
-    } finally {
-      setSavingSolicitarBaja(false);
     }
   }
 
@@ -1594,7 +1614,6 @@ export default function ServiceSheet() {
     setHistCustomerSearchOpen(false);
     setHistCustomerActiveIndex(0);
     setHistModalOpen(true);
-    setActionsOpen(false);
     if (!clientes.length) {
       setHistClientesLoading(true);
       loadClientesCatalogo()
@@ -1818,7 +1837,6 @@ export default function ServiceSheet() {
       numero_interno: String(data?.numero_interno || "").trim(),
     });
     setPropioMgModalOpen(true);
-    setActionsOpen(false);
   }
 
   async function guardarAltaMg() {
@@ -1915,6 +1933,21 @@ export default function ServiceSheet() {
     const ns = (formBasics?.numero_serie || "").trim();
     const selMarca = marcas.find((m) => String(m.id) === String(marcaIdSel));
     const marcaName = (selMarca?.nombre || data?.marca || "").toString();
+    // La garantía se vuelve a calcular sólo si cambia lo que la define: N/S, marca o modelo (los
+    // mismos criterios con los que "Guardar" los manda). El cálculo es contra la fecha de hoy, así
+    // que abrir la edición de una OS vieja y guardar cualquier otro dato destildaba la garantía de
+    // fábrica que tenía al ingresar (OS 28956, 11/09/2026).
+    const norm = (s) => (s || "").toString().trim().toLowerCase();
+    const selModelo = modelos.find((m) => String(m.id) === String(modeloIdSel));
+    const identificacionCambio =
+      (formBasics?.numero_serie ?? "") !== (data?.numero_serie ?? "") ||
+      (!!selMarca && norm(selMarca.nombre) !== norm(data?.marca)) ||
+      (!!selModelo && norm(selModelo.nombre) !== norm(data?.modelo));
+    if (!identificacionCambio) {
+      // Si se tocó la serie y se la dejó como estaba, vuelve la garantía guardada.
+      setFormBasics((s) => (s && !!s.garantia !== !!data?.garantia ? { ...s, garantia: !!data?.garantia } : s));
+      return;
+    }
     if (!ns) { if (formBasics) setFormBasics((s) => ({ ...(s || {}), garantia: false })); return; }
     const h = setTimeout(async () => {
       try {
@@ -1923,15 +1956,17 @@ export default function ServiceSheet() {
           model_id: modeloIdSel || null,
         });
         if (typeof r?.within_365_days !== "boolean") {
-          setForm((f) => ({ ...f, garantia_fabrica: false }));
+          setFormBasics((s) => ({ ...(s || {}), garantia: false }));
           return;
         }
+        // Fecha estimada por remito: se deja como está y decide la persona.
+        if (r?.estimated === true) return;
         const enGarantia = r.within_365_days;
         setFormBasics((s) => ({ ...(s || {}), garantia: enGarantia }));
       } catch {}
     }, 400);
     return () => clearTimeout(h);
-  }, [editBasics, formBasics?.numero_serie, marcaIdSel, modeloIdSel, marcas, data?.marca]);
+  }, [editBasics, formBasics?.numero_serie, marcaIdSel, modeloIdSel, marcas, modelos, data?.marca, data?.modelo, data?.numero_serie, data?.garantia]);
 
   const estadoLower = (data?.estado || "").toLowerCase();
   const isEntregadoOBaja = estadoLower === "entregado" || estadoLower === "baja" || isSaleTicketState(estadoLower);
@@ -2024,21 +2059,19 @@ export default function ServiceSheet() {
   const canEditDiag = canEditDiagPermission && (canAssignTecnico || assignedToMe);
   const canManagePhotos = canEditDiag;
   const canMarkReparado = canRepairTransitions && (canAssignTecnico || assignedToMe);
-  const canResolve = canRepairTransitions && isJefe(user);
-  const canAutorizarReparar = canRepairTransitions && isJefe(user);
+  // El combo de resolución estaba clavado a jefe aunque admin y jefe_veedor ya tienen el
+  // permiso que el backend realmente exige (action.ingreso.repair_transitions).
+  const canResolve = canRepairTransitions;
+  // Autorizar o quitar la reparación es un permiso de jefatura propio. Clavado al rol Jefe
+  // dejaba afuera al suplente y al veedor, que el backend sí habilita.
+  const canAutorizarReparar = can(user, PERMISSION_CODES.ACTION_INGRESO_AUTHORIZE_REPAIR);
+  const canSwapDevice = can(user, PERMISSION_CODES.ACTION_INGRESO_DEVICE_SWAP);
+  const deviceSwapState = getDeviceSwapState(data || {}, { canSwap: canSwapDevice });
   const canDarBaja = Boolean(canBajaAltaPermission && isOwnedByMgCustomer);
   const canDarAlta = Boolean(canBajaAltaPermission && estadoLower === "baja");
-  const canRequestBaja = Boolean(
-    isOwnedByMgCustomer && (
-      canEditBasics
-        || canEditDiagPermission
-        || canEditLocation
-        || canEditEntrega
-        || canManageDerivations
-        || canRepairTransitions
-      || canManagePresupuesto
-    )
-  );
+  // La lista de permisos que habilitan la solicitud vive en device-actions.js,
+  // que es el espejo de lo que exige IngresoSolicitarBajaView.
+  const canRequestBaja = Boolean(isOwnedByMgCustomer && canRequestDeviceBaja(user));
   const openReleaseOrderModal = (row = data) => {
     if (!canReleaseOrder || !row) return;
     setErr("");
@@ -2069,7 +2102,7 @@ export default function ServiceSheet() {
   const hasGeneratedRis = Boolean(!isRegisteredRis && data?.ris?.status === "generated" && data?.ris?.remito_number);
   const showRisErrorBanner = Boolean(!isRegisteredRis && data?.ris?.available && (data?.ris?.status === "failed" || data?.ris?.pdf_status === "failed"));
   const risBannerTitle = hasGeneratedRis && data?.ris?.pdf_status === "failed"
-    ? `${ingressDocumentName} ${data.ris.remito_number} emitido; PDF no disponible`
+    ? `${risRemitoWithDocumentName(data.ris.remito_number, ingressDocumentName)} emitido; PDF no disponible`
     : `${ingressDocumentName} pendiente`;
   const risBannerMessage = data?.ris?.last_error || (
     hasGeneratedRis
@@ -2088,17 +2121,131 @@ export default function ServiceSheet() {
     risPreflightError ? { can_emit: false, detail: risPreflightError, issues: [] } : null
   );
   const maxDateOnly = maxLocalNow.slice(0, 10);
-  const hasMenuActions = Boolean(
-    (canSeeHistory && numeroSerie)
-      || canShowRisAction
-      || canPrintIngresoBarcode
-      || canDarBaja
-      || canDarAlta
-      || canSolicitarBaja
-      || canManageMgFromMenu
-      || canConvertToOwnMg
-      || canForceHistorical
-  );
+  // Descriptores para el ActionMenu compartido. Las acciones de baja/alta usan
+  const hasRisRemito = Boolean(risRemitoFrom(data));
+  const hasRisError = String(data?.ris?.status || "").toLowerCase() === "failed"
+    || String(data?.ris?.pdf_status || "").toLowerCase() === "failed";
+  // las mismas etiquetas que el listado de Equipos.
+  const menuActions = [
+    canSeeHistory && numeroSerie
+      ? { key: "ingresos_equipo", label: "Ingresos del equipo", tone: "default" }
+      : null,
+    canSeeHistory ? { key: "historial", label: "Historial de cambios", tone: "default" } : null,
+    canShowRisAction
+      ? {
+        key: hasRisRemito ? "ris_ver" : "ris_emitir",
+        label: risBusy
+          ? `Preparando ${ingressDocumentName}...`
+          : hasRisRemito
+            ? `Ver ${ingressDocumentName}`
+            : hasRisError
+              ? `Reintentar ${ingressDocumentName}`
+              : `Emitir ${ingressDocumentName}`,
+        tone: "info",
+        disabled: risBusy,
+      }
+      : null,
+    canPrintIngresoBarcode
+      ? {
+        key: "barcode",
+        label: barcodeBusy ? "Preparando etiqueta..." : "Imprimir código de barras",
+        tone: "default",
+        disabled: barcodeBusy,
+      }
+      : null,
+    canForceHistorical
+      ? { key: "correccion_historica", label: "Corrección histórica", tone: "accent" }
+      : null,
+    canManageMgFromMenu
+      ? {
+        key: "venta_mg",
+        label: data?.mg_inactivo_venta ? "Venta MG / Reactivar" : "Venta del equipo (MG)",
+        tone: "warning",
+      }
+      : null,
+    canConvertToOwnMg ? { key: "alta_mg", label: "Alta de MG", tone: "success" } : null,
+    // Este menú lo ve cualquiera que pueda abrir la hoja, recepción incluida: es el punto
+    // de entrada al cambio que no pasa por la pestaña de diagnóstico.
+    deviceSwapState.canRegister || deviceSwapState.hasSwap
+      ? {
+        key: "cambio_equipo",
+        label: swapActionLabel(deviceSwapState),
+        tone: "accent",
+        // Con `hasSwap && !canRegister` el ítem se muestra para dejar ver que hay un cambio,
+        // pero no se puede tocar: antes esta condición era la negación exacta de la de
+        // arriba, o sea siempre false, y abría un modal donde sólo había un cartel de bloqueo.
+        disabled: !deviceSwapState.canRegister,
+        title: deviceSwapState.canRegister ? undefined : deviceSwapState.blockedReason,
+      }
+      : null,
+    (canDarBaja || canDarAlta)
+      ? (estadoLower === "baja"
+        ? { key: "dar_alta", label: "Dar ALTA al equipo", tone: "success" }
+        : { key: "dar_baja", label: "Dar BAJA al equipo", tone: "danger" })
+      : null,
+    !canDarBaja && canSolicitarBaja
+      ? {
+        key: "solicitar_baja",
+        label: hasPendingBajaRequest ? "Solicitud de BAJA pendiente" : "Solicitar BAJA",
+        tone: hasPendingBajaRequest ? "warning" : "danger",
+        disabled: !canOpenSolicitarBaja,
+      }
+      : null,
+  ].filter(Boolean);
+
+  function runMenuAction(key) {
+    switch (key) {
+      case "ingresos_equipo":
+        setRelatedOpen(true);
+        break;
+      case "historial":
+        setTabPersisted("historial");
+        break;
+      case "ris":
+      case "ris_ver":
+        if (hasRisRemito) {
+          verRisIngreso();
+        } else {
+          emitirRisIngreso();
+        }
+        break;
+      case "ris_emitir":
+        emitirRisIngreso();
+        break;
+      case "barcode":
+        imprimirCodigoBarrasIngreso();
+        break;
+      case "correccion_historica":
+        abrirCorreccionHistorica();
+        break;
+      case "venta_mg":
+        setMgModalOpen(true);
+        break;
+      case "alta_mg":
+        abrirAltaMg();
+        break;
+      case "cambio_equipo":
+        setErr("");
+        setSwapModalOpen(true);
+        break;
+      case "dar_baja":
+        setBajaModalMode("baja");
+        setBajaModalOpen(true);
+        break;
+      case "dar_alta":
+        setBajaModalMode("alta");
+        setBajaModalOpen(true);
+        break;
+      case "solicitar_baja":
+        setErr("");
+        setBajaModalMode("solicitar");
+        setBajaModalOpen(true);
+        break;
+      default:
+        break;
+    }
+  }
+
   const serialIdentifier = deviceIdentifierPartsOf(data, "-");
   const serialLabel = serialIdentifier.primary;
   const activeTab = isTabAllowed(tab) ? tab : "principal";
@@ -2116,8 +2263,19 @@ export default function ServiceSheet() {
     <div className="max-w-none p-4">
       <RisProgressModal
         open={risBusy}
-        title={risProgressStatus.toLowerCase().includes("validando") ? `Validando ${ingressDocumentName}` : `Emitiendo ${ingressDocumentName}`}
-        status={risProgressStatus || `Emitiendo ${ingressDocumentName} en Bejerman...`}
+        title={
+          risActionType === "view"
+            ? `Buscando ${ingressDocumentName}`
+            : risProgressStatus.toLowerCase().includes("validando")
+              ? `Validando ${ingressDocumentName}`
+              : `Emitiendo ${ingressDocumentName}`
+        }
+        status={
+          risProgressStatus ||
+          (risActionType === "view"
+            ? `Buscando PDF del ${ingressDocumentName}...`
+            : `Emitiendo ${ingressDocumentName} en Bejerman...`)
+        }
         documentLabel={risWaitRemito ? `Remito ${risWaitRemito}` : ""}
         waitStartedAt={risWaitStartedAt}
         onCancel={risWaitStartedAt ? cancelRisWait : undefined}
@@ -2126,153 +2284,30 @@ export default function ServiceSheet() {
         open={Boolean(releaseOrderRow)}
         row={releaseOrderRow}
         canManageResolution={canResolve}
+        canSwapDevice={canSwapDevice}
         onClose={() => setReleaseOrderRow(null)}
         onReleased={handleReleaseOrderDone}
+        onSwapChanged={async () => {
+          const fresh = await refreshIngreso({ strong: 1 });
+          if (fresh) setReleaseOrderRow(fresh);
+        }}
       />
       <button type="button" onClick={() => navigate(-1)} className="mb-3 inline-flex items-center gap-2 text-sm text-blue-600 hover:text-blue-800">
         Volver
       </button>
       <div className="flex items-start justify-between gap-3 mb-2">
-        <div>
+        <div className="flex min-w-0 items-start gap-2">
           <h1 className="text-2xl font-bold">
             Hoja de servicio - OS: {formatOSHelper(data, id)} - NS/MG: {serialLabel}
           </h1>
+          {/* Arriba a la derecha del N/S: en la franja de datos la columna OS lo truncaba. */}
+          <DerivadoBadge row={data} className="mt-1 shrink-0" />
         </div>
-        {hasMenuActions && (
-          <div className="relative" ref={actionsMenuRef}>
-            <button
-              type="button"
-              onClick={() => setActionsOpen((v) => !v)}
-              className="p-2 rounded border text-gray-600 hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-blue-400"
-              aria-haspopup="menu"
-              aria-expanded={actionsOpen ? "true" : "false"}
-              aria-label="Acciones"
-            >
-              <span aria-hidden className="text-xl leading-none">{"\u22EE"}</span>
-            </button>
-            {actionsOpen && (
-              <div className="absolute right-0 mt-2 w-56 rounded border bg-white shadow-lg z-50">
-                <div className="py-1">
-                  {canSeeHistory && numeroSerie && (
-                    <button
-                      type="button"
-                      onClick={() => { setRelatedOpen(true); setActionsOpen(false); }}
-                      className="w-full text-left px-3 py-2 text-sm text-gray-700 hover:bg-gray-50"
-                    >
-                      Ingresos del equipo
-                    </button>
-                  )}
-                  {canSeeHistory && (
-                    <button
-                      type="button"
-                      onClick={() => { setTabPersisted("historial"); setActionsOpen(false); }}
-                      className="w-full text-left px-3 py-2 text-sm text-gray-700 hover:bg-gray-50"
-                    >
-                      Historial de cambios
-                    </button>
-                  )}
-                  {canShowRisAction && (
-                    <button
-                      type="button"
-                      onClick={emitirRisIngreso}
-                      disabled={risBusy}
-                      className="w-full text-left px-3 py-2 text-sm text-sky-700 hover:bg-sky-50 disabled:opacity-60 disabled:cursor-not-allowed"
-                    >
-                      {risBusy
-                        ? `Preparando ${ingressDocumentName}...`
-                        : data?.ris?.remito_number
-                          ? `Ver ${ingressDocumentName}`
-                          : `Emitir ${ingressDocumentName}`}
-                    </button>
-                  )}
-                  {canPrintIngresoBarcode && (
-                    <button
-                      type="button"
-                      onClick={imprimirCodigoBarrasIngreso}
-                      disabled={barcodeBusy}
-                      className="w-full text-left px-3 py-2 text-sm text-gray-700 hover:bg-gray-50 disabled:opacity-60 disabled:cursor-not-allowed"
-                    >
-                      {barcodeBusy ? "Preparando etiqueta..." : "Imprimir código de barras"}
-                    </button>
-                  )}
-                  {canForceHistorical && (
-                    <button
-                      type="button"
-                      onClick={abrirCorreccionHistorica}
-                      className="w-full text-left px-3 py-2 text-sm text-indigo-700 hover:bg-indigo-50"
-                    >
-                      Corrección histórica
-                    </button>
-                  )}
-                  {canManageMgFromMenu && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMgModalOpen(true);
-                        setActionsOpen(false);
-                      }}
-                      className="w-full text-left px-3 py-2 text-sm text-amber-700 hover:bg-amber-50"
-                    >
-                      {data?.mg_inactivo_venta ? "Venta MG / Reactivar" : "Venta del equipo (MG)"}
-                    </button>
-                  )}
-                  {canConvertToOwnMg && (
-                    <button
-                      type="button"
-                      onClick={abrirAltaMg}
-                      className="w-full text-left px-3 py-2 text-sm text-emerald-700 hover:bg-emerald-50"
-                    >
-                      Alta de MG
-                    </button>
-                  )}
-                  {(canDarBaja || canDarAlta) && (
-                    estadoLower === "baja" ? (
-                      <button
-                        type="button"
-                        onClick={marcarAlta}
-                        disabled={savingAlta}
-                        className="w-full text-left px-3 py-2 text-sm text-emerald-700 hover:bg-emerald-50 disabled:opacity-60 disabled:cursor-not-allowed"
-                      >
-                        {savingAlta ? "Marcando alta..." : "Dar ALTA al equipo"}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={marcarBaja}
-                        disabled={savingBaja}
-                        className="w-full text-left px-3 py-2 text-sm text-red-700 hover:bg-red-50 disabled:opacity-60 disabled:cursor-not-allowed"
-                      >
-                        {savingBaja ? "Marcando baja..." : "Dar BAJA al equipo"}
-                      </button>
-                    )
-                  )}
-                  {!canDarBaja && canSolicitarBaja && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!canOpenSolicitarBaja) return;
-                        setErr("");
-                        setSolicitarBajaMotivo("");
-                        setSolicitarBajaOpen(true);
-                        setActionsOpen(false);
-                      }}
-                      disabled={!canOpenSolicitarBaja || savingSolicitarBaja}
-                      className={`w-full text-left px-3 py-2 text-sm disabled:opacity-60 disabled:cursor-not-allowed ${
-                        hasPendingBajaRequest
-                          ? "text-amber-700 bg-amber-50"
-                          : "text-red-700 hover:bg-red-50"
-                      }`}
-                    >
-                      {hasPendingBajaRequest
-                        ? "Solicitud de BAJA pendiente"
-                        : (savingSolicitarBaja ? "Enviando solicitud..." : "Solicitar BAJA")}
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
+        <ActionMenu
+          items={menuActions}
+          onSelect={runMenuAction}
+          variant="bordered"
+        />
       </div>
       <ServiceCriticalStrip data={data} isCotizacion={isCotizacion} />
       {showRisErrorBanner && (
@@ -2363,6 +2398,7 @@ export default function ServiceSheet() {
           ingressDocumentName={ingressDocumentName}
           risBusy={risBusy}
           onEmitRis={emitirRisIngreso}
+          onVerRis={verRisIngreso}
           onOpenReleaseModal={openReleaseOrderModal}
           tecnicos={tecnicos}
           tecnicoId={tecnicoId}
@@ -2421,6 +2457,10 @@ export default function ServiceSheet() {
           savingDiag={savingDiag}
           canManagePhotos={canManagePhotos}
           onOpenReleaseModal={openReleaseOrderModal}
+          onOpenSwapModal={() => {
+            setErr("");
+            setSwapModalOpen(true);
+          }}
         />
       )}
 
@@ -2558,70 +2598,30 @@ export default function ServiceSheet() {
         </div>
       )}
 
-      {solicitarBajaOpen && (
-        <div
-          className="fixed inset-0 z-30 flex items-start justify-center overflow-y-auto bg-black/50 p-2 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => { if (!savingSolicitarBaja) setSolicitarBajaOpen(false); }}
-        >
-          <div className="my-2 max-h-[calc(100dvh-1rem)] w-full max-w-xl overflow-y-auto rounded bg-white p-3 shadow-xl sm:my-4 sm:max-h-[calc(100dvh-2rem)] sm:p-4" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-start justify-between gap-3 mb-3">
-              <div>
-                <h2 className="text-lg font-semibold">Solicitar BAJA</h2>
-                <div className="text-sm text-gray-600">
-                  OS: {formatOSHelper(data, id)} - NS: {serialLabel}
-                </div>
-              </div>
-              <button
-                type="button"
-                className="text-sm text-gray-500 hover:text-gray-900 disabled:opacity-60"
-                onClick={() => setSolicitarBajaOpen(false)}
-                disabled={savingSolicitarBaja}
-              >
-                Cerrar
-              </button>
-            </div>
+      {bajaModalOpen && (
+        <DeviceBajaModal
+          row={data}
+          ingresoId={id}
+          mode={bajaModalMode}
+          onClose={() => setBajaModalOpen(false)}
+          onDone={async () => {
+            await refreshIngreso({ strong: 1 });
+            setTabPersisted("principal");
+          }}
+        />
+      )}
 
-            <label className="block">
-              <div className="text-xs text-gray-600 mb-1">Motivo (obligatorio)</div>
-              <textarea
-                className="border rounded p-2 w-full min-h-[120px]"
-                value={solicitarBajaMotivo}
-                onChange={(e) => setSolicitarBajaMotivo(e.target.value)}
-                placeholder="Describí por qué se solicita la BAJA del equipo"
-                disabled={savingSolicitarBaja}
-              />
-            </label>
-
-            {hasPendingBajaRequest && (
-              <div className="mt-2 text-xs text-amber-700">
-                Ya hay una solicitud pendiente
-                {data?.baja_solicitada_nombre ? ` de ${data.baja_solicitada_nombre}` : ""}
-                {data?.baja_solicitada_fecha ? ` (${formatDateTimeHelper(data.baja_solicitada_fecha)})` : ""}.
-              </div>
-            )}
-
-            <div className="mt-4 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                className="px-3 py-2 rounded border bg-white hover:bg-gray-50 disabled:opacity-60"
-                onClick={() => setSolicitarBajaOpen(false)}
-                disabled={savingSolicitarBaja}
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                className="px-3 py-2 rounded bg-red-700 text-white hover:bg-red-800 disabled:opacity-60"
-                onClick={enviarSolicitudBaja}
-                disabled={savingSolicitarBaja || !String(solicitarBajaMotivo || "").trim() || hasPendingBajaRequest}
-              >
-                {savingSolicitarBaja ? "Enviando..." : "Enviar solicitud"}
-              </button>
-            </div>
-          </div>
-        </div>
+      {swapModalOpen && (
+        <DeviceSwapModal
+          open={swapModalOpen}
+          row={data}
+          ingresoId={id}
+          canSwap={canSwapDevice}
+          onClose={() => setSwapModalOpen(false)}
+          onDone={async () => {
+            await refreshIngreso({ strong: 1 });
+          }}
+        />
       )}
 
       {histModalOpen && canForceHistorical && (

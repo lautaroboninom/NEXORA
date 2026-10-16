@@ -23,13 +23,12 @@ import Accesorios from "./pages/Accesorios.jsx";
 import Repuestos from "./pages/Repuestos.jsx";
 import ProtectedRoute from "./components/ProtectedRoute";
 import PendientesGeneral from "./pages/PendientesGeneral.jsx";
-import Aprobados from "./pages/Aprobados.jsx";
-import Reparados from "./pages/Reparados.jsx";
+import PendientesReparacion from "./pages/PendientesReparacion.jsx";
+import ListosParaLiberar from "./pages/ListosParaLiberar.jsx";
 import HistoricoIngresos from "./pages/HistoricoIngresos.jsx";
 import ServiceSheet from "./pages/ServiceSheet";
 import PendientesPorTecnico from "./pages/PendientesPorTecnico.jsx";
 import DerivarIngreso from "./pages/DerivarIngreso.jsx";
-import StockAlquiler from "./pages/StockAlquiler.jsx";
 import WorkDashboard from "./pages/WorkDashboard.jsx";
 import BuscarNS from "./pages/BuscarNS.jsx";
 import BuscarAccesorio from "./pages/BuscarAccesorio.jsx";
@@ -49,7 +48,7 @@ import RecepcionDashboard from "./pages/RecepcionDashboard.jsx";
 import DeliveryOrders from "./pages/DeliveryOrders.jsx";
 import HojaDeRuta from "./pages/HojaDeRuta.jsx";
 import Billing from "./pages/Billing.jsx";
-import { canAny, PERMISSION_CODES } from "./lib/permissions";
+import { can, canAny, PERMISSION_CODES } from "./lib/permissions";
 
 function NotFound() {
   return <div className="p-8 text-center text-gray-600">Página no encontrada</div>;
@@ -57,15 +56,9 @@ function NotFound() {
 
 function IndexRoute() {
   const { user } = useAuth();
-  const canUseDashboard = canAny(user, [
-    PERMISSION_CODES.PAGE_HOME_SEARCH,
-    PERMISSION_CODES.PAGE_RECEPCION,
-    PERMISSION_CODES.PAGE_DELIVERY_ORDERS,
-    PERMISSION_CODES.PAGE_BILLING,
-    PERMISSION_CODES.ACTION_INGRESO_CREATE,
-    PERMISSION_CODES.PAGE_NEW_INGRESO,
-    PERMISSION_CODES.PAGE_LIBERADOS,
-  ]);
+  // El tablero pide `page.work_dashboard` en el backend. Decidirlo por otros permisos dejaba
+  // una pantalla que cargaba con "No autorizado" a quien se lo hubieran bloqueado.
+  const canUseDashboard = can(user, PERMISSION_CODES.PAGE_WORK_DASHBOARD);
   if (canUseDashboard) {
     return <WorkDashboard />;
   }
@@ -92,6 +85,7 @@ const router = createBrowserRouter([
         element: (
           <ProtectedRoute
             permissions={[
+              PERMISSION_CODES.PAGE_WORK_DASHBOARD,
               PERMISSION_CODES.PAGE_HOME_SEARCH,
               PERMISSION_CODES.PAGE_RECEPCION,
               PERMISSION_CODES.PAGE_DELIVERY_ORDERS,
@@ -212,21 +206,26 @@ const router = createBrowserRouter([
         ),
       },
       {
-        path: "aprobados",
+        path: "pendientes-reparacion",
         element: (
           <ProtectedRoute permissions={PERMISSION_CODES.PAGE_WORK_QUEUES}>
-            <Aprobados />
+            <PendientesReparacion />
           </ProtectedRoute>
         ),
       },
       {
-        path: "reparados",
+        path: "listos-para-liberar",
         element: (
           <ProtectedRoute permissions={PERMISSION_CODES.PAGE_WORK_QUEUES}>
-            <Reparados />
+            <ListosParaLiberar />
           </ProtectedRoute>
         ),
       },
+      // Las dos colas se llamaban "Aprobados" y "Reparados". Los nombres viejos
+      // siguen vivos en favoritos y en links pegados por chat: quedan como
+      // redirect, no como rutas duplicadas (que se desincronizarían).
+      { path: "aprobados", element: <Navigate to="/pendientes-reparacion" replace /> },
+      { path: "reparados", element: <Navigate to="/listos-para-liberar" replace /> },
       {
         path: "derivados",
         element: (
@@ -244,12 +243,10 @@ const router = createBrowserRouter([
         ),
       },
       {
+        // Stock de alquiler pasó a ser una opción de Stock / Depósitos. La ruta
+        // vieja queda como redirect para no romper los enlaces guardados.
         path: "alquiler/stock",
-        element: (
-          <ProtectedRoute permissions={PERMISSION_CODES.PAGE_LOGISTICS}>
-            <StockAlquiler />
-          </ProtectedRoute>
-        ),
+        element: <Navigate to="/depositos?ubicacion_id=alquiler" replace />,
       },
       {
         path: "depositos",
@@ -385,7 +382,7 @@ const router = createBrowserRouter([
       {
         path: "catalogo/clientes",
         element: (
-          <ProtectedRoute roles={["jefe", "admin", "supervisor", "ventas", "jefe_veedor"]}>
+          <ProtectedRoute permissions={PERMISSION_CODES.PAGE_CUSTOMER_CATALOG}>
             <CatalogoClientes />
           </ProtectedRoute>
         ),
