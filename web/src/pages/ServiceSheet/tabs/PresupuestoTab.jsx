@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { getBlob } from "../../../lib/api";
+import { getQuotePdfInfo, resolveApiUrl } from "../../../lib/api";
 import RejectedBudgetChargeModal from "../../../components/RejectedBudgetChargeModal";
 import { formatDateTime as formatDateTimeHelper, isMgOwned } from "../../../lib/ui-helpers";
 import {
@@ -179,6 +179,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   }, [repQuery, equipoHints.join("||")]);
 
   async function abrirPdf(targetQuoteId = quote?.quote_id) {
+    let targetWindow = null;
     try {
       setQErr("");
       const requestedQuoteId =
@@ -187,12 +188,16 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
           : targetQuoteId;
       const resolvedQuoteId = Number(requestedQuoteId ?? activeQuoteId ?? currentQuoteId ?? 0) || null;
       if (!resolvedQuoteId) throw new Error(`No hay ${tituloDoc} para imprimir.`);
-      const blob = await getBlob(`/api/quotes/${id}/pdf/?quote_id=${resolvedQuoteId}`);
-      if (!(blob instanceof Blob)) throw new Error("La respuesta del API no fue un Blob.");
-      const url = URL.createObjectURL(blob);
-      window.open(url, "_blank", "noopener");
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      targetWindow = window.open("about:blank", "_blank");
+      if (!targetWindow) throw new Error("El navegador bloqueó la pestaña del PDF. Permití las ventanas emergentes y volvé a abrirlo.");
+      targetWindow.opener = null;
+      targetWindow.document.title = `Preparando ${tituloDoc}...`;
+      const documentInfo = await getQuotePdfInfo(id, resolvedQuoteId);
+      // Acrobat puede ignorar Content-Disposition: el título también debe
+      // ser el último tramo de la dirección, con su extensión .pdf.
+      if (!targetWindow.closed) targetWindow.location.replace(resolveApiUrl(documentInfo.url));
     } catch (e) {
+      if (targetWindow && !targetWindow.closed) targetWindow.close();
       setQErr(e?.message || `No se pudo abrir el PDF de la ${tituloDoc}`);
     }
   }

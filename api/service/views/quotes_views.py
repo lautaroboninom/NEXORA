@@ -4,14 +4,16 @@ import unicodedata
 from django.conf import settings
 from django.core.mail import send_mail
 from django.db import connection, transaction
-from django.http import HttpResponse
+from django.http import HttpResponse, HttpResponseRedirect
+from django.urls import reverse
+from django.utils.http import content_disposition_header
 
 from rest_framework import permissions
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ..pdf import render_quote_pdf
+from ..pdf import quote_document_filename, render_quote_pdf
 from ..email_delivery import dispatch_email_delivery
 from ..notifications import (
     emit_notification,
@@ -1450,17 +1452,28 @@ class EmitirPresupuestoView(APIView):
 class QuotePdfView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
-    def get(self, request, ingreso_id: int):
+    def get(self, request, ingreso_id: int, filename=None, metadata=False):
         require_roles(request, ["jefe", "admin", "jefe_veedor", "tecnico", "recepcion"])
         quote_id = _parse_quote_id(request.query_params.get("quote_id"))
         _ensure_current_quote(ingreso_id)
-        if quote_id is not None and not _get_quote_row(ingreso_id, quote_id):
+        selected = _get_current_quote_row(ingreso_id) if quote_id is None else _get_quote_row(ingreso_id, quote_id)
+        if quote_id is not None and not selected:
             raise ValidationError("La versión solicitada no pertenece a este ingreso.")
-        fname, pdf = render_quote_pdf(ingreso_id, quote_id=quote_id)
+        if not selected:
+            raise ValidationError("Ingreso no encontrado o sin presupuesto")
+        fname, pdf = render_quote_pdf(ingreso_id, quote_id=selected['id'])
         if not pdf:
             raise ValidationError("Ingreso no encontrado o sin presupuesto")
+        canonical_name = quote_document_filename(pdf, fname)
+        canonical_url = reverse('quote-pdf-named',kwargs={'ingreso_id':ingreso_id,'filename':canonical_name})
+        canonical_url += f"?quote_id={selected['id']}"
+        if metadata:
+            return Response({'filename':canonical_name,'url':canonical_url})
+        if filename is not None and filename != canonical_name:
+            return HttpResponseRedirect(canonical_url)
         resp = HttpResponse(pdf, content_type="application/pdf")
-        resp["Content-Disposition"] = f'inline; filename="{fname}"'
+        resp["Content-Disposition"] = content_disposition_header(False, canonical_name)
+        resp['Content-Location'] = canonical_url
         return resp
 
 
