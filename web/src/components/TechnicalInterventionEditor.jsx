@@ -66,7 +66,10 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
   function add(kind, row) {
     if (!row) return;
     const existing = form.items.findIndex((item) => item.tipo === kind && Number(item[kind === "trabajo" ? "trabajo_id" : "repuesto_id"]) === Number(row.id));
-    if (existing >= 0) { changeItem(existing, { cantidad_prevista: Number(form.items[existing].cantidad_prevista) + 1 }); return; }
+    if (existing >= 0) {
+      if (kind === "repuesto") changeItem(existing, { cantidad_prevista: Number(form.items[existing].cantidad_prevista) + 1 });
+      return;
+    }
     change({ items: [...form.items, { tipo: kind, trabajo_id: kind === "trabajo" ? row.id : null, repuesto_id: kind === "repuesto" ? row.id : null,
       descripcion: row.nombre, codigo: row.codigo, cantidad_prevista: 1, cantidad_realizada: 0, realizado: false, observaciones: "" }] });
   }
@@ -91,6 +94,7 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
   const locked = disabled || busy;
   const alreadySent = !dirty && form.submitted_revision != null && form.submitted_revision === form.scope_revision;
   const selectedPartInfo = parts.find((row) => String(row.id) === String(selectedPart));
+  const hasParts = form.items.some((item) => item.tipo === "repuesto");
   return <section className="min-w-0 max-w-full border rounded-lg p-4 mt-4 space-y-4" aria-label="Intervención técnica">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold text-lg">Diagnóstico, trabajos y repuestos</h2>
@@ -118,13 +122,13 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
         </div>}
       </div>
     </div>
-    <div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr className="bg-slate-50 text-left"><th className="p-2">Trabajo o repuesto</th><th className="p-2">Cantidad</th><th className="p-2">Observaciones</th><th className="p-2"><span className="sr-only">Acciones</span></th></tr></thead>
+    <div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr className="bg-slate-50 text-left"><th className="p-2">Trabajo o repuesto</th>{hasParts && <th className="p-2">Cantidad</th>}<th className="p-2">Observaciones</th><th className="p-2"><span className="sr-only">Acciones</span></th></tr></thead>
       <tbody>{form.items.map((item, index) => <tr className="border-b" key={item.id || `new-${index}`}>
-        <td className="p-2 min-w-44"><span className="text-xs text-slate-500 block">{item.tipo === "repuesto" ? item.codigo : "Trabajo"}</span>{item.descripcion}
+        <td className="p-2 min-w-44" colSpan={hasParts && item.tipo === "trabajo" ? 2 : 1}><span className="text-xs text-slate-500 block">{item.tipo === "repuesto" ? item.codigo : "Trabajo"}</span>{item.descripcion}
           <label className="flex items-center gap-2 mt-2 text-sm text-slate-600"><input aria-label={`${item.tipo === "repuesto" ? "Instalado" : "Realizado"}: ${item.descripcion}`} type="checkbox" disabled={locked} checked={item.realizado} onChange={(e) => changeItem(index, { realizado: e.target.checked, cantidad_realizada: 0 })} />{item.tipo === "repuesto" ? "Instalado" : "Realizado"}</label>
           {!item.realizado && Number(item.cantidad_realizada) > 0 && <span className="block mt-1 text-xs text-slate-500">En curso</span>}
         </td>
-        <td className="p-2"><input aria-label={`Cantidad: ${item.descripcion}`} className="border rounded p-2 w-24" disabled={locked} type="number" min="0.01" step="0.01" value={item.cantidad_prevista} onChange={(e) => changeQuantity(index, e.target.value)} /></td>
+        {item.tipo === "repuesto" && <td className="p-2"><input aria-label={`Cantidad: ${item.descripcion}`} className="border rounded p-2 w-24" disabled={locked} type="number" min="0.01" step="0.01" value={item.cantidad_prevista} onChange={(e) => changeQuantity(index, e.target.value)} /></td>}
         <td className="p-2"><input aria-label={`Observaciones: ${item.descripcion}`} className="border rounded p-2 min-w-40 w-full" disabled={locked} value={item.observaciones} onChange={(e) => changeItem(index, { observaciones: e.target.value })} /></td>
         <td className="p-2"><button type="button" className="text-red-700 underline" disabled={locked} onClick={() => change({ items: form.items.filter((_, i) => i !== index) })}>Quitar</button></td>
       </tr>)}</tbody></table>{!form.items.length && <p className="text-sm text-slate-500 py-3">Agregá los trabajos previstos y las piezas que requiere la reparación.</p>}</div>
@@ -137,8 +141,8 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
       <button type="button" disabled={locked} className="text-blue-700 underline p-2" onClick={() => setShowRequest((value) => !value)}>Solicitar alta de trabajo o repuesto</button>
     </div>
     {showRequest && <form className="rounded bg-slate-50 border p-3 grid gap-3 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); run(async () => { if (dirty || !form.revision) await persist(); await requestTechnicalCatalogItem({ ...request, ingreso_id: ingresoId }); setForm(prepareForm(await getTechnicalIntervention(ingresoId))); setRequest({ tipo: "repuesto", nombre: "", cantidad: 1, observaciones: "" }); setShowRequest(false); setNotice("Solicitud de alta enviada a administración."); }); }}>
-      <label className="text-sm">Tipo<select className="block border rounded p-2 w-full" disabled={locked} value={request.tipo} onChange={(e) => setRequest({ ...request, tipo: e.target.value })}><option value="repuesto">Repuesto</option><option value="trabajo">Trabajo</option></select></label>
-      <label className="text-sm">Cantidad<input className="block border rounded p-2 w-full" disabled={locked} type="number" min="0.01" step="0.01" value={request.cantidad} onChange={(e) => setRequest({ ...request, cantidad: e.target.value })} /></label>
+      <label className="text-sm">Tipo<select className="block border rounded p-2 w-full" disabled={locked} value={request.tipo} onChange={(e) => setRequest({ ...request, tipo: e.target.value, cantidad: 1 })}><option value="repuesto">Repuesto</option><option value="trabajo">Trabajo</option></select></label>
+      {request.tipo === "repuesto" && <label className="text-sm">Cantidad<input className="block border rounded p-2 w-full" disabled={locked} type="number" min="0.01" step="0.01" value={request.cantidad} onChange={(e) => setRequest({ ...request, cantidad: e.target.value })} /></label>}
       <label className="text-sm">Nombre solicitado<input required className="block border rounded p-2 w-full" disabled={locked} value={request.nombre} onChange={(e) => setRequest({ ...request, nombre: e.target.value })} /></label>
       <label className="text-sm">Descripción técnica<input className="block border rounded p-2 w-full" disabled={locked} value={request.observaciones} onChange={(e) => setRequest({ ...request, observaciones: e.target.value })} /></label>
       <button type="submit" className="rounded bg-slate-700 text-white px-4 py-2" disabled={locked}>Enviar solicitud</button>

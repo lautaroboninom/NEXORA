@@ -230,7 +230,8 @@ def work_text(snapshot, *, actual=False):
         if quantity <= 0:
             continue
         label = ('Reemplazo de ' if item['tipo']=='repuesto' else '') + item['descripcion']
-        lines.append(f"• {label} (cantidad: {quantity.normalize():f})" + (f". {item['observaciones']}" if item.get('observaciones') else ''))
+        quantity_text = f" (cantidad: {quantity.normalize():f})" if quantity > 1 else ''
+        lines.append(f"• {label}{quantity_text}" + (f". {item['observaciones']}" if item.get('observaciones') else ''))
     if snapshot.get('observaciones'):
         lines.append(snapshot['observaciones'])
     return '\n'.join(lines)
