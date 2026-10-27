@@ -811,7 +811,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
         </div>
       )}
 
-      {canManagePresupuesto && <TechnicalCatalogAdmin />}
+      {canManagePresupuesto && <TechnicalCatalogAdmin onUpdated={async () => { await loadQuote(); await refreshIngreso?.(); }} />}
       <TechnicalQuoteReview ingresoId={id} quote={quote} editable={!isReadOnlyQuote}
         onUpdated={setQuote} onError={setQErr} onVersion={crearNuevaVersion} canCreateVersion={canManagePresupuesto && Boolean(quote?.is_current)} />
       {qErr && (

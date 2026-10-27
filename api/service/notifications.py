@@ -9,6 +9,8 @@ from django.core.validators import validate_email
 from django.db import connection, transaction
 from django.utils import timezone
 
+from .permission_catalog import ROLE_DEFAULTS
+
 try:
     from pywebpush import WebPushException, webpush
 except Exception:  # pragma: no cover - dependencia opcional hasta instalar requirements
@@ -120,6 +122,25 @@ NOTIFICATION_CATALOG = [
         "group": "Ingresos",
         "default_roles": ["jefe"],
         "allowed_roles": MANAGEMENT_NOTIFICATION_ROLES,
+    },
+    {
+        "key": "solicitud_catalogo_tecnico",
+        "label": "Solicitud de alta técnica",
+        "description": "Trabajo o repuesto solicitado por un técnico, para revisar en administración.",
+        "group": "Presupuestos",
+        # La audiencia se limita por permiso efectivo en technical_catalog_notifications.
+        "default_roles": tuple(ROLE_DEFAULTS),
+        "allowed_roles": tuple(ROLE_DEFAULTS),
+        "channels": ("bell",),
+    },
+    {
+        "key": "solicitud_catalogo_tecnico_resuelta",
+        "label": "Respuesta a solicitud de alta técnica",
+        "description": "Aprobación o rechazo de un trabajo o repuesto que solicitaste.",
+        "group": "Presupuestos",
+        "default_roles": tuple(ROLE_DEFAULTS),
+        "allowed_roles": tuple(ROLE_DEFAULTS),
+        "channels": ("bell",),
     },
     {
         "key": "presupuesto_aprobado",

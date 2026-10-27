@@ -5,6 +5,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .. import technical_interventions as technical
+from ..technical_catalog_notifications import notify_catalog_request_created, notify_catalog_request_resolved
 from .helpers import q, exec_void, exec_returning
 
 
@@ -133,7 +134,9 @@ class TechnicalCatalogRequestsView(APIView):
 
     def get(self,request):
         require_manager(request)
-        return Response(q("SELECT * FROM technical_catalog_requests ORDER BY (estado='pendiente') DESC,id DESC LIMIT 500"))
+        return Response(q("""SELECT r.*,COALESCE(u.nombre,'') AS solicitante_nombre
+                         FROM technical_catalog_requests r LEFT JOIN users u ON u.id=r.created_by
+                         ORDER BY (r.estado='pendiente') DESC,r.id DESC LIMIT 500"""))
 
     def post(self,request):
         data = request.data
@@ -149,11 +152,14 @@ class TechnicalCatalogRequestsView(APIView):
             existing = q("""SELECT id FROM technical_catalog_requests WHERE ingreso_id=%s AND tipo=%s
                          AND LOWER(nombre)=LOWER(%s) AND estado='pendiente'""",[ingreso_id,kind,name],one=True)
             if existing:
+                notify_catalog_request_created(existing['id'])
                 return Response(existing)
+            quantity = technical.decimal_value(data.get('cantidad',1),'Cantidad',positive=True)
             ident = exec_returning("""INSERT INTO technical_catalog_requests(ingreso_id,tipo,nombre,cantidad,observaciones,created_by)
                   VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",[ingreso_id,kind,name,
-                  technical.decimal_value(data.get('cantidad',1),'Cantidad',positive=True),str(data.get('observaciones','')).strip()[:2000],request.user.id])
+                  1 if kind=='trabajo' else quantity,str(data.get('observaciones','')).strip()[:2000],request.user.id])
             exec_void("UPDATE technical_interventions SET revision=revision+1,scope_revision=scope_revision+1 WHERE ingreso_id=%s",[ingreso_id])
+            notify_catalog_request_created(ident)
         return Response({'id':ident},status=201)
 
 
@@ -169,6 +175,7 @@ class TechnicalCatalogRequestDetailView(APIView):
             technical.ingreso_data(row['ingreso_id'],request.user,write=True,lock=True)
             row = q("SELECT * FROM technical_catalog_requests WHERE id=%s FOR UPDATE",[request_id],one=True)
             if row['estado']!='pendiente':
+                notify_catalog_request_resolved(request_id)
                 return Response({'ok':True})
             technical._audit(request.user,row['ingreso_id'])
             state = request.data.get('estado')
@@ -177,16 +184,37 @@ class TechnicalCatalogRequestDetailView(APIView):
             catalog_id = request.data.get('catalog_id')
             response = str(request.data.get('respuesta','')).strip()[:2000]
             if state=='aprobada':
+                create_work = request.data.get('crear_trabajo',False)
+                if not isinstance(create_work,bool) or (create_work and row['tipo']!='trabajo'):
+                    raise ValidationError("Solo se puede crear un trabajo desde esta solicitud.")
+                if create_work:
+                    existing = q("SELECT id FROM technical_work_catalog WHERE LOWER(BTRIM(nombre))=LOWER(%s)",[row['nombre']],one=True)
+                    catalog_id = existing['id'] if existing else exec_returning("""INSERT INTO technical_work_catalog(nombre)
+                        VALUES (%s) ON CONFLICT DO NOTHING RETURNING id""",[row['nombre']])
+                    if catalog_id is None:
+                        catalog_id = q("SELECT id FROM technical_work_catalog WHERE LOWER(BTRIM(nombre))=LOWER(%s)",[row['nombre']],one=True)['id']
                 catalog_id = technical.catalog_identifier(catalog_id)
                 table = 'technical_work_catalog' if row['tipo']=='trabajo' else 'catalogo_repuestos'
                 if not q(f"SELECT id FROM {table} WHERE id=%s AND activo",[catalog_id],one=True):
                     raise ValidationError("Seleccioná un artículo activo. Podés darlo de alta primero en el catálogo.")
-                exec_void("""INSERT INTO technical_intervention_items(ingreso_id,tipo,trabajo_id,repuesto_id,cantidad_prevista,observaciones)
-                       VALUES (%s,%s,%s,%s,%s,%s)""",[row['ingreso_id'],row['tipo'],catalog_id if row['tipo']=='trabajo' else None,
-                       catalog_id if row['tipo']=='repuesto' else None,row['cantidad'],row['observaciones']])
+                column = 'trabajo_id' if row['tipo']=='trabajo' else 'repuesto_id'
+                existing = q(f"SELECT id,cantidad_prevista,cantidad_realizada,observaciones FROM technical_intervention_items WHERE ingreso_id=%s AND {column}=%s ORDER BY id LIMIT 1 FOR UPDATE",[row['ingreso_id'],catalog_id],one=True)
+                if existing:
+                    notes = existing['observaciones'] or ''
+                    requested_notes = row['observaciones'] or ''
+                    if requested_notes and requested_notes not in notes.split('\n'):
+                        notes = '\n'.join(filter(None,[notes,requested_notes]))
+                    quantity = (max(existing['cantidad_prevista'],existing['cantidad_realizada']) + row['cantidad']
+                                if row['tipo']=='repuesto' else existing['cantidad_prevista'])
+                    exec_void("UPDATE technical_intervention_items SET cantidad_prevista=%s,observaciones=%s WHERE id=%s",[quantity,notes,existing['id']])
+                else:
+                    exec_void("""INSERT INTO technical_intervention_items(ingreso_id,tipo,trabajo_id,repuesto_id,cantidad_prevista,observaciones)
+                           VALUES (%s,%s,%s,%s,%s,%s)""",[row['ingreso_id'],row['tipo'],catalog_id if row['tipo']=='trabajo' else None,
+                           catalog_id if row['tipo']=='repuesto' else None,1 if row['tipo']=='trabajo' else row['cantidad'],row['observaciones']])
             elif not response:
                 raise ValidationError("Indicá el motivo del rechazo.")
             exec_void("""UPDATE technical_catalog_requests SET estado=%s,resolved_catalog_id=%s,respuesta=%s,
                       resolved_by=%s,resolved_at=now() WHERE id=%s""",[state,catalog_id if state=='aprobada' else None,response,request.user.id,request_id])
             exec_void("UPDATE technical_interventions SET revision=revision+1,scope_revision=scope_revision+1 WHERE ingreso_id=%s",[row['ingreso_id']])
+            notify_catalog_request_resolved(request_id)
         return Response({'ok':True})
