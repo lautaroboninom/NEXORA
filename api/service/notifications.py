@@ -114,6 +114,17 @@ NOTIFICATION_CATALOG = [
         "channels": ("email",),
     },
     {
+        "key": "presupuesto_aprobado_anulado",
+        "label": "Presupuesto aprobado anulado",
+        "description": "Se anuló un presupuesto aprobado que ya podía estar facturado: no facturarlo o emitir la nota de crédito.",
+        "group": "Cobranzas",
+        "default_roles": ["cobranzas"],
+        "allowed_roles": BILLING_NOTIFICATION_ROLES,
+        # Campana y correo: corrige algo que Cobranzas pudo haber facturado y no
+        # puede depender de que alguien lea el mail a tiempo.
+        "channels": ("bell", "email"),
+    },
+    {
         "key": "solicitud_asignacion",
         "label": "Solicitud de asignación",
         "description": "Un técnico solicita que se le asigne un ingreso.",

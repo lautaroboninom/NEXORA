@@ -1602,8 +1602,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
     return blob;
   }
 
-  export const postQuoteAnular = (ingresoId) =>
-    api.post(`/api/quotes/${ingresoId}/anular/`);
+  // payload = { motivo }: obligatorio si la versión vigente está aprobada (se le avisa a Cobranzas).
+  export const postQuoteAnular = (ingresoId, payload = {}) =>
+    api.post(`/api/quotes/${ingresoId}/anular/`, payload);
 
   // Cerrar reparacin (setea la resolucin)
   export async function postCerrarReparacion(id, body) {

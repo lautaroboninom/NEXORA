@@ -21,6 +21,7 @@ from ..notifications import (
     notify_presupuesto_aprobado,
     notify_presupuesto_rechazado_reparado,
 )
+from ..quote_annulment_notifications import notify_quote_approved_annulled
 from ..quote_mg_notifications import notify_quote_mg_approved
 from ..repair_ready_notifications import notify_repair_ready_for_remito
 from ..permissions import user_has_permission
@@ -124,6 +125,49 @@ def _annulled_quote_state_available() -> bool:
         return bool(row)
     except Exception:
         return False
+
+
+# Quién anuló una versión, cuándo y por qué. Las agrega `apply_quote_anulacion_schema`.
+QUOTE_ANNULMENT_COLUMNS = ("anulacion_motivo", "fecha_anulado", "anulado_por")
+# Anular un presupuesto aprobado le avisa a Cobranzas con este motivo: tiene que
+# explicar el error, no ser un "error" suelto.
+APPROVED_ANNULMENT_REASON_MIN_LENGTH = 10
+
+
+def _quote_annulment_columns_available() -> bool:
+    try:
+        if connection.vendor == "sqlite":
+            with connection.cursor() as cur:
+                cur.execute("PRAGMA table_info('quotes')")
+                columns = {str(row[1]).lower() for row in cur.fetchall()}
+        else:
+            rows = q(
+                """
+                SELECT column_name
+                  FROM information_schema.columns
+                 WHERE table_name = 'quotes'
+                   AND table_schema = ANY(current_schemas(true))
+                """,
+            ) or []
+            columns = {str(row.get("column_name") or "").lower() for row in rows}
+        return set(QUOTE_ANNULMENT_COLUMNS).issubset(columns)
+    except Exception:
+        return False
+
+
+def _quote_annulment_sql(alias: str = "q") -> tuple[str, str, str]:
+    """SELECT, JOIN y GROUP BY de los datos de anulación de una versión.
+
+    Con un esquema que todavía no tiene las columnas, la pestaña Presupuesto tiene que
+    seguir abriendo: los datos salen en NULL.
+    """
+    if not _quote_annulment_columns_available():
+        return "NULL AS anulacion_motivo, NULL AS fecha_anulado, NULL AS anulado_por_nombre", "", ""
+    return (
+        f"{alias}.anulacion_motivo, {alias}.fecha_anulado, ua.nombre AS anulado_por_nombre",
+        f"LEFT JOIN users ua ON ua.id = {alias}.anulado_por",
+        f", {alias}.anulacion_motivo, {alias}.fecha_anulado, ua.nombre",
+    )
 
 
 def _quote_estado_for_response(value) -> str:
@@ -753,8 +797,9 @@ def marcar_quote_no_aplica(ingreso_id: int) -> bool:
 
 
 def _build_quote_versions_summary(ingreso_id: int, current_quote_id: int):
+    annulment_select, annulment_join, annulment_group_by = _quote_annulment_sql("q")
     return q(
-        """
+        f"""
         SELECT
           q.id AS quote_id,
           COALESCE(q.version_num, 1) AS version_num,
@@ -763,14 +808,16 @@ def _build_quote_versions_summary(ingreso_id: int, current_quote_id: int):
           q.fecha_aprobado,
           q.fecha_rechazado,
           q.rechazo_comentario,
+          {annulment_select},
           COALESCE(q.pdf_url, '') AS pdf_url,
           COALESCE(ROUND(SUM(qi.qty * qi.precio_u), 2), 0) AS subtotal,
           ROUND(COALESCE(SUM(qi.qty * qi.precio_u), 0) * 0.21, 2) AS iva_21,
           ROUND(COALESCE(SUM(qi.qty * qi.precio_u), 0) * 1.21, 2) AS total
         FROM quotes q
         LEFT JOIN quote_items qi ON qi.quote_id = q.id
+        {annulment_join}
         WHERE q.ingreso_id=%s
-        GROUP BY q.id, q.version_num, q.estado, q.fecha_emitido, q.fecha_aprobado, q.fecha_rechazado, q.rechazo_comentario, q.pdf_url
+        GROUP BY q.id, q.version_num, q.estado, q.fecha_emitido, q.fecha_aprobado, q.fecha_rechazado, q.rechazo_comentario, q.pdf_url{annulment_group_by}
         ORDER BY COALESCE(q.version_num, 1) DESC, q.id DESC
         """,
         [ingreso_id],
@@ -788,8 +835,9 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
     if not selected:
         raise ValidationError("Versión de presupuesto no encontrada")
 
+    annulment_select, annulment_join, _ = _quote_annulment_sql("q")
     head = q(
-        """
+        f"""
         SELECT
           q.id AS quote_id,
           COALESCE(q.version_num, 1) AS version_num,
@@ -803,6 +851,7 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
           q.fecha_aprobado,
           q.fecha_rechazado,
           q.rechazo_comentario,
+          {annulment_select},
           COALESCE(q.pdf_url, '') AS pdf_url,
           COALESCE(NULLIF(q.autorizado_por, ''), %s) AS autorizado_por,
           COALESCE(NULLIF(q.forma_pago, ''), %s) AS forma_pago,
@@ -810,6 +859,7 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
           COALESCE(NULLIF(q.garantia_txt, ''), %s) AS garantia_txt,
           COALESCE(NULLIF(q.mant_oferta_txt, ''), %s) AS mant_oferta_txt
         FROM quotes q
+        {annulment_join}
         WHERE q.id=%s
         """,
         [
@@ -896,6 +946,9 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
         "fecha_aprobado": head.get("fecha_aprobado"),
         "fecha_rechazado": head.get("fecha_rechazado"),
         "rechazo_comentario": head.get("rechazo_comentario"),
+        "anulacion_motivo": head.get("anulacion_motivo"),
+        "fecha_anulado": head.get("fecha_anulado"),
+        "anulado_por_nombre": head.get("anulado_por_nombre"),
         "is_current": is_current,
         "is_editable": is_editable,
         "can_reject": is_current and _is_emitted_quote_state(head_estado),
@@ -1747,12 +1800,13 @@ class AnularPresupuestoView(APIView):
 
     def post(self, request, ingreso_id: int):
         require_roles_strict(request, ["jefe", "admin", "jefe_suplente"])
-        if not _annulled_quote_state_available():
+        if not (_annulled_quote_state_available() and _quote_annulment_columns_available()):
             raise ValidationError(
-                "La base todavía no conoce el estado 'anulado'. Reiniciá el contenedor "
-                "(prepare_production_schema lo aplica solo) o corré "
+                "La base todavía no tiene el esquema de anulación de presupuestos. Reiniciá "
+                "el contenedor (prepare_production_schema lo aplica solo) o corré "
                 "'python manage.py apply_quote_anulacion_schema'."
             )
+        motivo = _clean_optional_note((request.data or {}).get("motivo"))
         with transaction.atomic():
             row = q(
                 """
@@ -1767,7 +1821,6 @@ class AnularPresupuestoView(APIView):
             if not row:
                 raise ValidationError("Ingreso no encontrado")
 
-            estado_ingreso = (row.get("estado") or "").strip()
             current = _get_current_quote_row(ingreso_id, for_update=True)
             if not current:
                 raise ValidationError("Ingreso no encontrado o sin presupuesto")
@@ -1775,14 +1828,16 @@ class AnularPresupuestoView(APIView):
             current_estado = _quote_estado_str(current.get("estado"))
             if current_estado not in {*EMITTED_QUOTE_STATES, "aprobado"}:
                 raise ValidationError("Solo se puede anular cuando la versión vigente está emitida o aprobada.")
-            if current_estado == "aprobado" and estado_ingreso in (
-                "entregado",
-                "alquilado",
-                "baja",
-                "vendido_pendiente_entrega",
-                "vendido_entregado",
-            ):
-                raise ValidationError("No se puede anular un presupuesto aprobado en un estado cerrado o vendido.")
+            # Un presupuesto aprobado se puede anular aunque la OS ya esté entregada,
+            # alquilada, dada de baja o vendida: el error comercial no cambia lo que
+            # pasó con el equipo, que conserva su estado. Lo que sí hace falta es el
+            # motivo, porque si Cobranzas ya podía facturarlo se le avisa con ese texto.
+            if current_estado == "aprobado" and len(motivo or "") < APPROVED_ANNULMENT_REASON_MIN_LENGTH:
+                raise ValidationError(
+                    "Para anular un presupuesto aprobado describí el error "
+                    f"(al menos {APPROVED_ANNULMENT_REASON_MIN_LENGTH} caracteres): "
+                    "es lo que se le avisa a Cobranzas."
+                )
 
             _set_audit_user(request)
 
@@ -1853,10 +1908,13 @@ class AnularPresupuestoView(APIView):
             exec_void(
                 """
                 UPDATE quotes
-                   SET estado='anulado'
+                   SET estado='anulado',
+                       anulacion_motivo=%s,
+                       fecha_anulado=now(),
+                       anulado_por=%s
                  WHERE id=%s
                 """,
-                [qid],
+                [motivo, getattr(request.user, "id", None), qid],
             )
             _clone_quote_version(qid)
             if current_estado == "aprobado":
@@ -1875,7 +1933,30 @@ class AnularPresupuestoView(APIView):
             else:
                 exec_void("UPDATE ingresos SET presupuesto_estado='pendiente' WHERE id=%s", [ingreso_id])
 
-        return _quote_response(request, ingreso_id)
+        aviso_cobranzas = None
+        if current_estado == "aprobado":
+            # En su propio savepoint: si el aviso falla, la anulación ya escrita no se
+            # pierde y la transacción del request sigue usable para la respuesta.
+            try:
+                with transaction.atomic():
+                    aviso_cobranzas = notify_quote_approved_annulled(
+                        ingreso_id,
+                        qid,
+                        motivo=motivo,
+                        request=request,
+                        actor_name=getattr(request.user, "nombre", ""),
+                    )
+            except Exception:
+                logger.exception(
+                    "No se pudo avisar a Cobranzas de la anulación del presupuesto aprobado",
+                    extra={"ingreso_id": ingreso_id, "quote_id": qid},
+                )
+                aviso_cobranzas = {"notified": False, "skipped": "error"}
+
+        response = _quote_response(request, ingreso_id)
+        if aviso_cobranzas is not None:
+            response.data["aviso_cobranzas"] = aviso_cobranzas
+        return response
 
 class NoAplicaPresupuestoView(APIView):
     permission_classes = [permissions.IsAuthenticated]
