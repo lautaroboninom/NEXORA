@@ -46,6 +46,7 @@ from ..bejerman_sync import (
     article_resolution_for_job_row,
     cancel_sync_job,
     change_job_source_deposit,
+    correct_job_partida_article,
     diagnose_job_stock,
     is_supported_sync_type,
     partida_stock_locations,
@@ -1166,6 +1167,25 @@ class BejermanJobRetryView(APIView):
                 return Response({"detail": str(exc)}, status=409)
             except BejermanTransientError as exc:
                 return Response({"detail": f"Bejerman no respondió al verificar el depósito: {exc}"}, status=503)
+
+        # «Corregir en Bejerman»: la partida pasa al artículo confirmado del equipo antes de
+        # reintentar. Sin el pedido igual se termina una corrección que quedó a medias: si no,
+        # el traslado se llevaría el artículo correcto y dejaría al equivocado en el depósito.
+        fix_article = bool((request.data or {}).get("fix_article"))
+        try:
+            correct_job_partida_article(job_id, _actor_id(request), only_pending=not fix_article)
+        except (BejermanBlockedError, BejermanConfigError) as exc:
+            return Response({"detail": str(exc)}, status=409)
+        except BejermanTransientError as exc:
+            return Response({"detail": f"Bejerman no respondió al corregir la partida: {exc}"}, status=503)
+        except Exception:
+            # Con ATOMIC_REQUESTS una excepción deshace la fase guardada en el job, y el ENT
+            # ya pudo haber entrado en Bejerman: se responde en vez de propagar.
+            logger.exception("Error corrigiendo el artículo de la partida del job Bejerman %s", job_id)
+            return Response(
+                {"detail": "No se pudo terminar la corrección de la partida. Vuelva a consultar «Ver en Bejerman»."},
+                status=500,
+            )
 
         with connection.cursor() as cur:
             cur.execute(

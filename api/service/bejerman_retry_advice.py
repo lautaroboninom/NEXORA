@@ -197,13 +197,22 @@ def advice_for_stock_job(job: Mapping[str, Any]) -> dict[str, str] | None:
             retry=RETRY_POINTLESS,
             action="edit",
         )
+    if "correccion de articulo a medias" in text:
+        return _advice(
+            "needs_data",
+            "Corrección de artículo a medias",
+            "La partida ya entró con el artículo correcto pero todavía no salió con el equivocado. "
+            "Reintentar termina la corrección y después hace el traslado.",
+            retry=RETRY_RECOMMENDED,
+            action="retry",
+        )
     if "figura como articulo" in text and "confirmado" in text:
         return _advice(
             "needs_data",
             "La partida tiene otro artículo",
             "En Bejerman la partida figura con un artículo distinto del que tiene confirmado el equipo. "
-            "Use «Ver en Bejerman» para ver dónde está y con qué artículo, y corrija el que esté mal "
-            "antes de reintentar.",
+            "Use «Ver en Bejerman» para ver dónde está y con qué artículo: si el que está mal es el de "
+            "Bejerman, desde ahí mismo se corrige; si está mal el del equipo, corríjalo con «Editar».",
             retry=RETRY_POINTLESS,
             action="diagnose",
         )
@@ -448,11 +457,14 @@ def stock_diagnosis(
     records: Iterable[Mapping[str, Any]],
     equipment_article: Any = "",
     movable: bool = False,
+    article_fixable: bool = False,
 ) -> dict[str, Any]:
     """Veredicto de «Ver en Bejerman» para una operación de stock.
 
     `records` es el stock positivo de la partida en todos los depósitos, con las claves de
     `_stock_record_summary` (deposito, article_code, article_description, quantity).
+    `article_fixable` dice si el artículo del equipo está confirmado a mano: sólo entonces se
+    ofrece pasar la partida a ese artículo en Bejerman.
     """
 
     serial_text = _clean(serial)
@@ -599,16 +611,38 @@ def stock_diagnosis(
     if locations:
         codes = _join(item["articleCode"] for item in locations if item["articleCode"])
         deposits = _join(item["deposit"] for item in locations)
+        detail = (
+            f"Bejerman tiene la partida {serial_text} en {deposits}, pero como artículo {codes or 'distinto'}, "
+            f"y el equipo tiene el {wanted}. Si el de Bejerman es el correcto, corrija el artículo del "
+            "equipo con «Editar»"
+        )
+        options = []
+        only = locations[0] if len(locations) == 1 else None
+        if article_fixable and wanted and only and only["articleCode"] and only["quantity"] == 1:
+            detail += (
+                f". Si el que está mal es el de Bejerman, «Corregir en Bejerman» da de baja la partida "
+                f"como {only['articleCode']} y la da de alta como {wanted} en {only['deposit']}; después "
+                "se reintenta la operación."
+            )
+            options.append(
+                _option(
+                    "fix_article",
+                    "Corregir en Bejerman",
+                    f"Pasa la partida de {only['articleCode']} a {wanted} en {only['deposit']} y reintenta.",
+                    deposit=only["deposit"],
+                    fromArticle=only["articleCode"],
+                    toArticle=wanted,
+                )
+            )
+        else:
+            detail += "; si no, corrija la partida en Bejerman."
+        options.append(_option("edit", "Editar equipo", "Corregir el artículo del equipo."))
         return {
             **base,
             "verdict": "other_article",
             "title": "Está con otro artículo",
-            "detail": (
-                f"Bejerman tiene la partida {serial_text} en {deposits}, pero como artículo {codes or 'distinto'}, "
-                f"y el equipo tiene el {wanted}. Si el de Bejerman es el correcto, corrija el artículo del "
-                "equipo con «Editar»; si no, corrija la partida en Bejerman."
-            ),
-            "options": [_option("edit", "Editar equipo", "Corregir el artículo del equipo.")],
+            "detail": detail,
+            "options": options,
         }
 
     return {
@@ -628,6 +662,135 @@ def stock_diagnosis(
                 reason=f"Bejerman no tiene stock de la partida {serial_text} en ningún depósito.",
             )
         ],
+    }
+
+
+# Fases de «Corregir en Bejerman» en las que el ENT del artículo correcto pudo haber entrado
+# sin que todavía haya salido el artículo equivocado.
+ARTICLE_FIX_PENDING_PHASES = frozenset({"ent_pending", "ent_done"})
+
+
+def article_fix_pending(previous_fix: Any) -> bool:
+    """¿Quedó a medias una corrección de artículo? Entonces la partida figura con los dos."""
+
+    return isinstance(previous_fix, Mapping) and _plain(previous_fix.get("phase")) in ARTICLE_FIX_PENDING_PHASES
+
+
+def plan_partida_article_fix(
+    *,
+    serial: Any,
+    target_article: Any,
+    records: Iterable[Mapping[str, Any]],
+    previous_fix: Mapping[str, Any] | None = None,
+    twins: Iterable[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Qué hace «Corregir en Bejerman» con una partida cargada con otro artículo.
+
+    El 27/10/2026 el BPAP M006005598 (OS 29901) no podía salir de STR: Bejerman lo tenía como
+    CPAP 1103011 y el equipo, confirmado a mano, es el 1104018. El panel decía «corrija la
+    partida en Bejerman» y desde NEXORA no había cómo. La corrección es un ENT del artículo
+    correcto y una SAL del equivocado, en el mismo depósito; esto decide si corresponde.
+
+    `records` es el stock positivo de la partida (claves de `_stock_record_summary`).
+    `twins` son los otros equipos de NEXORA con la misma serie, con su `label` y su
+    `article_code`. Devuelve `action`: `fix` (ENT y SAL), `finish` (sólo la SAL de una
+    corrección que quedó a medias), `done` (no hay nada que corregir) o `refuse` (`reason`).
+    """
+
+    serial_text = _clean(serial)
+    target = _code(target_article)
+
+    def refuse(reason: str) -> dict[str, Any]:
+        return {"action": "refuse", "reason": reason}
+
+    if not serial_text:
+        return refuse("El equipo no tiene número de serie: sin serie no se puede ubicar la partida en Bejerman.")
+    if not target:
+        return refuse(
+            "El equipo no tiene un artículo de Bejerman confirmado a mano. Confírmelo primero: es el "
+            "artículo al que se pasaría la partida."
+        )
+
+    locations: list[dict[str, Any]] = []
+    for record in records or []:
+        quantity = _number(record.get("quantity"))
+        if quantity is not None and quantity <= 0:
+            continue
+        locations.append(
+            {
+                "deposit": _deposit(record.get("deposito")),
+                "articleCode": _code(record.get("article_code")),
+                "articleDescription": _clean(record.get("article_description")),
+                "partida": _clean(record.get("partida")) or serial_text,
+                "quantity": quantity,
+            }
+        )
+    if any(not item["articleCode"] or not item["deposit"] for item in locations):
+        return refuse(f"Bejerman no informó el artículo o el depósito de la partida {serial_text}: no se cambió nada.")
+    right = [item for item in locations if item["articleCode"] == target]
+    wrong = [item for item in locations if item["articleCode"] != target]
+
+    def place(items: list[dict[str, Any]]) -> str:
+        return _join(f"{item['articleCode']} en {item['deposit']}" for item in items)
+
+    if article_fix_pending(previous_fix) and _code(previous_fix.get("toArticle")) == target:
+        deposit = _deposit(previous_fix.get("deposit"))
+        source_article = _code(previous_fix.get("fromArticle"))
+        pending = [item for item in wrong if item["deposit"] == deposit and item["articleCode"] == source_article]
+        entered = [item for item in right if item["deposit"] == deposit]
+        if len(pending) == 1 and len(wrong) == 1 and len(entered) == 1 and len(right) == 1:
+            return {
+                "action": "finish",
+                "deposit": deposit,
+                "fromArticle": source_article,
+                "toArticle": target,
+                "partida": pending[0]["partida"],
+            }
+        if not wrong and len(right) == 1:
+            return {"action": "done", "deposit": right[0]["deposit"], "toArticle": target}
+
+    if not wrong:
+        if right:
+            return {"action": "done", "deposit": right[0]["deposit"], "toArticle": target}
+        return refuse(f"Bejerman no tiene stock de la partida {serial_text} en ningún depósito: no hay nada que corregir.")
+    if right:
+        return refuse(
+            f"Bejerman ya tiene la partida {serial_text} como {place(right)}, y además como {place(wrong)}. "
+            "No es un artículo mal cargado sino una unidad de más: cambiar el artículo la duplicaría. "
+            "Hay que dar de baja el stock que sobra."
+        )
+    if len(wrong) > 1:
+        return refuse(
+            f"La partida {serial_text} figura como {place(wrong)}: una unidad no puede estar en dos lugares. "
+            "Corrija primero el stock que sobra."
+        )
+    only = wrong[0]
+    if only["quantity"] != 1:
+        amount = (
+            f"{format(only['quantity'], 'g')} unidades" if only["quantity"] is not None else "una cantidad sin informar"
+        )
+        return refuse(
+            f"Bejerman tiene {amount} de la partida {serial_text} como {only['articleCode']} en "
+            f"{only['deposit']}: la corrección es para una sola unidad."
+        )
+    for twin in twins or []:
+        # Un gemelo del mismo artículo es el mismo equipo cargado dos veces; cualquier otro
+        # (o uno sin artículo conocido) puede ser el dueño de la partida.
+        twin_article = _code(twin.get("article_code"))
+        if twin_article != target:
+            mapped = f", mapeado al artículo {twin_article}" if twin_article else ", sin artículo mapeado"
+            return refuse(
+                f"La serie {serial_text} también es de {_clean(twin.get('label')) or 'otro equipo'}{mapped}: "
+                "la partida puede ser la suya (el CPAP y su humidificador comparten número de serie, o la "
+                "misma unidad está cargada dos veces). Revise cuál es antes de corregir. No se cambió nada."
+            )
+    return {
+        "action": "fix",
+        "deposit": only["deposit"],
+        "fromArticle": only["articleCode"],
+        "fromDescription": only["articleDescription"],
+        "toArticle": target,
+        "partida": only["partida"],
     }
 
 

@@ -990,7 +990,8 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const putBejermanPdfOutputSettings = (payload = {}) =>
     api.put("/api/bejerman/pdf-output-settings/", payload);
 
-  // `{ move_from: "STL" }` cambia antes el origen al depósito donde Bejerman tiene el equipo.
+  // `{ move_from: "STL" }` cambia antes el origen al depósito donde Bejerman tiene el equipo;
+  // `{ fix_article: true }` pasa antes la partida al artículo confirmado del equipo.
   export const postBejermanJobRetry = (jobId, payload = {}) =>
     api.post(`/api/bejerman/jobs/${jobId}/retry/`, payload || {});
 

@@ -788,7 +788,7 @@ const DIAGNOSIS_TONE = {
 };
 
 /** «Ver en Bejerman»: dónde está el equipo y qué se puede hacer desde acá mismo. */
-function JobStockDiagnosisPanel({ row, diagnosis, canManage, busy, onRetry, onMoveFrom, onDiscard, onEdit }) {
+function JobStockDiagnosisPanel({ row, diagnosis, canManage, busy, onRetry, onMoveFrom, onFixArticle, onDiscard, onEdit }) {
   if (!diagnosis?.verdict) return null;
   const open = row?.status === "failed" || row?.status === "blocked";
   const options = canManage && open && Array.isArray(diagnosis.options) ? diagnosis.options : [];
@@ -797,6 +797,7 @@ function JobStockDiagnosisPanel({ row, diagnosis, canManage, busy, onRetry, onMo
   const handlers = {
     retry: () => onRetry(row, { skipConfirm: true }),
     move_from: (option) => onMoveFrom(row, option.deposit),
+    fix_article: (option) => onFixArticle(row, option),
     discard: (option) => onDiscard(row, option.reason || ""),
     edit: () => onEdit(row),
   };
@@ -813,7 +814,7 @@ function JobStockDiagnosisPanel({ row, diagnosis, canManage, busy, onRetry, onMo
           {options.map((option) => {
             const handler = handlers[option.action];
             if (!handler) return null;
-            const primary = option.action === "retry" || option.action === "move_from";
+            const primary = option.action === "retry" || option.action === "move_from" || option.action === "fix_article";
             return (
               <button
                 key={`${option.action}-${option.deposit || ""}`}
@@ -1851,6 +1852,7 @@ function ExpandedJobDetail({
   diagnosisBusy = false,
   onRetry,
   onMoveFrom,
+  onFixArticle,
   onDiscard,
   onEdit,
 }) {
@@ -1863,6 +1865,7 @@ function ExpandedJobDetail({
         busy={diagnosisBusy}
         onRetry={onRetry}
         onMoveFrom={onMoveFrom}
+        onFixArticle={onFixArticle}
         onDiscard={onDiscard}
         onEdit={onEdit}
       />
@@ -2426,7 +2429,7 @@ export default function BejermanSync() {
     }
   };
 
-  const retry = async (row, { moveFrom = "", skipConfirm = false } = {}) => {
+  const retry = async (row, { moveFrom = "", fixArticle = null, skipConfirm = false } = {}) => {
     const jobId = row?.id;
     if (!jobId) return;
     if (moveFrom) {
@@ -2434,6 +2437,14 @@ export default function BejermanSync() {
         `Se va a cambiar el origen de la operación #${jobId} de ${row.source_deposit || "-"} a ${moveFrom} y reintentarla: `
           + `el equipo sale de ${moveFrom} y entra en ${row.target_deposit || "-"}. `
           + "Antes de mover nada se vuelve a confirmar en Bejerman que el equipo está ahí. ¿Continuar?",
+      );
+      if (!confirmado) return;
+    } else if (fixArticle) {
+      const confirmado = window.confirm(
+        `Se va a corregir en Bejerman la partida ${row.numero_serie || ""} en ${fixArticle.deposit || "-"}: `
+          + `sale como artículo ${fixArticle.fromArticle || "-"} y entra como ${fixArticle.toArticle || "-"}. `
+          + "Después se reintenta la operación.\n\n"
+          + "Úselo sólo si el equipo es de verdad el artículo que tiene confirmado en NEXORA. ¿Continuar?",
       );
       if (!confirmado) return;
     } else if (!skipConfirm && !confirmRetryAgainstAdvice(row?.retry_advice)) {
@@ -2444,7 +2455,8 @@ export default function BejermanSync() {
     // El backend procesa el job dentro del request, así que esto puede tardar unos segundos.
     setRetryingJobId(jobId);
     try {
-      const updated = await postBejermanJobRetry(jobId, moveFrom ? { move_from: moveFrom } : {});
+      const payload = moveFrom ? { move_from: moveFrom } : fixArticle ? { fix_article: true } : {};
+      const updated = await postBejermanJobRetry(jobId, payload);
       const status = String(updated?.status || "").trim();
       if (status === "succeeded") setMsg("La operación se sincronizó con Bejerman.");
       else if (updated?.last_error) setErr(updated.last_error);
@@ -2917,6 +2929,7 @@ export default function BejermanSync() {
         diagnosisBusy={retryingJobId === row.id || diagnosingJobId === row.id}
         onRetry={retry}
         onMoveFrom={(target, deposit) => retry(target, { moveFrom: deposit })}
+        onFixArticle={(target, option) => retry(target, { fixArticle: option })}
         onDiscard={cancelJob}
         onEdit={openEditModal}
       />
