@@ -880,8 +880,6 @@ export default function DeliveryOrders() {
       try {
         saved = await patchDeliveryOrderItemPartidas(partidasOrder.id, items[index].itemId, items[index].partidas || []);
       } catch (err) {
-        // `err.message` viene prefijado por el cliente HTTP ("409 : ..."): el operador
-        // sólo necesita el texto que explica qué pasa con ese NS.
         const detail = err?.data?.detail || err?.message || "no se pudieron guardar las partidas";
         throw new Error(
           `Renglón ${index + 1}: ${detail}` +

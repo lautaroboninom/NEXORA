@@ -1389,10 +1389,9 @@ export default function NuevoIngreso() {
         setClientes(cls || []);
         setClientesPerm(true);
       } catch (e) {
-        const msg = String(e?.message || "");
-        if (msg.startsWith("403 ")) {
+        if (e?.status === 403) {
           setClientesPerm(false);
-        } else if (msg.startsWith("401 ")) {
+        } else if (e?.status === 401) {
           errs.push("No autenticado");
         } else {
           errs.push("Error cargando clientes");
