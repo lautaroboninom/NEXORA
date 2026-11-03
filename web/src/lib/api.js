@@ -1,5 +1,6 @@
   // web/src/lib/api.js
 import { MOTIVO_OPTIONS } from "./constants";
+import { apiErrorMessage, errorTextFromData, looksLikeHtmlResponse } from "./http-errors";
 
   // === BASE del API ===
   // Si VITE_API_URL viene con sufijo /api, lo normalizamos para evitar /api/api.
@@ -203,11 +204,6 @@ import { MOTIVO_OPTIONS } from "./constants";
     return fallback;
   }
 
-  function looksLikeHtmlResponse(text, contentType = "") {
-    const value = String(text || "").trimStart().toLowerCase();
-    return String(contentType || "").toLowerCase().includes("html") || value.startsWith("<!doctype") || value.startsWith("<html");
-  }
-
   function looksLikeBejermanInternalError(text) {
     const normalized = String(text || "")
       .normalize("NFD")
@@ -220,19 +216,6 @@ import { MOTIVO_OPTIONS } from "./constants";
       "error en la ejecucion",
       "exception has been thrown by the target of an invocation",
     ].some((marker) => normalized.includes(marker));
-  }
-
-  function httpErrorMessage(res, data, contentType = "") {
-    const status = Number(res?.status);
-    const gatewayUnavailable = [502, 503, 504].includes(status);
-    const htmlResponse = typeof data === "string" && looksLikeHtmlResponse(data, contentType);
-    if (gatewayUnavailable) {
-      return status === 504
-        ? "El servidor no respondió a tiempo. Reintentá en unos minutos."
-        : "El servidor no está disponible en este momento. Reintentá en unos minutos.";
-    }
-    if (htmlResponse) return `No se pudo completar la solicitud (HTTP ${res.status}).`;
-    return typeof data === "string" ? data : data?.detail || JSON.stringify(data);
   }
 
   // Las consultas de catálogo/stock pueden cruzar el proxy antes de que NEXORA
@@ -334,8 +317,7 @@ import { MOTIVO_OPTIONS } from "./constants";
     }
 
     if (!res.ok) {
-      const msg = httpErrorMessage(res, data, ct);
-      const err = new Error(`${res.status} ${res.statusText}: ${msg}`);
+      const err = new Error(apiErrorMessage(res.status, data, ct));
       err.status = res.status;
       err.data = data;
       err.response = res;
@@ -833,8 +815,10 @@ export const postModelo = (brandId, payloadOrNombre) => {
       forceLogout();
     }
     if (!res.ok) {
-      const detail = typeof data === "string" ? data : data.detail || JSON.stringify(data);
-      throw new Error(`${res.status} ${res.statusText}: ${detail}`);
+      const err = new Error(apiErrorMessage(res.status, data, ct));
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
   }
@@ -877,7 +861,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
     }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(`${res.status} ${res.statusText}${text ? `: ${text}` : ""}`);
+      const err = new Error(apiErrorMessage(res.status, text, res.headers.get("content-type") || ""));
+      err.status = res.status;
+      throw err;
     }
     const blob = await res.blob();
     return { blob, res };
@@ -1577,17 +1563,14 @@ export const postModelo = (brandId, payloadOrNombre) => {
     if (!res.ok) {
       const contentType = res.headers.get("content-type") || "";
       const text = await res.text().catch(() => "");
-      let detail = text;
       let data = null;
       try {
         data = text ? JSON.parse(text) : null;
-        detail = data?.detail || JSON.stringify(data);
-      } catch (_) {
-        if (looksLikeHtmlResponse(text, contentType)) {
-          detail = htmlErrorMessage(res.status, `No se pudo completar la descarga (HTTP ${res.status}).`);
-        }
-      }
-      const err = new Error(detail || `HTTP ${res.status}`);
+      } catch (_) {}
+      const detail = looksLikeHtmlResponse(text, contentType)
+        ? htmlErrorMessage(res.status, "No se pudo completar la descarga.")
+        : errorTextFromData(data) || apiErrorMessage(res.status, text, contentType);
+      const err = new Error(detail);
       err.status = res.status;
       err.data = data;
       err.response = res;
