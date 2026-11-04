@@ -19,7 +19,8 @@ class TechnicalCatalogRequestsTests(TestCase):
     """Circuito real de altas y campana, exclusivamente sobre la base de pruebas aislada."""
 
     def setUp(self):
-        self.assertEqual(connection.settings_dict['NAME'], 'test_nexora_technical_dev')
+        if connection.settings_dict['NAME'] != 'test_nexora_technical_dev':
+            self.skipTest('Requiere la base de pruebas aislada test_nexora_technical_dev.')
         self.manager = self.user('manager', 'jefe')
         self.tech = self.user('tech', 'tecnico')
         self.other = self.user('other', 'tecnico')

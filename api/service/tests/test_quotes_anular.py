@@ -199,6 +199,9 @@ class QuoteAnularAPITest(TestCase):
                 ("fecha_rechazado", f"{datetime_type} NULL"),
                 ("rechazo_comentario", "TEXT NULL"),
                 ("pdf_url", "TEXT NULL"),
+                ("anulacion_motivo", "TEXT NULL"),
+                ("fecha_anulado", f"{datetime_type} NULL"),
+                ("anulado_por", "INT NULL"),
             ):
                 try:
                     cur.execute(f"ALTER TABLE quotes ADD COLUMN IF NOT EXISTS {columna} {tipo}")
@@ -221,6 +224,7 @@ class QuoteAnularAPITest(TestCase):
                 cur.execute("ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS presupuesto_rechazado_quote_id INT NULL")
                 cur.execute("ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS motivo TEXT NULL")
                 cur.execute(f"ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS permite_reparacion {bool_type} DEFAULT TRUE")
+                cur.execute("ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS factura_numero TEXT NULL")
             except Exception:
                 connection.rollback()
                 pass
@@ -386,7 +390,11 @@ class QuoteAnularAPITest(TestCase):
         self.assertEqual(items_anulada, items_nueva)
         return int(nueva[0])
 
-    def test_anular_aprobado_revierte_stock_y_vuelve_a_diagnosticado(self):
+    MOTIVO = "Se cargó un repuesto que no se usó en la reparación."
+
+    @patch("service.views.quotes_views.notify_quote_approved_annulled")
+    def test_anular_aprobado_revierte_stock_y_vuelve_a_diagnosticado(self, mock_notify):
+        mock_notify.return_value = {"notified": False, "skipped": "sin_facturacion"}
         ingreso_id, quote_id, repuesto_id = self._seed_case(
             ingreso_estado="reparar",
             presupuesto_estado="aprobado",
@@ -395,9 +403,14 @@ class QuoteAnularAPITest(TestCase):
             qty=2,
         )
 
-        resp = self.client.post(self._url_anular(ingreso_id), {}, format="json")
+        resp = self.client.post(self._url_anular(ingreso_id), {"motivo": self.MOTIVO}, format="json")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data.get("estado"), "pendiente")
+        self.assertEqual(resp.data.get("aviso_cobranzas"), {"notified": False, "skipped": "sin_facturacion"})
+        mock_notify.assert_called_once()
+        args, kwargs = mock_notify.call_args
+        self.assertEqual(args, (ingreso_id, quote_id))
+        self.assertEqual(kwargs.get("motivo"), self.MOTIVO)
 
         with connection.cursor() as cur:
             cur.execute("SELECT estado, presupuesto_estado FROM ingresos WHERE id=%s", [ingreso_id])
@@ -406,12 +419,23 @@ class QuoteAnularAPITest(TestCase):
             self.assertEqual(ingreso_presu, "pendiente")
 
             # La versión anulada queda intacta: es el rastro de lo que se aprobó.
-            cur.execute("SELECT estado, fecha_emitido, fecha_aprobado, pdf_url FROM quotes WHERE id=%s", [quote_id])
-            q_estado, q_emit, q_aprob, q_pdf = cur.fetchone()
+            cur.execute(
+                """
+                SELECT estado, fecha_emitido, fecha_aprobado, pdf_url,
+                       anulacion_motivo, fecha_anulado, anulado_por
+                  FROM quotes
+                 WHERE id=%s
+                """,
+                [quote_id],
+            )
+            q_estado, q_emit, q_aprob, q_pdf, q_motivo, q_fecha_anulado, q_anulado_por = cur.fetchone()
             self.assertEqual(q_estado, "anulado")
             self.assertIsNotNone(q_emit)
             self.assertIsNotNone(q_aprob)
             self.assertEqual(q_pdf, "/api/quotes/x/pdf/")
+            self.assertEqual(q_motivo, self.MOTIVO)
+            self.assertIsNotNone(q_fecha_anulado)
+            self.assertEqual(int(q_anulado_por), self.jefe_user.id)
 
             cur.execute("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s", [repuesto_id])
             stock = Decimal(str(cur.fetchone()[0]))
@@ -466,19 +490,61 @@ class QuoteAnularAPITest(TestCase):
         self.assertFalse(detalle.data.get("is_current"))
         self.assertFalse(detalle.data.get("is_editable"))
 
-    def test_anular_aprobado_bloquea_entregado_alquilado_y_baja(self):
-        for estado_final in ("entregado", "alquilado", "baja"):
-            with self.subTest(estado_final=estado_final):
-                with connection.cursor() as cur:
-                    cur.execute("DELETE FROM quote_items")
-                    cur.execute("DELETE FROM quotes")
-                    cur.execute("DELETE FROM ingresos")
-                    cur.execute("DELETE FROM repuestos_movimientos")
-                    cur.execute("DELETE FROM catalogo_repuestos")
-                    cur.execute("DELETE FROM devices")
-                    cur.execute("DELETE FROM models")
-                    cur.execute("DELETE FROM marcas")
+    def _reset_tables(self):
+        with connection.cursor() as cur:
+            cur.execute("DELETE FROM quote_items")
+            cur.execute("DELETE FROM quotes")
+            cur.execute("DELETE FROM ingresos")
+            cur.execute("DELETE FROM repuestos_movimientos")
+            cur.execute("DELETE FROM catalogo_repuestos")
+            cur.execute("DELETE FROM devices")
+            cur.execute("DELETE FROM models")
+            cur.execute("DELETE FROM marcas")
 
+    @patch("service.views.quotes_views.notify_quote_approved_annulled")
+    def test_anular_aprobado_exige_describir_el_error(self, mock_notify):
+        """Sin motivo no se anula nada: es lo que se le avisa a Cobranzas."""
+        for motivo in (None, "", "   ", "error"):
+            with self.subTest(motivo=motivo):
+                self._reset_tables()
+                ingreso_id, quote_id, repuesto_id = self._seed_case(
+                    ingreso_estado="entregado",
+                    presupuesto_estado="aprobado",
+                    quote_estado="aprobado",
+                    stock=4,
+                    qty=2,
+                )
+                payload = {} if motivo is None else {"motivo": motivo}
+
+                resp = self.client.post(self._url_anular(ingreso_id), payload, format="json")
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("Cobranzas", str(resp.data))
+
+                with connection.cursor() as cur:
+                    cur.execute("SELECT estado, presupuesto_estado FROM ingresos WHERE id=%s", [ingreso_id])
+                    self.assertEqual(cur.fetchone(), ("entregado", "aprobado"))
+                    cur.execute("SELECT estado FROM quotes WHERE id=%s", [quote_id])
+                    self.assertEqual(cur.fetchone()[0], "aprobado")
+                    cur.execute("SELECT COUNT(*) FROM quotes WHERE ingreso_id=%s", [ingreso_id])
+                    self.assertEqual(int(cur.fetchone()[0]), 1)
+                    cur.execute("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s", [repuesto_id])
+                    self.assertEqual(Decimal(str(cur.fetchone()[0])), Decimal("4"))
+                    cur.execute("SELECT COUNT(*) FROM repuestos_movimientos WHERE repuesto_id=%s", [repuesto_id])
+                    self.assertEqual(int(cur.fetchone()[0]), 0)
+        mock_notify.assert_not_called()
+
+    @patch("service.views.quotes_views.notify_quote_approved_annulled")
+    def test_anular_aprobado_en_os_cerrada_conserva_el_estado_y_avisa(self, mock_notify):
+        """Antes una OS entregada, alquilada, vendida o dada de baja no dejaba anular.
+
+        El error comercial no cambia lo que pasó con el equipo: la OS conserva su
+        estado, la versión queda anulada con su motivo y se abre una copia para corregir.
+        """
+        mock_notify.return_value = {"notified": True, "reason": "os_cerrada", "emails": 1, "notifications": 1}
+        for estado_final in ("entregado", "alquilado", "baja", "vendido_pendiente_entrega", "vendido_entregado"):
+            with self.subTest(estado_final=estado_final):
+                self._reset_tables()
+                mock_notify.reset_mock()
                 ingreso_id, quote_id, repuesto_id = self._seed_case(
                     ingreso_estado=estado_final,
                     presupuesto_estado="aprobado",
@@ -487,23 +553,78 @@ class QuoteAnularAPITest(TestCase):
                     qty=2,
                 )
 
-                resp = self.client.post(self._url_anular(ingreso_id), {}, format="json")
-                self.assertEqual(resp.status_code, 400)
+                resp = self.client.post(self._url_anular(ingreso_id), {"motivo": self.MOTIVO}, format="json")
+                self.assertEqual(resp.status_code, 200, resp.data)
+                self.assertTrue(resp.data["aviso_cobranzas"]["notified"])
+                mock_notify.assert_called_once()
 
                 with connection.cursor() as cur:
                     cur.execute("SELECT estado, presupuesto_estado FROM ingresos WHERE id=%s", [ingreso_id])
-                    ingreso_estado, ingreso_presu = cur.fetchone()
-                    self.assertEqual(ingreso_estado, estado_final)
-                    self.assertEqual(ingreso_presu, "aprobado")
-
-                    cur.execute("SELECT estado FROM quotes WHERE id=%s", [quote_id])
-                    self.assertEqual(cur.fetchone()[0], "aprobado")
-
+                    self.assertEqual(cur.fetchone(), (estado_final, "pendiente"))
+                    cur.execute("SELECT estado, anulacion_motivo FROM quotes WHERE id=%s", [quote_id])
+                    self.assertEqual(cur.fetchone(), ("anulado", self.MOTIVO))
                     cur.execute("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s", [repuesto_id])
-                    self.assertEqual(Decimal(str(cur.fetchone()[0])), Decimal("4"))
+                    self.assertEqual(Decimal(str(cur.fetchone()[0])), Decimal("6"))
 
-                    cur.execute("SELECT COUNT(*) FROM repuestos_movimientos WHERE repuesto_id=%s", [repuesto_id])
-                    self.assertEqual(int(cur.fetchone()[0]), 0)
+                self._assert_nueva_version_editable(ingreso_id, quote_id)
+
+    @patch("service.views.quotes_views.notify_quote_approved_annulled", side_effect=RuntimeError("smtp caído"))
+    def test_si_el_aviso_falla_la_anulacion_igual_queda(self, _mock_notify):
+        ingreso_id, quote_id, _repuesto_id = self._seed_case(
+            ingreso_estado="entregado",
+            presupuesto_estado="aprobado",
+            quote_estado="aprobado",
+        )
+
+        resp = self.client.post(self._url_anular(ingreso_id), {"motivo": self.MOTIVO}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["aviso_cobranzas"], {"notified": False, "skipped": "error"})
+        with connection.cursor() as cur:
+            cur.execute("SELECT estado FROM quotes WHERE id=%s", [quote_id])
+            self.assertEqual(cur.fetchone()[0], "anulado")
+
+    @patch("service.views.quotes_views.notify_quote_approved_annulled")
+    def test_historial_muestra_el_motivo_de_la_anulacion(self, mock_notify):
+        mock_notify.return_value = {"notified": True}
+        ingreso_id, quote_id, _repuesto_id = self._seed_case(
+            ingreso_estado="entregado",
+            presupuesto_estado="aprobado",
+            quote_estado="aprobado",
+        )
+
+        resp = self.client.post(self._url_anular(ingreso_id), {"motivo": self.MOTIVO}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+        versiones = {int(v.get("version_num")): v for v in (resp.data.get("versions") or [])}
+        self.assertEqual(versiones[1].get("anulacion_motivo"), self.MOTIVO)
+        self.assertEqual(versiones[1].get("anulado_por_nombre"), self.jefe_user.nombre)
+        self.assertIsNotNone(versiones[1].get("fecha_anulado"))
+        self.assertIsNone(versiones[2].get("anulacion_motivo"))
+
+        detalle = self.client.get(self._url_detail(ingreso_id, quote_id=quote_id))
+        self.assertEqual(detalle.status_code, 200)
+        self.assertEqual(detalle.data.get("anulacion_motivo"), self.MOTIVO)
+        self.assertEqual(detalle.data.get("anulado_por_nombre"), self.jefe_user.nombre)
+
+    @patch("service.views.quotes_views.notify_quote_approved_annulled")
+    def test_anular_presupuestado_no_exige_motivo_ni_avisa(self, mock_notify):
+        ingreso_id, quote_id, _repuesto_id = self._seed_case(
+            ingreso_estado="diagnosticado",
+            presupuesto_estado="presupuestado",
+            quote_estado="presupuestado",
+        )
+
+        resp = self.client.post(self._url_anular(ingreso_id), {}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertNotIn("aviso_cobranzas", resp.data)
+        mock_notify.assert_not_called()
+        with connection.cursor() as cur:
+            cur.execute("SELECT anulacion_motivo, fecha_anulado FROM quotes WHERE id=%s", [quote_id])
+            motivo, fecha_anulado = cur.fetchone()
+        self.assertIsNone(motivo)
+        self.assertIsNotNone(fecha_anulado)
 
     def test_anular_presupuestado_no_revierte_stock(self):
         ingreso_id, quote_id, repuesto_id = self._seed_case(

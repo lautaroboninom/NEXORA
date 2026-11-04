@@ -57,7 +57,8 @@ SCHEMA_COMMANDS: tuple[tuple[str, dict], ...] = (
     ("apply_rejected_budget_charge_schema", {}),
     # Agrega el valor 'anulado' al enum quote_estado. Tiene que estar commiteado antes de que la
     # app lo escriba: con ATOMIC_REQUESTS no se puede agregar un valor de enum y usarlo en el
-    # mismo request. Es un ALTER TYPE ... ADD VALUE IF NOT EXISTS, así que corre en cada arranque
+    # mismo request. También agrega a quotes las columnas del motivo, la fecha y el autor de la
+    # anulación. Todo es ADD VALUE / ADD COLUMN IF NOT EXISTS, así que corre en cada arranque
     # sin costo.
     ("apply_quote_anulacion_schema", {}),
     # Vincula el equipo entregado en un cambio (permuta / parte de pago). Tiene que estar

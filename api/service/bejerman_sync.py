@@ -16,7 +16,12 @@ from django.db import close_old_connections, connection, transaction
 from django.utils import timezone
 
 from .bejerman_companies import DEFAULT_INGRESS_COMPANY_KEY, require_company
-from .bejerman_retry_advice import can_change_source, stock_diagnosis
+from .bejerman_retry_advice import (
+    article_fix_pending,
+    can_change_source,
+    plan_partida_article_fix,
+    stock_diagnosis,
+)
 from .mg_codes import MG_CODE_RE
 from .bejerman_partida_grafias import stock_partida_sin_distinguir_mayusculas
 from .bejerman_partida_observacion import observacion_partida_de_equipo, observacion_partida_de_ingreso
@@ -1944,6 +1949,7 @@ def diagnose_job_stock(
         records=records,
         equipment_article=equipment_article,
         movable=can_change_source(job),
+        article_fixable=bool(_confirmed_article_code_for_job(job)),
     )
     diagnosis.update(
         {
@@ -2049,6 +2055,237 @@ def change_job_source_deposit(
         extra={"job_id": job_id, "from": previous, "to": deposit, "actor_user_id": actor_user_id},
     )
     return {**updated, "sourceOverride": override}
+
+
+def _partida_twins(job: dict[str, Any], serial: str) -> list[dict[str, Any]]:
+    """Los otros equipos de NEXORA con la misma serie, con el artículo que les corresponde.
+
+    El CPAP y su humidificador comparten número de serie: la partida «con otro artículo» puede
+    ser la del gemelo, y pasarla al artículo de este equipo haría desaparecer al otro. La serie
+    se compara confundiendo O con 0 e I con 1, y sin espacios ni guiones: el 27/10/2026 la
+    partida M006005598 en STR era el CPAP de alquiler cargado en NEXORA como «MOO6005598» (OS
+    29828), no el BPAP del cliente con la misma serie (OS 29901).
+    """
+
+    try:
+        own_device_id = _job_context(job).get("device_id") or job.get("device_id")
+    except BejermanBlockedError:
+        own_device_id = job.get("device_id")
+    rows = q(
+        """
+        SELECT d.id, COALESCE(d.numero_interno, '') AS numero_interno, COALESCE(m.nombre, '') AS modelo
+          FROM devices d
+          LEFT JOIN models m ON m.id = d.model_id
+         WHERE REGEXP_REPLACE(TRANSLATE(UPPER(COALESCE(d.numero_serie, '')), 'OI', '01'), '[^0-9A-Z]', '', 'g')
+             = REGEXP_REPLACE(TRANSLATE(UPPER(%s), 'OI', '01'), '[^0-9A-Z]', '', 'g')
+           AND d.id <> %s
+        """,
+        [serial, int(own_device_id or 0)],
+    )
+    twins = []
+    for row in rows or []:
+        try:
+            mapping = _mapping_for_context(_device_context(int(row["id"]), job.get("company_key")), job.get("company_key"))
+        except BejermanBlockedError:
+            mapping = None
+        name = " ".join(part for part in (row.get("numero_interno"), row.get("modelo")) if part) or f"#{row['id']}"
+        twins.append(
+            {
+                "device_id": row["id"],
+                "label": f"el equipo {name}",
+                "article_code": ((mapping or {}).get("article_code") or "").strip(),
+            }
+        )
+    return twins
+
+
+def _article_fix_item(
+    job: dict[str, Any],
+    *,
+    partida: str,
+    article_code: str,
+    deposit: str,
+    entrada: bool,
+) -> dict[str, Any]:
+    """Un renglón de «Corregir en Bejerman»: ENT del artículo correcto o SAL del equivocado.
+
+    Número e `IdOrigen` propios: con los del traslado, el traslado que viene después chocaría
+    contra la corrección con «ya existe... importación anterior». Se manda la causa «Error de
+    carga» de las correcciones de stock, aunque hoy el SDK no la guarda: ningún movimiento de
+    stock de NEXORA la tiene en `MovStock.mstcem_Cod` (verificado el 27/10/2026).
+    """
+
+    phase = "ENT" if entrada else "SAL"
+    origin = f"{_reference_for_job(job.get('ingreso_id'), job.get('device_id'))}-ART-{phase}-{deposit}-{article_code}"
+    if len(origin) > 50:
+        # Bejerman rechaza más de 50 caracteres; el prefijo se conserva para `_is_own_id_origen`.
+        reference = _reference_for_job(job.get("ingreso_id"), job.get("device_id"))
+        origin = f"{reference}-ART-{zlib.crc32(origin.encode('utf-8')):08X}"
+    setting = "BEJERMAN_STOCK_TRANSFER_IN_COMPROBANTE" if entrada else "BEJERMAN_STOCK_TRANSFER_OUT_COMPROBANTE"
+    item = _stock_transfer_item(
+        serial=partida,
+        article_code=article_code,
+        comprobante=str(_setting(setting, phase) or phase).strip(),
+        deposit=deposit,
+        number=f"{90000000 + zlib.crc32(origin.encode('utf-8')) % 10000000:08d}",
+        observacion=_observacion_partida_for_job(job),
+    )
+    if not entrada:
+        item["Comprobante_CantidadUM1"] = -1
+        item["Comprobante_CantidadUM2"] = -1
+    item["Comprobante_IdOrigen"] = origin
+    item["Comprobante_CodigoCausaEmision"] = (
+        str(_setting("BEJERMAN_STOCK_CORRECTION_CAUSA_EMISION", "ERR") or "ERR").strip() or "ERR"
+    )
+    return item
+
+
+def _save_article_fix(job_id: int, fix: dict[str, Any]) -> None:
+    # Sin `_finish_job`: corregir la partida no es un intento de la operación ni le cambia el estado.
+    q(
+        """
+        UPDATE bejerman_sync_jobs
+           SET request_payload = COALESCE(request_payload, '{}'::jsonb)
+                                 || jsonb_build_object('article_fix', %s::jsonb)
+         WHERE id = %s
+        """,
+        [_json_param(fix), job_id],
+    )
+
+
+def correct_job_partida_article(
+    job_id: int,
+    actor_user_id: int | None,
+    *,
+    client: BejermanSDKClient | None = None,
+    only_pending: bool = False,
+) -> dict[str, Any] | None:
+    """«Corregir en Bejerman»: pasa la partida del equipo al artículo que tiene confirmado.
+
+    Para cuando Bejerman tiene la unidad cargada con otro artículo (un RIS o un RDA con el
+    artículo equivocado) y el equipo es el que dice NEXORA. Hasta ahora el panel sólo podía
+    decir «corrija la partida en Bejerman». Se emite primero el ENT del artículo correcto y
+    después la SAL del equivocado, en el mismo depósito, y cada uno se verifica contra el stock:
+    si algo se corta en el medio la partida queda con los dos artículos —nunca sin ninguno— y
+    la fase queda en el job para terminarla en el próximo intento. Qué se puede corregir lo
+    decide `plan_partida_article_fix`; quién lo hizo, cuándo y qué se emitió queda en
+    `request_payload.article_fix`.
+
+    Con `only_pending` sólo termina una corrección que quedó a medias, y si no hay ninguna
+    devuelve `None` sin consultar Bejerman: es lo que corre antes de cualquier reintento.
+    """
+
+    job = q("SELECT * FROM bejerman_sync_jobs WHERE id = %s", [job_id], one=True)
+    if not job:
+        raise BejermanBlockedError("Operación Bejerman no encontrada")
+    request_payload = _dict_payload(job.get("request_payload"))
+    job = {**job, "request_payload": request_payload}
+    previous_fix = request_payload.get("article_fix") if isinstance(request_payload.get("article_fix"), dict) else None
+    if only_pending and not article_fix_pending(previous_fix):
+        return None
+    if str(job.get("status") or "").strip() not in {JOB_STATUS_FAILED, JOB_STATUS_BLOCKED, JOB_STATUS_PENDING}:
+        raise BejermanBlockedError("Sólo se corrige la partida de una operación pendiente, fallida o bloqueada.")
+    serial = (job.get("numero_serie") or "").strip()
+    target_article = _confirmed_article_code_for_job(job)
+
+    own_client = client is None
+    if own_client:
+        validate_bejerman_config()
+        client = BejermanSDKClient(
+            company_key=job.get("company_key") or DEFAULT_INGRESS_COMPANY_KEY,
+            actor_user_id=actor_user_id,
+        )
+    try:
+        records = partida_stock_locations(
+            serial, company_key=job.get("company_key"), actor_user_id=actor_user_id, client=client
+        )
+        plan = plan_partida_article_fix(
+            serial=serial,
+            target_article=target_article,
+            records=records,
+            previous_fix=previous_fix,
+            twins=_partida_twins(job, serial) if serial else (),
+        )
+        if plan["action"] == "refuse":
+            raise BejermanBlockedError(plan["reason"])
+        fix = {
+            "deposit": plan["deposit"],
+            "toArticle": plan["toArticle"],
+            "actorUserId": actor_user_id,
+            "at": timezone.now().isoformat(),
+            "stockBefore": records,
+        }
+        if plan["action"] == "finish":
+            # Quien la empezó y el stock de antes son los de la corrección original.
+            fix = {**fix, **previous_fix, "resumedAt": fix["at"], "resumedByUserId": actor_user_id}
+        if plan["action"] == "done":
+            if previous_fix:
+                _save_article_fix(job_id, {**previous_fix, "phase": "done", "checkedAt": fix["at"]})
+            return {**fix, "phase": "done", "alreadyCorrect": True}
+
+        deposit = plan["deposit"]
+        source_article = plan["fromArticle"]
+        partida = plan.get("partida") or serial
+        fix.update(
+            {
+                "fromArticle": source_article,
+                "fromDescription": plan.get("fromDescription") or fix.get("fromDescription") or "",
+            }
+        )
+        if plan["action"] == "fix":
+            ent_payload = [
+                _article_fix_item(job, partida=partida, article_code=target_article, deposit=deposit, entrada=True)
+            ]
+            fix.update({"phase": "ent_pending", "entComprobantes": ent_payload})
+            _save_article_fix(job_id, fix)
+            fix["ent"] = _send_stock_comprobantes(
+                client,
+                ent_payload,
+                phase="article_fix_ent",
+                job_id=job_id,
+                verify=lambda: _stock_present_in_deposit(client, deposit, partida, target_article),
+            )
+            if not _stock_present_in_deposit(client, deposit, partida, target_article):
+                raise BejermanTransientError(
+                    f"Bejerman aceptó el ENT pero todavía no muestra la partida {partida} como {target_article} "
+                    f"en {deposit}. Vuelva a intentar en un minuto: la corrección sigue desde donde quedó."
+                )
+            fix["phase"] = "ent_done"
+            _save_article_fix(job_id, fix)
+
+        sal_payload = [
+            _article_fix_item(job, partida=partida, article_code=source_article, deposit=deposit, entrada=False)
+        ]
+        fix["salComprobantes"] = sal_payload
+        fix["sal"] = _send_stock_comprobantes(
+            client,
+            sal_payload,
+            phase="article_fix_sal",
+            job_id=job_id,
+            verify=lambda: not _stock_present_in_deposit(client, deposit, partida, source_article),
+        )
+        if _stock_present_in_deposit(client, deposit, partida, source_article):
+            raise BejermanTransientError(
+                f"Bejerman aceptó la SAL pero la partida {partida} sigue figurando como {source_article} en "
+                f"{deposit}. Vuelva a intentar en un minuto: la corrección sigue desde donde quedó."
+            )
+        fix["phase"] = "done"
+        _save_article_fix(job_id, fix)
+    finally:
+        if own_client:
+            client.close()
+    logger.info(
+        "bejerman_partida_article_fixed",
+        extra={
+            "job_id": job_id,
+            "partida": partida,
+            "deposit": deposit,
+            "from": source_article,
+            "to": target_article,
+            "actor_user_id": actor_user_id,
+        },
+    )
+    return fix
 
 
 def _retry_next_attempt(attempts: int, error: str, max_attempts: int):
@@ -3519,6 +3756,14 @@ def _process_stock_transfer(job: dict[str, Any], client: BejermanSDKClient) -> s
     sync_type = (job.get("sync_type") or "").strip()
     request_payload = _dict_payload(job.get("request_payload"))
     response_payload = _dict_payload(job.get("response_payload"))
+    # «Corregir en Bejerman» a medias deja la partida con los dos artículos en el depósito:
+    # trasladar ahora se llevaría el correcto y dejaría el equivocado. El reintento del panel
+    # termina primero la corrección (`correct_job_partida_article`) y después traslada.
+    if article_fix_pending(request_payload.get("article_fix")):
+        raise BejermanBlockedError(
+            "La partida quedó con los dos artículos por una corrección de artículo a medias. "
+            "Reintente desde el panel: primero se termina la corrección y después se hace el traslado."
+        )
     # La misma pregunta que se hizo al encolar, revalidada acá: entre las dos cosas el equipo
     # pudo venderse, y un MG vendido ya no vuelve al parque de alquiler. Las dos mitades tienen
     # que decidir igual; si divergen, el stock termina en el depósito equivocado.

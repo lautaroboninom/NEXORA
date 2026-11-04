@@ -13,7 +13,9 @@ from service.bejerman_retry_advice import (
     advice_for_delivery_group,
     advice_for_ingreso_remito,
     advice_for_stock_job,
+    article_fix_pending,
     can_change_source,
+    plan_partida_article_fix,
     repeated_serials_by_ingreso,
     stock_diagnosis,
 )
@@ -275,6 +277,160 @@ class StockDiagnosisTests(SimpleTestCase):
             equipment_article="Y",
         )
         self.assertEqual(otro["verdict"], "other_article")
+
+    def test_otro_articulo_con_el_del_equipo_confirmado_ofrece_corregir_en_bejerman(self):
+        # OS 29901, 27/10/2026: el BPAP figuraba en STR como CPAP.
+        records = [{"deposito": "STR", "article_code": "1103011", "quantity": 1}]
+        result = stock_diagnosis(
+            serial="M006005598",
+            source_deposit="STR",
+            target_deposit="STC",
+            records=records,
+            equipment_article="1104018",
+            movable=True,
+            article_fixable=True,
+        )
+        self.assertEqual(result["verdict"], "other_article")
+        self.assertEqual([option["action"] for option in result["options"]], ["fix_article", "edit"])
+        fix = result["options"][0]
+        self.assertEqual((fix["deposit"], fix["fromArticle"], fix["toArticle"]), ("STR", "1103011", "1104018"))
+        sin_confirmar = stock_diagnosis(
+            serial="M006005598",
+            source_deposit="STR",
+            target_deposit="STC",
+            records=records,
+            equipment_article="1104018",
+        )
+        self.assertEqual([option["action"] for option in sin_confirmar["options"]], ["edit"])
+
+    def test_otro_articulo_en_dos_lugares_no_ofrece_corregir(self):
+        result = stock_diagnosis(
+            serial="S1",
+            source_deposit="STR",
+            target_deposit="STL",
+            records=[
+                {"deposito": "STR", "article_code": "X", "quantity": 1},
+                {"deposito": "STL", "article_code": "X", "quantity": 1},
+            ],
+            equipment_article="Y",
+            article_fixable=True,
+        )
+        self.assertEqual([option["action"] for option in result["options"]], ["edit"])
+
+
+class PartidaArticleFixPlanTests(SimpleTestCase):
+    def test_una_unidad_con_otro_articulo_se_corrige_en_su_deposito(self):
+        plan = plan_partida_article_fix(
+            serial="M006005598",
+            target_article="1104018",
+            records=[
+                {
+                    "deposito": "STR",
+                    "partida": "M006005598",
+                    "article_code": "1103011",
+                    "article_description": "CPAP RESPIRONICS SERIE M",
+                    "quantity": 1,
+                }
+            ],
+        )
+        self.assertEqual(plan["action"], "fix")
+        self.assertEqual((plan["deposit"], plan["fromArticle"], plan["toArticle"]), ("STR", "1103011", "1104018"))
+        self.assertEqual(plan["partida"], "M006005598")
+
+    def test_doble_ingreso_no_se_corrige_cambiando_el_articulo(self):
+        # MG 7992: el RIS lo entró como polígrafo en STR y el RD lo volvió a entrar bien en VAL.
+        plan = plan_partida_article_fix(
+            serial="H21BD502189",
+            target_article="1111001",
+            records=[
+                {"deposito": "STR", "article_code": "1110001", "quantity": 1},
+                {"deposito": "VAL", "article_code": "1111001", "quantity": 1},
+            ],
+        )
+        self.assertEqual(plan["action"], "refuse")
+        self.assertIn("unidad de más", plan["reason"])
+
+    def test_el_gemelo_con_la_misma_serie_frena_la_correccion(self):
+        plan = plan_partida_article_fix(
+            serial="22151772959",
+            target_article="1111008",
+            records=[{"deposito": "STR", "article_code": "1103020", "quantity": 1}],
+            twins=[{"label": "el equipo MG 1234 S-9", "article_code": "1103020"}],
+        )
+        self.assertEqual(plan["action"], "refuse")
+        self.assertIn("MG 1234", plan["reason"])
+
+    def test_la_misma_unidad_cargada_dos_veces_con_otro_modelo_frena_la_correccion(self):
+        # 27/10/2026: la partida M006005598 en STR era el CPAP de alquiler de la OS 29828
+        # («MOO6005598», mapeado al 1106004), no el BPAP de la OS 29901.
+        records = [{"deposito": "STR", "article_code": "1103011", "quantity": 1}]
+        for twin_article in ("1106004", ""):
+            plan = plan_partida_article_fix(
+                serial="M006005598",
+                target_article="1104018",
+                records=records,
+                twins=[{"label": "el equipo Serie M", "article_code": twin_article}],
+            )
+            self.assertEqual(plan["action"], "refuse")
+        mismo_modelo = plan_partida_article_fix(
+            serial="M006005598",
+            target_article="1104018",
+            records=records,
+            twins=[{"label": "el equipo Resmart Serie M", "article_code": "1104018"}],
+        )
+        self.assertEqual(mismo_modelo["action"], "fix")
+
+    def test_sin_articulo_confirmado_varios_lugares_o_mas_de_una_unidad(self):
+        una = [{"deposito": "STR", "article_code": "1115003", "quantity": 1}]
+        self.assertEqual(plan_partida_article_fix(serial="S", target_article="", records=una)["action"], "refuse")
+        self.assertEqual(plan_partida_article_fix(serial="", target_article="1115005", records=una)["action"], "refuse")
+        dos_lugares = una + [{"deposito": "STL", "article_code": "1115003", "quantity": 1}]
+        self.assertEqual(
+            plan_partida_article_fix(serial="S", target_article="1115005", records=dos_lugares)["action"], "refuse"
+        )
+        dos_unidades = [{"deposito": "STR", "article_code": "1115003", "quantity": 2}]
+        plan = plan_partida_article_fix(serial="S", target_article="1115005", records=dos_unidades)
+        self.assertEqual(plan["action"], "refuse")
+        self.assertIn("2 unidades", plan["reason"])
+        self.assertEqual(plan_partida_article_fix(serial="S", target_article="1115005", records=[])["action"], "refuse")
+
+    def test_ya_esta_con_el_articulo_correcto(self):
+        plan = plan_partida_article_fix(
+            serial="MZJ5S122160",
+            target_article="1115005",
+            records=[{"deposito": "STR", "article_code": "1115005", "quantity": 1}],
+        )
+        self.assertEqual(plan["action"], "done")
+
+    def test_una_correccion_a_medias_termina_con_la_sal(self):
+        previous = {"phase": "ent_done", "deposit": "STR", "fromArticle": "1115003", "toArticle": "1115005"}
+        self.assertTrue(article_fix_pending(previous))
+        self.assertFalse(article_fix_pending({**previous, "phase": "done"}))
+        ambos = [
+            {"deposito": "STR", "article_code": "1115005", "quantity": 1},
+            {"deposito": "STR", "article_code": "1115003", "quantity": 1},
+        ]
+        plan = plan_partida_article_fix(
+            serial="MZJ5S122160", target_article="1115005", records=ambos, previous_fix=previous
+        )
+        self.assertEqual((plan["action"], plan["fromArticle"]), ("finish", "1115003"))
+        # Sin el registro de la corrección, los dos artículos a la vez son una unidad de más.
+        sin_registro = plan_partida_article_fix(serial="MZJ5S122160", target_article="1115005", records=ambos)
+        self.assertEqual(sin_registro["action"], "refuse")
+        # El ENT no llegó a entrar: se vuelve a hacer entera.
+        solo_el_viejo = plan_partida_article_fix(
+            serial="MZJ5S122160", target_article="1115005", records=ambos[1:], previous_fix=previous
+        )
+        self.assertEqual(solo_el_viejo["action"], "fix")
+
+    def test_la_correccion_a_medias_tiene_su_consejo(self):
+        advice = advice_for_stock_job(
+            _job(
+                "La partida quedó con los dos artículos por una corrección de artículo a medias. "
+                "Reintente desde el panel: primero se termina la corrección y después se hace el traslado."
+            )
+        )
+        self.assertEqual((advice["action"], advice["retry"]), ("retry", RETRY_RECOMMENDED))
 
 
 class CanChangeSourceTests(SimpleTestCase):

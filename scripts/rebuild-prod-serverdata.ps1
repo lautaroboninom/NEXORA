@@ -606,6 +606,20 @@ try {
     }
   }
 
+  # El rebuild construye lo que haya en disco, así que la rama del repositorio decide
+  # qué va a producción. El 16/10/2026 el repositorio quedó en otra rama y se deployó
+  # el código de agosto. Se lee .git\HEAD porque en el servidor no hace falta git.
+  $gitHeadPath = Join-Path $WindowsRepo ".git\HEAD"
+  if (-not (Test-Path -LiteralPath $gitHeadPath -PathType Leaf)) {
+    throw "No se encontró $($gitHeadPath): no se puede comprobar la rama del repositorio."
+  }
+  $gitHead = ([System.IO.File]::ReadAllText($gitHeadPath)).Trim()
+  if ($gitHead -ne "ref: refs/heads/main") {
+    $currentBranch = $gitHead -replace '^ref: refs/heads/', ''
+    throw "Producción se construye sólo desde la rama main y el repositorio está en '$currentBranch'. Pasar el repositorio a main y repetir el rebuild."
+  }
+  Write-Ok "Repositorio en la rama main."
+
   $createdNew = $false
   $script:Mutex = New-Object System.Threading.Mutex($true, $MutexName, [ref]$createdNew)
   if (-not $createdNew) {

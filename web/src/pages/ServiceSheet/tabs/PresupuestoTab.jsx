@@ -3,6 +3,7 @@ import TechnicalCatalogAdmin from "../../../components/TechnicalCatalogAdmin";
 import { useEffect, useRef, useState } from "react";
 import { getQuotePdfInfo, resolveApiUrl } from "../../../lib/api";
 import RejectedBudgetChargeModal from "../../../components/RejectedBudgetChargeModal";
+import AnularPresupuestoModal from "../../../components/AnularPresupuestoModal";
 import { formatDateTime as formatDateTimeHelper, isMgOwned } from "../../../lib/ui-helpers";
 import {
   getQuote,
@@ -24,6 +25,9 @@ const DEFAULT_FORMA_PAGO = "30 F.F.";
 const DEFAULT_PLAZO_ENTREGA_TXT = "< 5 D\u00cdAS H\u00c1BILES";
 const DEFAULT_GARANTIA_TXT = "90 D\u00cdAS";
 const DEFAULT_MANT_OFERTA_TXT = "7 D\u00cdAS";
+
+// Estados con el trabajo terminado: al aprobar el presupuesto ya se puede liberar.
+const RELEASE_AFTER_APPROVAL_STATES = new Set(["reparado", "controlado_sin_defecto"]);
 
 function normalizeQuoteEstado(estado) {
   const value = String(estado || "").trim();
@@ -68,10 +72,38 @@ function quoteStatusLabel(estado, tituloDocCap) {
 }
 
 function quoteDateLabel(version) {
-  if (version?.fecha_rechazado) return `Rechazada: ${formatDateTimeHelper(version.fecha_rechazado)}`;
-  if (version?.fecha_aprobado) return `Aprobada: ${formatDateTimeHelper(version.fecha_aprobado)}`;
-  if (version?.fecha_emitido) return `Emitida: ${formatDateTimeHelper(version.fecha_emitido)}`;
+  const anulada = version?.fecha_anulado ? ` · Anulada: ${formatDateTimeHelper(version.fecha_anulado)}` : "";
+  if (version?.fecha_rechazado) return `Rechazada: ${formatDateTimeHelper(version.fecha_rechazado)}${anulada}`;
+  if (version?.fecha_aprobado) return `Aprobada: ${formatDateTimeHelper(version.fecha_aprobado)}${anulada}`;
+  if (version?.fecha_emitido) return `Emitida: ${formatDateTimeHelper(version.fecha_emitido)}${anulada}`;
   return "Sin emitir";
+}
+
+// Lo que pasó con el aviso a Cobranzas al anular una versión aprobada.
+function avisoCobranzasMessage(aviso) {
+  if (!aviso) return null;
+  if (aviso.notified) {
+    return {
+      tone: "ok",
+      text: "Se anuló la versión aprobada y se avisó a Cobranzas (mail y campana) para que no la facture o emita la nota de crédito.",
+    };
+  }
+  if (aviso.skipped === "sin_facturacion") {
+    return {
+      tone: "ok",
+      text: "Se anuló la versión aprobada. No hizo falta avisar a Cobranzas: la OS todavía no estaba para facturar.",
+    };
+  }
+  if (aviso.skipped === "sin_destinatarios") {
+    return {
+      tone: "warning",
+      text: "Se anuló la versión aprobada, pero nadie de Cobranzas tiene activo el aviso: avisales a mano para que no la facturen o emitan la nota de crédito.",
+    };
+  }
+  return {
+    tone: "warning",
+    text: "Se anuló la versión aprobada, pero no se pudo avisar a Cobranzas: avisales a mano para que no la facturen o emitan la nota de crédito.",
+  };
 }
 
 export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeCosts, money, isCotizacion, refreshIngreso, setErr, onOpenReleaseModal }) {
@@ -100,12 +132,15 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   const [emitiendo, setEmitiendo] = useState(false);
   const [aprobando, setAprobando] = useState(false);
   const [anulando, setAnulando] = useState(false);
+  const [anularModalOpen, setAnularModalOpen] = useState(false);
+  const [anularModalError, setAnularModalError] = useState("");
   const [rechazando, setRechazando] = useState(false);
   const [rejectModalOpen, setRejectModalOpen] = useState(false);
   const [rejectModalError, setRejectModalError] = useState("");
   const [creandoVersion, setCreandoVersion] = useState(false);
   const [selectedQuoteId, setSelectedQuoteId] = useState(null);
   const [quoteNotice, setQuoteNotice] = useState("");
+  const [quoteWarning, setQuoteWarning] = useState("");
 
   const [nuevoRep, setNuevoRep] = useState({ repuesto_id: "", repuesto_codigo: "", descripcion: "", qty: "1", costo_u_neto: "", multiplicador: null, precio_u: "" });
   const [manoObraStr, setManoObraStr] = useState("");
@@ -623,17 +658,23 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     }
   }
 
-  async function anularPresupuesto() {
-    if (!confirm(`Anular la ${tituloDoc} actual? Aplica también si está aprobada. La versión anulada queda en el historial y se crea una versión nueva, copiada de ella, para editar y reemitir.`)) return;
+  async function confirmarAnulacion(payload) {
     try {
       setAnulando(true);
+      setAnularModalError("");
       setQErr("");
-      const r = await postQuoteAnular(id);
+      setQuoteNotice("");
+      setQuoteWarning("");
+      const r = await postQuoteAnular(id, payload);
       setSelectedQuoteId(null);
       setQuote(r);
+      setAnularModalOpen(false);
+      const aviso = avisoCobranzasMessage(r?.aviso_cobranzas);
+      if (aviso?.tone === "warning") setQuoteWarning(aviso.text);
+      else if (aviso) setQuoteNotice(aviso.text);
       if (typeof refreshIngreso === "function") await refreshIngreso();
     } catch (e) {
-      setQErr(e?.message || `No se pudo anular la ${tituloDoc}`);
+      setAnularModalError(e?.message || `No se pudo anular la ${tituloDoc}`);
     } finally {
       setAnulando(false);
     }
@@ -675,11 +716,12 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     try {
       setAprobando(true);
       setQErr("");
+      setQuoteWarning("");
       const r = await postQuoteAprobar(id);
       setSelectedQuoteId(null);
       setQuote(r);
       if (typeof refreshIngreso === "function") await refreshIngreso();
-      if ((data?.estado || "").toLowerCase() === "reparado") {
+      if (RELEASE_AFTER_APPROVAL_STATES.has((data?.estado || "").toLowerCase())) {
         onOpenReleaseModal?.({ ...data, presupuesto_estado: "aprobado" });
       }
     } catch (e) {
@@ -693,6 +735,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     try {
       setQErr("");
       setQuoteNotice("");
+      setQuoteWarning("");
       setEmitiendo(true);
       const r = await postQuoteNoAplica(id);
       setSelectedQuoteId(null);
@@ -824,6 +867,12 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
         </div>
       )}
 
+      {quoteWarning && (
+        <div className="bg-amber-50 border border-amber-300 text-amber-900 p-2 rounded mb-3 text-sm" role="alert">
+          {quoteWarning}
+        </div>
+      )}
+
       <div className="flex flex-wrap gap-3 items-end mb-4">
         <label className="block">
           <div className="text-sm text-gray-600">Autorizado por</div>
@@ -874,7 +923,15 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
           </button>
         )}
         {canManagePresupuesto && quote?.is_current && ["presupuestado", "aprobado"].includes(quoteEstado) && (
-          <button className="bg-red-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={anularPresupuesto} disabled={anulando} type="button">
+          <button
+            className="bg-red-600 text-white px-3 py-2 rounded disabled:opacity-60"
+            onClick={() => {
+              setAnularModalError("");
+              setAnularModalOpen(true);
+            }}
+            disabled={anulando}
+            type="button"
+          >
             {anulando ? "Anulando..." : `Anular ${tituloDoc}`}
           </button>
         )}
@@ -929,6 +986,9 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                     {version.rechazo_comentario ? (
                       <div className="text-xs text-amber-700 mt-2 whitespace-pre-wrap">{version.rechazo_comentario}</div>
                     ) : null}
+                    {version.anulacion_motivo ? (
+                      <div className="text-xs text-red-700 mt-2 whitespace-pre-wrap">{`Anulada: ${version.anulacion_motivo}`}</div>
+                    ) : null}
                   </button>
                 );
               })}
@@ -943,6 +1003,16 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
           {quote.estado === "rechazado" && quote.rechazo_comentario && (
             <div className="mb-3 text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded p-2 whitespace-pre-wrap">
               <span className="font-medium">Motivo del rechazo:</span> {quote.rechazo_comentario}
+            </div>
+          )}
+          {quote.estado === "anulado" && quote.anulacion_motivo && (
+            <div className="mb-3 text-sm text-red-900 bg-red-50 border border-red-200 rounded p-2 whitespace-pre-wrap">
+              <span className="font-medium">Motivo de la anulación:</span> {quote.anulacion_motivo}
+              {quote.anulado_por_nombre || quote.fecha_anulado ? (
+                <div className="text-xs text-red-700 mt-1">
+                  {[quote.anulado_por_nombre, quote.fecha_anulado ? formatDateTimeHelper(quote.fecha_anulado) : ""].filter(Boolean).join(" - ")}
+                </div>
+              ) : null}
             </div>
           )}
 
@@ -1257,6 +1327,21 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
           setRejectModalError("");
         }}
         onConfirm={confirmarRechazoPresupuesto}
+      />
+      <AnularPresupuestoModal
+        open={anularModalOpen}
+        tituloDoc={tituloDoc}
+        aprobado={isAprobado}
+        versionNum={quote?.version_num}
+        total={quote ? money(quote.total || 0) : ""}
+        saving={anulando}
+        error={anularModalError}
+        onClose={() => {
+          if (anulando) return;
+          setAnularModalOpen(false);
+          setAnularModalError("");
+        }}
+        onConfirm={confirmarAnulacion}
       />
     </div>
   );

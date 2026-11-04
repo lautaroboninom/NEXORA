@@ -9,8 +9,6 @@ from django.core.validators import validate_email
 from django.db import connection, transaction
 from django.utils import timezone
 
-from .permission_catalog import ROLE_DEFAULTS
-
 try:
     from pywebpush import WebPushException, webpush
 except Exception:  # pragma: no cover - dependencia opcional hasta instalar requirements
@@ -116,6 +114,17 @@ NOTIFICATION_CATALOG = [
         "channels": ("email",),
     },
     {
+        "key": "presupuesto_aprobado_anulado",
+        "label": "Presupuesto aprobado anulado",
+        "description": "Se anuló un presupuesto aprobado que ya podía estar facturado: no facturarlo o emitir la nota de crédito.",
+        "group": "Cobranzas",
+        "default_roles": ["cobranzas"],
+        "allowed_roles": BILLING_NOTIFICATION_ROLES,
+        # Campana y correo: corrige algo que Cobranzas pudo haber facturado y no
+        # puede depender de que alguien lea el mail a tiempo.
+        "channels": ("bell", "email"),
+    },
+    {
         "key": "solicitud_asignacion",
         "label": "Solicitud de asignación",
         "description": "Un técnico solicita que se le asigne un ingreso.",
@@ -126,11 +135,11 @@ NOTIFICATION_CATALOG = [
     {
         "key": "solicitud_catalogo_tecnico",
         "label": "Solicitud de alta técnica",
-        "description": "Trabajo o repuesto solicitado por un técnico, para revisar en administración.",
+        "description": "Trabajo o repuesto solicitado por un técnico, para que lo revise quien presupuesta.",
         "group": "Presupuestos",
-        # La audiencia se limita por permiso efectivo en technical_catalog_notifications.
-        "default_roles": tuple(ROLE_DEFAULTS),
-        "allowed_roles": tuple(ROLE_DEFAULTS),
+        # La audiencia se limita además por permiso efectivo en technical_catalog_notifications.
+        "default_roles": ["jefe", "jefe_suplente"],
+        "allowed_roles": MANAGEMENT_NOTIFICATION_ROLES,
         "channels": ("bell",),
     },
     {
@@ -138,8 +147,9 @@ NOTIFICATION_CATALOG = [
         "label": "Respuesta a solicitud de alta técnica",
         "description": "Aprobación o rechazo de un trabajo o repuesto que solicitaste.",
         "group": "Presupuestos",
-        "default_roles": tuple(ROLE_DEFAULTS),
-        "allowed_roles": tuple(ROLE_DEFAULTS),
+        # Responde a quien pidió el alta: el técnico asignado o quien presupuesta.
+        "default_roles": [*TECHNICAL_NOTIFICATION_ROLES, "admin", "supervisor", "ventas"],
+        "allowed_roles": (*TECHNICAL_NOTIFICATION_ROLES, "admin", "supervisor", "ventas"),
         "channels": ("bell",),
     },
     {

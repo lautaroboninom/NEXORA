@@ -283,8 +283,9 @@ def quote_pdf_filename(title: str) -> str:
 
 
 def quote_document_filename(pdf: bytes, fallback: str) -> str:
-    # El título del PDF emitido es inmutable aunque luego cambie el cliente.
-    # Leerlo permite corregir la descarga sin regenerar el documento histórico.
+    # Usar el título del archivo que se está sirviendo: el de un PDF emitido no
+    # cambia aunque luego cambie el cliente. Leer sus metadatos permite elegir el
+    # nombre de descarga sin modificar sus bytes ni regenerar el documento.
     try:
         import fitz
         with fitz.open(stream=pdf, filetype='pdf') as document:

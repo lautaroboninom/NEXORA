@@ -14,7 +14,8 @@ SEED_NAME = 'technical_pricing_20261016_v1'
 
 class TechnicalPricingSeedTests(TestCase):
     def setUp(self):
-        self.assertEqual(connection.settings_dict['NAME'],'test_nexora_technical_dev')
+        if connection.settings_dict['NAME']!='test_nexora_technical_dev':
+            self.skipTest('Requiere la base de pruebas aislada test_nexora_technical_dev.')
         exec_void('DELETE FROM technical_data_seeds WHERE nombre=%s',[SEED_NAME])
         exec_void('DELETE FROM technical_labor_rates')
         for name,_ in FIXED_PRICES:

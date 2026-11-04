@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Search, SlidersHorizontal, X } from "lucide-react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import Tabs from "../components/Tabs";
+import InstitucionesPanel from "../components/InstitucionesPanel.jsx";
 import {
   getVariantesPorModelo,
   getDevices,
@@ -24,14 +25,6 @@ import {
   getPreventivosAgenda,
   getPreventivosClientes,
   getRepuestosCatalogo,
-  postCustomerPreventivoPlan,
-  patchCustomerPreventivoPlan,
-  getCustomerPreventivoRevisiones,
-  postCustomerPreventivoRevision,
-  getPreventivoRevision,
-  postPreventivoRevisionItem,
-  patchPreventivoRevisionItem,
-  postPreventivoRevisionCerrar,
   getClientes,
   postCliente,
   postDeviceMgVenta,
@@ -120,14 +113,6 @@ const PREVENTIVE_SORT_OPTIONS = [
   { value: "ultima", label: "Última revisión" },
   { value: "proxima", label: "Próxima revisión" },
   { value: "estado", label: "Estado" },
-];
-
-const REVISION_SORT_OPTIONS = [
-  { value: "id", label: "ID" },
-  { value: "estado", label: "Estado" },
-  { value: "programada", label: "Fecha programada" },
-  { value: "realizada", label: "Fecha realizada" },
-  { value: "items", label: "Cantidad de ítems" },
 ];
 
 function todayISO() {
@@ -1704,59 +1689,6 @@ function DeviceRepuestosRevisionModal({
   );
 }
 
-function AddInstitutionModal({ onClose, onSubmit, saving = false, error = "" }) {
-  const [form, setForm] = useState({
-    razon_social: "",
-    cod_empresa: "",
-    telefono: "",
-    telefono_2: "",
-    email: "",
-  });
-
-  const update = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
-
-  return (
-    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50">
-      <div className="bg-white rounded shadow-lg w-full max-w-xl p-4">
-        <div className="text-lg font-semibold mb-2">Agregar institución</div>
-        {error && <div className="bg-red-100 border border-red-300 text-red-800 rounded p-2 mb-3">{error}</div>}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <label className="block md:col-span-2">
-            <div className="text-sm text-gray-700 mb-1">Razón social *</div>
-            <input className="border rounded p-2 w-full" value={form.razon_social} onChange={(e) => update("razon_social", e.target.value)} />
-          </label>
-          <label className="block">
-            <div className="text-sm text-gray-700 mb-1">Código de empresa *</div>
-            <input className="border rounded p-2 w-full" value={form.cod_empresa} onChange={(e) => update("cod_empresa", e.target.value)} />
-          </label>
-          <label className="block">
-            <div className="text-sm text-gray-700 mb-1">Teléfono</div>
-            <input className="border rounded p-2 w-full" value={form.telefono} onChange={(e) => update("telefono", e.target.value)} />
-          </label>
-          <label className="block">
-            <div className="text-sm text-gray-700 mb-1">Teléfono 2</div>
-            <input className="border rounded p-2 w-full" value={form.telefono_2} onChange={(e) => update("telefono_2", e.target.value)} />
-          </label>
-          <label className="block">
-            <div className="text-sm text-gray-700 mb-1">Email</div>
-            <input className="border rounded p-2 w-full" value={form.email} onChange={(e) => update("email", e.target.value)} />
-          </label>
-        </div>
-        <div className="flex justify-end gap-2 mt-4">
-          <button className="px-3 py-1.5 rounded border" onClick={onClose} disabled={saving}>Cancelar</button>
-          <button
-            className="px-3 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-            onClick={() => onSubmit(form)}
-            disabled={saving}
-          >
-            Crear institución
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function AddPreventivoEquipoModal({ onClose, onSelect, onCreateManaged }) {
   const [search, setSearch] = useState("");
   const [rows, setRows] = useState([]);
@@ -2233,7 +2165,6 @@ export default function Equipos() {
   const canCreateDevices =
     canManageDevices || can(user, PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_CREATE);
   const canPlanEdit = canManageDevices;
-  const canRevisionMutate = canManageDevices;
   const canBajaAlta = can(user, PERMISSION_CODES.ACTION_INGRESO_BAJA_ALTA);
   // El backend rechaza la solicitud si el usuario ya puede dar la baja directa.
   const canRequestBaja = !canBajaAlta && canRequestDeviceBaja(user);
@@ -2241,8 +2172,16 @@ export default function Equipos() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const tabParam = (searchParams.get("tab") || "equipos").toLowerCase();
-  const initialTab = tabParam === "mantenimientos-preventivos" ? "preventivos" : tabParam;
-  const [activeTab, setActiveTab] = useState(TAB_ITEMS.some((t) => t.value === initialTab) ? initialTab : "equipos");
+  const normalizedTab = tabParam === "mantenimientos-preventivos" ? "preventivos" : tabParam;
+  const activeTab = TAB_ITEMS.some((tab) => tab.value === normalizedTab) ? normalizedTab : "equipos";
+  const setActiveTab = (tab, updates = {}) => {
+    setSearchParams((previous) => {
+      const next = new URLSearchParams(previous);
+      next.set("tab", tab);
+      Object.entries(updates).forEach(([key, value]) => next.set(key, String(value)));
+      return next;
+    });
+  };
 
   const updateSearchParam = (key, value) => {
     setSearchParams((prev) => {
@@ -2252,11 +2191,6 @@ export default function Equipos() {
       return next;
     }, { replace: true });
   };
-
-  useEffect(() => {
-    updateSearchParam("tab", activeTab);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab]);
 
   const highlightId = searchParams.get("device_id");
 
@@ -2329,30 +2263,13 @@ export default function Equipos() {
   const [institucionesLoading, setInstitucionesLoading] = useState(false);
   const [institucionesErr, setInstitucionesErr] = useState("");
   const [instituciones, setInstituciones] = useState([]);
-  const [selectedInstitucionId, setSelectedInstitucionId] = useState(searchParams.get("institucion_id") || "");
-  const [instRevisionesLoading, setInstRevisionesLoading] = useState(false);
-  const [instRevisionesErr, setInstRevisionesErr] = useState("");
-  const [instRevisiones, setInstRevisiones] = useState([]);
-  const [instRevisionSort, setInstRevisionSort] = useState("");
-  const [instPlan, setInstPlan] = useState(null);
-
-  const [addInstitutionOpen, setAddInstitutionOpen] = useState(false);
-  const [addInstitutionSaving, setAddInstitutionSaving] = useState(false);
-  const [addInstitutionErr, setAddInstitutionErr] = useState("");
+  const [institucionesLoaded, setInstitucionesLoaded] = useState(false);
+  const institucionesRequestRef = useRef(0);
   const [addPreventivoEquipoOpen, setAddPreventivoEquipoOpen] = useState(false);
   const [addManagedDeviceOpen, setAddManagedDeviceOpen] = useState(false);
   const [addManagedDeviceSaving, setAddManagedDeviceSaving] = useState(false);
   const [addManagedDeviceErr, setAddManagedDeviceErr] = useState("");
   const [addManagedDeviceContext, setAddManagedDeviceContext] = useState("general");
-
-  const [revisionOpenId, setRevisionOpenId] = useState(null);
-  const [revisionLoading, setRevisionLoading] = useState(false);
-  const [revisionErr, setRevisionErr] = useState("");
-  const [revisionData, setRevisionData] = useState(null);
-  const [savingItemId, setSavingItemId] = useState(null);
-  const [newItemName, setNewItemName] = useState("");
-  const [closeRevisionForm, setCloseRevisionForm] = useState({ fecha_realizada: todayISO(), resumen: "" });
-  const [closingRevision, setClosingRevision] = useState(false);
 
   const pageSize = 100;
   const autoEditDeviceIdRef = useRef("");
@@ -2366,7 +2283,6 @@ export default function Equipos() {
     const autoEditKey = `${explicitEditId ? "edit" : "service"}:${nextEditId}`;
     if (autoEditDeviceIdRef.current === autoEditKey) return;
     autoEditDeviceIdRef.current = autoEditKey;
-    setActiveTab("equipos");
     if (canEdit) setEditDeviceId(nextEditId);
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
@@ -2418,22 +2334,11 @@ export default function Equipos() {
     };
   }, [activeTab]);
 
-  const selectedInstitucion = useMemo(
-    () => instituciones.find((it) => String(it.customer_id) === String(selectedInstitucionId)) || null,
-    [instituciones, selectedInstitucionId]
-  );
-
-  const mergedInstPlan = selectedInstitucion?.plan || instPlan || null;
-
   const sortedInstituciones = useMemo(
     () => [...instituciones].sort((a, b) => String(a?.razon_social || "").localeCompare(String(b?.razon_social || ""))),
     [instituciones]
   );
 
-  const institucionesConPreventivo = useMemo(
-    () => sortedInstituciones.filter((it) => Boolean(it?.preventivo_plan_id || it?.plan?.id)),
-    [sortedInstituciones]
-  );
   const displayAgendaItems = useMemo(
     () => sortRows(agendaItems, agendaSort, {
       cliente: { accessor: (item) => item.customer_nombre },
@@ -2445,17 +2350,6 @@ export default function Equipos() {
     }),
     [agendaItems, agendaSort],
   );
-  const displayInstRevisiones = useMemo(
-    () => sortRows(instRevisiones, instRevisionSort, {
-      id: { accessor: (item) => item.id, type: "number" },
-      estado: { accessor: (item) => item.estado },
-      programada: { accessor: (item) => item.fecha_programada, type: "date" },
-      realizada: { accessor: (item) => item.fecha_realizada, type: "date" },
-      items: { accessor: (item) => item.total_items, type: "number" },
-    }),
-    [instRevisiones, instRevisionSort],
-  );
-
   const activeFiltersCount = useMemo(() => activeDeviceFilterCount(deviceFilters), [deviceFilters]);
   const hasDeviceSearch = Boolean((qDebounced || "").trim());
   const hasDeviceFilters = activeFiltersCount > 0 || hasDeviceSearch;
@@ -2810,80 +2704,25 @@ export default function Equipos() {
   };
 
   async function loadInstituciones() {
+    const requestId = ++institucionesRequestRef.current;
     try {
       setInstitucionesLoading(true);
       setInstitucionesErr("");
       const res = await getPreventivosClientes();
-      setInstituciones(res?.items || []);
+      if (requestId !== institucionesRequestRef.current) return null;
+      const items = res?.items || [];
+      setInstituciones(items);
+      setInstitucionesLoaded(true);
+      return items;
     } catch (e) {
-      setInstitucionesErr(e?.message || "No se pudieron cargar las instituciones.");
-      setInstituciones([]);
+      if (requestId === institucionesRequestRef.current) setInstitucionesErr(e?.message || "No se pudieron cargar las instituciones.");
+      return null;
     } finally {
-      setInstitucionesLoading(false);
+      if (requestId === institucionesRequestRef.current) setInstitucionesLoading(false);
     }
   }
 
-  async function loadInstitucionRevisiones(customerId) {
-    if (!customerId) {
-      setInstPlan(null);
-      setInstRevisiones([]);
-      return;
-    }
-    try {
-      setInstRevisionesLoading(true);
-      setInstRevisionesErr("");
-      const res = await getCustomerPreventivoRevisiones(customerId);
-      setInstPlan(res?.plan || null);
-      setInstRevisiones(res?.items || []);
-    } catch (e) {
-      setInstRevisionesErr(e?.message || "No se pudo cargar el historial de revisiones.");
-      setInstPlan(null);
-      setInstRevisiones([]);
-    } finally {
-      setInstRevisionesLoading(false);
-    }
-  }
-
-  async function openRevision(revisionId) {
-    if (!revisionId) return;
-    try {
-      setRevisionOpenId(revisionId);
-      setRevisionLoading(true);
-      setRevisionErr("");
-      const res = await getPreventivoRevision(revisionId);
-      setRevisionData({ revision: res?.revision || null, items: res?.items || [] });
-      setCloseRevisionForm({
-        fecha_realizada: res?.revision?.fecha_realizada || todayISO(),
-        resumen: res?.revision?.resumen || "",
-      });
-    } catch (e) {
-      setRevisionErr(e?.message || "No se pudo cargar la revisión.");
-      setRevisionData(null);
-    } finally {
-      setRevisionLoading(false);
-    }
-  }
-
-  async function startOrContinueInstitutionRevision(customerId) {
-    if (!customerId) return;
-    try {
-      const current = instituciones.find((it) => String(it.customer_id) === String(customerId));
-      const draftFromList = current?.borrador_revision_id;
-      const draftFromHistory = (instRevisiones || []).find((it) => it.estado === "borrador")?.id;
-      const draftId = draftFromList || draftFromHistory;
-      if (draftId) {
-        await openRevision(draftId);
-        return;
-      }
-      const res = await postCustomerPreventivoRevision(customerId, {});
-      const revId = res?.revision?.id;
-      await loadInstituciones();
-      await loadInstitucionRevisiones(customerId);
-      if (revId) await openRevision(revId);
-    } catch (e) {
-      setInstRevisionesErr(e?.message || "No se pudo iniciar la revisión institucional.");
-    }
-  }
+  useEffect(() => () => { institucionesRequestRef.current++; }, []);
 
   const sentinelRef = useRef(null);
   useEffect(() => {
@@ -2926,23 +2765,6 @@ export default function Equipos() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [addManagedDeviceOpen, sortedInstituciones.length, institucionesLoading]);
 
-  useEffect(() => {
-    updateSearchParam("institucion_id", selectedInstitucionId || "");
-    if (!selectedInstitucionId) {
-      setInstPlan(null);
-      setInstRevisiones([]);
-      return;
-    }
-    if (activeTab === "instituciones") loadInstitucionRevisiones(selectedInstitucionId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedInstitucionId, activeTab]);
-
-  useEffect(() => {
-    if (activeTab !== "instituciones" || !selectedInstitucionId) return;
-    const exists = institucionesConPreventivo.some((it) => String(it.customer_id) === String(selectedInstitucionId));
-    if (!exists) setSelectedInstitucionId("");
-  }, [activeTab, institucionesConPreventivo, selectedInstitucionId]);
-
   const openDevicePlanModal = (row) => {
     setPlanErr("");
     setPlanModalCtx({
@@ -2964,33 +2786,14 @@ export default function Equipos() {
     });
   };
 
-  const openCustomerPlanModal = (inst) => {
-    setPlanErr("");
-    const plan = inst?.plan || null;
-    setPlanModalCtx({
-      scope: "customer",
-      id: inst?.customer_id,
-      title: `Plan institucional - ${inst?.razon_social || "Institución"}`,
-      isEdit: !!plan?.id,
-      initialPlan: plan,
-    });
-  };
-
   const savePlan = async (payload) => {
     if (!planModalCtx) return;
     try {
       setPlanSaving(true);
       setPlanErr("");
-      if (planModalCtx.scope === "device") {
-        if (planModalCtx.isEdit) await patchDevicePreventivoPlan(planModalCtx.id, payload);
-        else await postDevicePreventivoPlan(planModalCtx.id, payload);
-        setReloadDevicesKey(Date.now());
-      } else {
-        if (planModalCtx.isEdit) await patchCustomerPreventivoPlan(planModalCtx.id, payload);
-        else await postCustomerPreventivoPlan(planModalCtx.id, payload);
-        await loadInstituciones();
-        if (selectedInstitucionId) await loadInstitucionRevisiones(selectedInstitucionId);
-      }
+      if (planModalCtx.isEdit) await patchDevicePreventivoPlan(planModalCtx.id, payload);
+      else await postDevicePreventivoPlan(planModalCtx.id, payload);
+      setReloadDevicesKey(Date.now());
       setPlanModalCtx(null);
       if (activeTab === "preventivos") loadAgenda();
     } catch (e) {
@@ -3094,8 +2897,7 @@ export default function Equipos() {
       if (created?.id && addManagedDeviceContext === "preventivos") {
         openDevicePlanModal(created);
       } else if (created?.id) {
-        updateSearchParam("device_id", created.id);
-        setActiveTab("equipos");
+        setActiveTab("equipos", { device_id: created.id });
       }
       setAddManagedDeviceContext("general");
     } catch (e) {
@@ -3128,14 +2930,11 @@ export default function Equipos() {
     }
   };
 
-  const selectedInstState = selectedInstitucion?.preventivo_estado || mergedInstPlan?.preventivo_estado || "sin_plan";
-  const selectedInstDraftId = selectedInstitucion?.borrador_revision_id || (instRevisiones || []).find((r) => r.estado === "borrador")?.id;
-
   return (
     <div className="card">
       <div className="flex items-center justify-between mb-3">
         <div>
-          <div className="h1">Equipos</div>
+          <h1 className="h1">Equipos</h1>
           <p className="text-sm text-gray-600">
             Gestión de equipos, mantenimientos preventivos e instituciones.
           </p>
@@ -3773,322 +3572,16 @@ export default function Equipos() {
         </>
       )}
 
-      {activeTab === "instituciones" && (
-        <>
-          {institucionesErr && <div className="bg-red-100 border border-red-300 text-red-800 p-2 rounded mb-3">{institucionesErr}</div>}
-          <div className="flex flex-wrap items-center gap-2 mb-3">
-            <span className="text-sm">Institución:</span>
-            <select className="border rounded p-2 min-w-72" value={selectedInstitucionId} onChange={(e) => setSelectedInstitucionId(e.target.value)}>
-              <option value="">Seleccione una institución</option>
-              {institucionesConPreventivo.map((inst) => (
-                <option key={inst.customer_id} value={inst.customer_id}>
-                  {customerOptionLabel(inst)}
-                </option>
-              ))}
-            </select>
-            {canPlanEdit && (
-              <button className="btn" onClick={() => { setAddInstitutionErr(""); setAddInstitutionOpen(true); }}>
-                Agregar institución
-              </button>
-            )}
-          </div>
-
-          {!selectedInstitucionId ? (
-            <div className="text-sm text-gray-500">Seleccione una institución para ver su plan y revisiones.</div>
-          ) : (
-            <>
-              {selectedInstState === "vencido" || selectedInstState === "proximo" || selectedInstDraftId ? (
-                <div className="border rounded p-3 mb-3 bg-amber-50 border-amber-200 flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-sm text-amber-900">
-                    {selectedInstDraftId
-                      ? "Hay una revisión institucional en borrador pendiente de cierre."
-                      : "Esta institución requiere actualización de revisión preventiva."}
-                  </div>
-                  {canRevisionMutate && (
-                    <button
-                      className="px-3 py-1.5 rounded bg-amber-600 text-white hover:bg-amber-700"
-                      onClick={() => {
-                        if (selectedInstDraftId) openRevision(selectedInstDraftId);
-                        else startOrContinueInstitutionRevision(selectedInstitucionId);
-                      }}
-                    >
-                      {selectedInstDraftId ? "Continuar revisión pendiente" : "Actualizar revisión ahora"}
-                    </button>
-                  )}
-                </div>
-              ) : null}
-
-              <div className="border rounded p-3 mb-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                  <div className="font-medium">Plan preventivo institucional</div>
-                  <div className="flex items-center gap-2">
-                    {canPlanEdit && (
-                      <button className="px-2 py-1 rounded border text-xs hover:bg-gray-50" onClick={() => openCustomerPlanModal(selectedInstitucion)}>
-                        {mergedInstPlan ? "Editar plan" : "Crear plan"}
-                      </button>
-                    )}
-                    {canRevisionMutate && mergedInstPlan && (
-                      <>
-                        <button className="px-2 py-1 rounded border text-xs hover:bg-gray-50" onClick={() => startOrContinueInstitutionRevision(selectedInstitucionId)}>
-                          Nueva revisión
-                        </button>
-                        <button className="px-2 py-1 rounded border text-xs hover:bg-gray-50" onClick={() => startOrContinueInstitutionRevision(selectedInstitucionId)}>
-                          Actualizar revisión ahora
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-                {!mergedInstPlan ? (
-                  <div className="text-sm text-gray-500">Sin plan activo.</div>
-                ) : (
-                  <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-sm">
-                    <div><div className="text-xs text-gray-500">Periodicidad</div><div>{mergedInstPlan.periodicidad_valor} {mergedInstPlan.periodicidad_unidad}</div></div>
-                    <div><div className="text-xs text-gray-500">Última</div><div>{fmtDate(mergedInstPlan.ultima_revision_fecha)}</div></div>
-                    <div><div className="text-xs text-gray-500">Próxima</div><div>{fmtDate(mergedInstPlan.proxima_revision_fecha)}</div></div>
-                    <div><div className="text-xs text-gray-500">Aviso</div><div>{mergedInstPlan.aviso_anticipacion_dias} días</div></div>
-                    <div><div className="text-xs text-gray-500">Estado</div><div><PreventivoBadge estado={selectedInstState} dias={selectedInstitucion?.preventivo_dias_restantes || mergedInstPlan?.preventivo_dias_restantes} /></div></div>
-                  </div>
-                )}
-              </div>
-
-              {instRevisionesErr && <div className="bg-red-100 border border-red-300 text-red-800 p-2 rounded mb-3">{instRevisionesErr}</div>}
-
-              <div className="border rounded p-3 mb-3">
-                <div className="font-medium mb-2">Historial de revisiones</div>
-                {instRevisionesLoading ? (
-                  "Cargando revisiones..."
-                ) : instRevisiones.length === 0 ? (
-                  <div className="text-sm text-gray-500">Sin revisiones.</div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <MobileSortControl
-                      sort={instRevisionSort}
-                      onSortChange={setInstRevisionSort}
-                      options={REVISION_SORT_OPTIONS}
-                      className="mb-3"
-                    />
-                    <table className="min-w-full text-sm">
-                      <thead>
-                        <tr className="text-left">
-                          <SortableTh field="id" sort={instRevisionSort} onSortChange={setInstRevisionSort} className="p-2">ID</SortableTh>
-                          <SortableTh field="estado" sort={instRevisionSort} onSortChange={setInstRevisionSort} className="p-2">Estado</SortableTh>
-                          <SortableTh field="programada" sort={instRevisionSort} onSortChange={setInstRevisionSort} className="p-2">Programada</SortableTh>
-                          <SortableTh field="realizada" sort={instRevisionSort} onSortChange={setInstRevisionSort} className="p-2">Realizada</SortableTh>
-                          <SortableTh field="items" sort={instRevisionSort} onSortChange={setInstRevisionSort} className="p-2">Ítems</SortableTh>
-                          <th className="p-2">Acción</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {displayInstRevisiones.map((rev) => (
-                          <tr key={rev.id} className="border-t">
-                            <td className="p-2">#{rev.id}</td>
-                            <td className="p-2">{rev.estado}</td>
-                            <td className="p-2">{fmtDate(rev.fecha_programada)}</td>
-                            <td className="p-2">{fmtDate(rev.fecha_realizada)}</td>
-                            <td className="p-2">{rev.total_items || 0}</td>
-                            <td className="p-2">
-                              <button className="px-2 py-1 rounded border text-xs hover:bg-gray-50" onClick={() => openRevision(rev.id)}>
-                                {rev.estado === "borrador" ? "Continuar" : "Ver"}
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-
-              {revisionOpenId && (
-                <div className="border rounded p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                    <div className="font-medium">Editor de revisión #{revisionOpenId}</div>
-                    <button className="px-2 py-1 rounded border text-xs hover:bg-gray-50" onClick={() => { setRevisionOpenId(null); setRevisionData(null); }}>
-                      Cerrar editor
-                    </button>
-                  </div>
-                  {revisionErr && <div className="bg-red-100 border border-red-300 text-red-800 p-2 rounded mb-2">{revisionErr}</div>}
-                  {revisionLoading || !revisionData ? (
-                    "Cargando revisión..."
-                  ) : (
-                    <>
-                      <div className="text-sm text-gray-600 mb-3">
-                        Estado: <b>{revisionData.revision?.estado}</b> | Programada: {fmtDate(revisionData.revision?.fecha_programada)} | Realizada: {fmtDate(revisionData.revision?.fecha_realizada)}
-                      </div>
-
-                      <div className="overflow-x-auto">
-                        <table className="min-w-full text-xs">
-                          <thead>
-                            <tr className="text-left">
-                              <th className="p-2">Item</th>
-                              <th className="p-2">Estado</th>
-                              <th className="p-2">Motivo no control</th>
-                              <th className="p-2">Ubicación</th>
-                              <th className="p-2">Acc. cambiados</th>
-                              <th className="p-2">Detalle accesorios</th>
-                              <th className="p-2">Observaciones</th>
-                              <th className="p-2">Arrastrar próxima</th>
-                              <th className="p-2">Guardar</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {(revisionData.items || []).map((item) => (
-                              <tr key={item.id} className="border-t">
-                                <td className="p-2 min-w-56">{item.equipo_snapshot || "-"}</td>
-                                <td className="p-2">
-                                  <select
-                                    className="border rounded p-1"
-                                    value={item.estado_item || "pendiente"}
-                                    disabled={revisionData.revision?.estado !== "borrador"}
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      setRevisionData((prev) => ({
-                                        ...prev,
-                                        items: prev.items.map((it) =>
-                                          it.id === item.id ? { ...it, estado_item: val, arrastrar_proxima: val === "retirado" ? false : it.arrastrar_proxima } : it
-                                        ),
-                                      }));
-                                    }}
-                                  >
-                                    {ITEM_STATES.map((st) => <option key={st.value} value={st.value}>{st.label}</option>)}
-                                  </select>
-                                </td>
-                                <td className="p-2">
-                                  <input
-                                    className="border rounded p-1 w-44"
-                                    value={item.motivo_no_control || ""}
-                                    disabled={revisionData.revision?.estado !== "borrador"}
-                                    onChange={(e) =>
-                                      setRevisionData((prev) => ({
-                                        ...prev,
-                                        items: prev.items.map((it) => (it.id === item.id ? { ...it, motivo_no_control: e.target.value } : it)),
-                                      }))
-                                    }
-                                  />
-                                </td>
-                                <td className="p-2"><input className="border rounded p-1 w-36" value={item.ubicacion_detalle || ""} disabled={revisionData.revision?.estado !== "borrador"} onChange={(e) => setRevisionData((prev) => ({ ...prev, items: prev.items.map((it) => it.id === item.id ? { ...it, ubicacion_detalle: e.target.value } : it) }))} /></td>
-                                <td className="p-2 text-center"><input type="checkbox" checked={!!item.accesorios_cambiados} disabled={revisionData.revision?.estado !== "borrador"} onChange={(e) => setRevisionData((prev) => ({ ...prev, items: prev.items.map((it) => it.id === item.id ? { ...it, accesorios_cambiados: e.target.checked } : it) }))} /></td>
-                                <td className="p-2"><input className="border rounded p-1 w-44" value={item.accesorios_detalle || ""} disabled={revisionData.revision?.estado !== "borrador"} onChange={(e) => setRevisionData((prev) => ({ ...prev, items: prev.items.map((it) => it.id === item.id ? { ...it, accesorios_detalle: e.target.value } : it) }))} /></td>
-                                <td className="p-2"><input className="border rounded p-1 w-44" value={item.notas || ""} disabled={revisionData.revision?.estado !== "borrador"} onChange={(e) => setRevisionData((prev) => ({ ...prev, items: prev.items.map((it) => it.id === item.id ? { ...it, notas: e.target.value } : it) }))} /></td>
-                                <td className="p-2 text-center"><input type="checkbox" checked={!!item.arrastrar_proxima} disabled={revisionData.revision?.estado !== "borrador"} onChange={(e) => setRevisionData((prev) => ({ ...prev, items: prev.items.map((it) => it.id === item.id ? { ...it, arrastrar_proxima: e.target.checked } : it) }))} /></td>
-                                <td className="p-2">
-                                  <button
-                                    className="px-2 py-1 rounded border text-xs hover:bg-gray-50 disabled:opacity-50"
-                                    disabled={revisionData.revision?.estado !== "borrador" || savingItemId === item.id}
-                                    onClick={async () => {
-                                      try {
-                                        setSavingItemId(item.id);
-                                        const payload = {
-                                          estado_item: item.estado_item,
-                                          motivo_no_control: item.motivo_no_control || "",
-                                          ubicacion_detalle: item.ubicacion_detalle || "",
-                                          accesorios_cambiados: !!item.accesorios_cambiados,
-                                          accesorios_detalle: item.accesorios_detalle || "",
-                                          notas: item.notas || "",
-                                          arrastrar_proxima: !!item.arrastrar_proxima,
-                                          equipo_snapshot: item.equipo_snapshot || "",
-                                          serie_snapshot: item.serie_snapshot || "",
-                                          interno_snapshot: item.interno_snapshot || "",
-                                          orden: item.orden || 1,
-                                        };
-                                        const res = await patchPreventivoRevisionItem(revisionOpenId, item.id, payload);
-                                        setRevisionData((prev) => ({
-                                          ...prev,
-                                          items: prev.items.map((it) => (it.id === item.id ? { ...it, ...(res?.item || {}) } : it)),
-                                        }));
-                                      } catch (e) {
-                                        setRevisionErr(e?.message || "No se pudo guardar el elemento.");
-                                      } finally {
-                                        setSavingItemId(null);
-                                      }
-                                    }}
-                                  >
-                                    Guardar
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-
-                      {revisionData.revision?.estado === "borrador" && (
-                        <>
-                          <div className="flex flex-wrap items-center gap-2 mt-3">
-                            <input
-                              type="text"
-                              className="border rounded p-2 w-full max-w-md"
-                              placeholder="Nuevo elemento libre (equipo/elemento)"
-                              value={newItemName}
-                              onChange={(e) => setNewItemName(e.target.value)}
-                            />
-                            <button
-                              className="px-3 py-1.5 rounded border hover:bg-gray-50"
-                              onClick={async () => {
-                                const txt = (newItemName || "").trim();
-                                if (!txt) return;
-                                try {
-                                  await postPreventivoRevisionItem(revisionOpenId, { equipo_snapshot: txt, estado_item: "pendiente", arrastrar_proxima: true });
-                                  setNewItemName("");
-                                  await openRevision(revisionOpenId);
-                                } catch (e) {
-                                  setRevisionErr(e?.message || "No se pudo agregar el elemento.");
-                                }
-                              }}
-                            >
-                              Agregar elemento
-                            </button>
-                          </div>
-
-                          <div className="border rounded p-3 mt-3 bg-gray-50">
-                            <div className="font-medium mb-2">Cerrar revisión</div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                              <label className="block">
-                                <div className="text-xs text-gray-600 mb-1">Fecha realizada</div>
-                                <input type="date" className="border rounded p-2 w-full" value={closeRevisionForm.fecha_realizada} onChange={(e) => setCloseRevisionForm((prev) => ({ ...prev, fecha_realizada: e.target.value }))} />
-                              </label>
-                              <label className="block">
-                                <div className="text-xs text-gray-600 mb-1">Resumen</div>
-                                <input type="text" className="border rounded p-2 w-full" value={closeRevisionForm.resumen} onChange={(e) => setCloseRevisionForm((prev) => ({ ...prev, resumen: e.target.value }))} />
-                              </label>
-                            </div>
-                            <div className="flex justify-end mt-3">
-                              <button
-                                className="px-3 py-1.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
-                                disabled={closingRevision}
-                                onClick={async () => {
-                                  try {
-                                    setClosingRevision(true);
-                                    await postPreventivoRevisionCerrar(revisionOpenId, {
-                                      fecha_realizada: closeRevisionForm.fecha_realizada || todayISO(),
-                                      resumen: closeRevisionForm.resumen || "",
-                                    });
-                                    await openRevision(revisionOpenId);
-                                    await loadInstituciones();
-                                    if (selectedInstitucionId) await loadInstitucionRevisiones(selectedInstitucionId);
-                                    if (activeTab === "preventivos") await loadAgenda();
-                                  } catch (e) {
-                                    setRevisionErr(e?.message || "No se pudo cerrar la revisión.");
-                                  } finally {
-                                    setClosingRevision(false);
-                                  }
-                                }}
-                              >
-                                Cerrar revisión
-                              </button>
-                            </div>
-                          </div>
-                        </>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-            </>
-          )}
-        </>
-      )}
+      <InstitucionesPanel
+        active={activeTab === "instituciones"}
+        items={instituciones}
+        loaded={institucionesLoaded}
+        loading={institucionesLoading}
+        error={institucionesErr}
+        onReload={loadInstituciones}
+        canManage={canManageDevices}
+        canOpenCustomers={can(user, PERMISSION_CODES.PAGE_CUSTOMER_CATALOG)}
+      />
 
       {editDeviceId && (
         <EditModal
@@ -4161,37 +3654,6 @@ export default function Equipos() {
           onSubmit={saveRepuestoModal}
           saving={repuestoModalSaving}
           error={repuestoModalErr}
-        />
-      )}
-
-      {addInstitutionOpen && (
-        <AddInstitutionModal
-          onClose={() => setAddInstitutionOpen(false)}
-          saving={addInstitutionSaving}
-          error={addInstitutionErr}
-          onSubmit={async (form) => {
-            if (!form.razon_social.trim() || !form.cod_empresa.trim()) {
-              setAddInstitutionErr("Razón social y código de empresa son obligatorios.");
-              return;
-            }
-            try {
-              setAddInstitutionSaving(true);
-              setAddInstitutionErr("");
-              await postCliente({
-                razon_social: form.razon_social.trim(),
-                cod_empresa: form.cod_empresa.trim(),
-                telefono: form.telefono.trim() || null,
-                telefono_2: form.telefono_2.trim() || null,
-                email: form.email.trim() || null,
-              });
-              setAddInstitutionOpen(false);
-              await loadInstituciones();
-            } catch (e) {
-              setAddInstitutionErr(e?.message || "No se pudo crear la institución.");
-            } finally {
-              setAddInstitutionSaving(false);
-            }
-          }}
         />
       )}
 

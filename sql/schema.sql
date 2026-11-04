@@ -1058,6 +1058,12 @@ ALTER TABLE quotes ADD COLUMN IF NOT EXISTS garantia_txt TEXT;
 ALTER TABLE quotes ADD COLUMN IF NOT EXISTS mant_oferta_txt TEXT;
 ALTER TABLE quotes ADD COLUMN IF NOT EXISTS fecha_rechazado TIMESTAMPTZ;
 ALTER TABLE quotes ADD COLUMN IF NOT EXISTS rechazo_comentario TEXT;
+-- Anulación de una versión: quién la anuló, cuándo y por qué. El motivo es lo que se le
+-- informa a Cobranzas cuando el presupuesto anulado ya estaba aprobado y podía estar
+-- facturado (no facturar o emitir nota de crédito).
+ALTER TABLE quotes ADD COLUMN IF NOT EXISTS anulacion_motivo TEXT;
+ALTER TABLE quotes ADD COLUMN IF NOT EXISTS fecha_anulado TIMESTAMPTZ;
+ALTER TABLE quotes ADD COLUMN IF NOT EXISTS anulado_por INTEGER REFERENCES users(id) ON DELETE SET NULL;
 UPDATE quotes q
    SET version_num = ranked.version_num_rank
   FROM (

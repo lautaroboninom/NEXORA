@@ -34,8 +34,9 @@ Operativa de remitos y presupuestos
 - Versiones del presupuesto (`quotes.version_num`)
   - **Anular no pisa la versión**: la deja como histórica en estado `anulado` -conserva fecha de emisión, fecha de aprobación, PDF e ítems- y crea una copia en `pendiente` (con `origen_quote_id` apuntando a la anulada) que es la que se edita y se reemite. El PDF sale titulado `OS 000NN-<versión>`.
   - Si la versión anulada estaba aprobada, además se devuelve el stock de los repuestos y el ingreso vuelve de `reparar` a `diagnosticado`.
+  - La anulación se hace desde un modal con el **motivo**: opcional para una versión emitida y obligatorio (al menos 10 caracteres) para una aprobada. Queda guardado en la versión anulada (`quotes.anulacion_motivo`, `fecha_anulado`, `anulado_por`) y se ve en el historial de versiones.
   - El otro camino a una versión nueva es **rechazar** y después "Nuevo presupuesto" (`POST /api/quotes/<id>/versiones/`).
-  - `anulado` es un valor del enum `quote_estado`. Lo agrega `apply_quote_anulacion_schema`, que corre solo en el arranque del contenedor vía `prepare_production_schema`: tiene que estar commiteado antes de que la app lo escriba, porque con `ATOMIC_REQUESTS` PostgreSQL no deja usar un valor de enum recién agregado en la misma transacción.
+  - `anulado` es un valor del enum `quote_estado`. Lo agrega `apply_quote_anulacion_schema`, que corre solo en el arranque del contenedor vía `prepare_production_schema`: tiene que estar commiteado antes de que la app lo escriba, porque con `ATOMIC_REQUESTS` PostgreSQL no deja usar un valor de enum recién agregado en la misma transacción. El mismo comando agrega las columnas del motivo, la fecha y el autor de la anulación.
   - Pendiente: editar una versión **ya emitida** la sigue modificando en el lugar (no abre una versión nueva), así que cambian los importes del presupuesto que el cliente ya recibió.
 
 - Sincronización de estado por trigger (sql/schema.sql)
@@ -49,6 +50,17 @@ Operativa de remitos y presupuestos
   - Sale por la cola de correos (`notification_email_outbox`), así que el PDF se genera en el worker `email-outbox` y no dentro del request de aprobación. Si el PDF fallara, el correo igual sale con el resumen y el link.
   - Sólo lo dispara la aprobación interna (Hoja de Servicio y lista de Presupuestados). La aprobación desde el Portal Cliente no lo emite.
   - Implementación: `api/service/quote_mg_notifications.py`, enganchado al final de `AprobarPresupuestoView` (`api/service/views/quotes_views.py`).
+
+- Anular un presupuesto aprobado y aviso a Cobranzas
+  - Un presupuesto aprobado se puede anular **aunque la OS ya esté liberada, entregada, alquilada, vendida o dada de baja** (antes devolvía "No se puede anular un presupuesto aprobado en un estado cerrado o vendido"). La OS conserva su estado: el error es comercial y no cambia lo que pasó con el equipo. La versión queda anulada con su motivo y se abre una copia en `pendiente` para corregir y reemitir (o marcar "No aplica").
+  - Si Cobranzas ya podía facturarlo, recibe un aviso con el motivo, los importes de la versión anulada y su PDF adjunto: "No facturar" o, si la OS ya tiene factura registrada (`ingresos.factura_numero`), "Emitir nota de crédito". Cobranzas pudo facturarlo cuando:
+    - la OS tiene factura registrada;
+    - la OS está `liberado`, `entregado`, `alquilado`, `baja`, `vendido_pendiente_entrega` o `vendido_entregado`;
+    - el equipo es un MG propio vigente (a Cobranzas le llega el PDF apenas se aprueba).
+  - Si no se da ninguna de esas condiciones (por ejemplo, una OS de cliente que sigue en el taller), no se avisa: Cobranzas nunca recibió ese presupuesto.
+  - Tipo `presupuesto_aprobado_anulado`, grupo "Cobranzas" del centro de notificaciones, campana y correo; por defecto lo reciben los usuarios con rol `cobranzas`. El correo sale por la cola `notification_email_outbox`.
+  - La hoja de servicio informa qué pasó con el aviso. Si nadie de Cobranzas lo tiene activo o el aviso falla, la anulación igual queda hecha y se muestra un aviso para avisarles a mano.
+  - Implementación: `api/service/quote_annulment_notifications.py`, enganchado al final de `AnularPresupuestoView` (`api/service/views/quotes_views.py`); modal en `web/src/components/AnularPresupuestoModal.jsx`.
 
 - Consideraciones de UX/errores
   - Si la apertura del PDF falla, se muestra un error y el usuario puede intentar imprimir luego desde la hoja de servicio o desde Aprobados.

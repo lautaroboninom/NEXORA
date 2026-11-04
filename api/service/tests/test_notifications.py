@@ -3119,6 +3119,7 @@ class NotificationsAPITest(TestCase):
             "service_order_ready_to_bill",
             "sales_order_commercial_terms_updated",
             "presupuesto_mg_aprobado",
+            "presupuesto_aprobado_anulado",
             "remito_pdf_rt",
             "remito_pdf_rd",
             "remito_pdf_rta",
@@ -3132,6 +3133,9 @@ class NotificationsAPITest(TestCase):
         # Como los PDF de remitos, el aviso de presupuesto de MG es sólo correo.
         self.assertEqual(items["presupuesto_mg_aprobado"]["group"], "Cobranzas")
         self.assertEqual(items["presupuesto_mg_aprobado"]["allowed_channels"], ["email"])
+        # La anulación de un aprobado corrige algo que pudo facturarse: campana y correo.
+        self.assertEqual(items["presupuesto_aprobado_anulado"]["group"], "Cobranzas")
+        self.assertEqual(items["presupuesto_aprobado_anulado"]["allowed_channels"], ["bell", "email"])
         for key in ("sales_order_remito_ready", "billing_pending_summary", "service_order_ready_to_bill"):
             self.assertEqual(items[key]["group"], "Cobranzas")
             self.assertEqual(items[key]["allowed_channels"], ["bell", "email", "push"])

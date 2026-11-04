@@ -976,7 +976,8 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const putBejermanPdfOutputSettings = (payload = {}) =>
     api.put("/api/bejerman/pdf-output-settings/", payload);
 
-  // `{ move_from: "STL" }` cambia antes el origen al depósito donde Bejerman tiene el equipo.
+  // `{ move_from: "STL" }` cambia antes el origen al depósito donde Bejerman tiene el equipo;
+  // `{ fix_article: true }` pasa antes la partida al artículo confirmado del equipo.
   export const postBejermanJobRetry = (jobId, payload = {}) =>
     api.post(`/api/bejerman/jobs/${jobId}/retry/`, payload || {});
 
@@ -1584,8 +1585,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
     return blob;
   }
 
-  export const postQuoteAnular = (ingresoId) =>
-    api.post(`/api/quotes/${ingresoId}/anular/`);
+  // payload = { motivo }: obligatorio si la versión vigente está aprobada (se le avisa a Cobranzas).
+  export const postQuoteAnular = (ingresoId, payload = {}) =>
+    api.post(`/api/quotes/${ingresoId}/anular/`, payload);
 
   // Cerrar reparacin (setea la resolucin)
   export async function postCerrarReparacion(id, body) {
