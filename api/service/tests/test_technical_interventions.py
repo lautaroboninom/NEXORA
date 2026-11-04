@@ -52,8 +52,8 @@ class TechnicalInterventionAPITests(TestCase):
         self.part = exec_returning("""INSERT INTO catalogo_repuestos(codigo,nombre,costo_neto,costo_moneda,stock_on_hand,stock_min)
                          VALUES ('TEC-TEST','Filtro técnico de prueba',10,'ARS',20,0) RETURNING id""")
         self.work = q("SELECT id FROM technical_work_catalog ORDER BY id LIMIT 1",one=True)['id']
-        exec_void("""INSERT INTO technical_labor_rates(tipo_equipo,primera_hora,hora_adicional) VALUES ('concentrador',100,60)
-                     ON CONFLICT (tipo_equipo) DO UPDATE SET primera_hora=100,hora_adicional=60""")
+        exec_void("DELETE FROM technical_labor_rates WHERE tipo_equipo='concentrador' AND marca IS NULL")
+        exec_void("INSERT INTO technical_labor_rates(tipo_equipo,primera_hora,hora_adicional) VALUES ('concentrador',100,60)")
         exec_void("UPDATE technical_billing_config SET diagnostico_limpieza=35 WHERE id=1")
         self.client = APIClient()
         self.client.force_authenticate(self.tech)
@@ -278,10 +278,15 @@ class TechnicalInterventionAPITests(TestCase):
 
     def test_rate_administration_and_brand_override_are_frozen_at_issue(self):
         self.client.force_authenticate(self.manager)
-        response=self.client.put('/api/tarifas-mano-obra/',dict(tipo_equipo='Inogen',marca='Inogen',
+        response=self.client.put('/api/tarifas-mano-obra/',dict(marca='Inogen',todos_los_tipos=True,
             primera_hora=500,hora_adicional=250,hora_desde_septima=100),format='json')
         self.assertEqual(response.status_code,200,response.content)
-        duplicate=self.client.put('/api/tarifas-mano-obra/',dict(tipo_equipo='Otra referencia',marca=' inogen ',
+        # Una tarifa de la marca para un solo tipo no pisa la que vale para todos sus tipos.
+        other=self.client.put('/api/tarifas-mano-obra/',dict(tipo_equipo='Otra referencia',marca=' inogen ',
+            primera_hora=700,hora_adicional=350,hora_desde_septima=100),format='json')
+        self.assertEqual(other.status_code,200,other.content)
+        other_id=next(row['id'] for row in other.data['tarifas'] if row['tipo_equipo']=='otra referencia')
+        duplicate=self.client.put('/api/tarifas-mano-obra/',dict(id=other_id,marca='inogen',todos_los_tipos=True,
             primera_hora=500,hora_adicional=250,hora_desde_septima=100),format='json')
         self.assertEqual(duplicate.status_code,400,duplicate.content)
         existing=q("SELECT id FROM marcas WHERE LOWER(nombre)='inogen' ORDER BY id LIMIT 1",one=True)
@@ -293,7 +298,7 @@ class TechnicalInterventionAPITests(TestCase):
         self.assertEqual(Decimal(issued['mano_obra']),Decimal('1850.00'))
         self.assertEqual(issued['technical']['labor_snapshot']['marca_tarifa'],'Inogen')
         self.assertEqual(Decimal(issued['technical']['labor_snapshot']['hora_desde_septima']),100)
-        updated=self.client.put('/api/tarifas-mano-obra/',dict(tipo_equipo='Inogen',marca='Inogen',
+        updated=self.client.put('/api/tarifas-mano-obra/',dict(marca='Inogen',todos_los_tipos=True,
             primera_hora=900,hora_adicional=500,hora_desde_septima=250),format='json')
         self.assertEqual(updated.status_code,200,updated.content)
         self.assertEqual(self.quote()['mano_obra'],issued['mano_obra'])
@@ -332,8 +337,12 @@ class TechnicalInterventionAPITests(TestCase):
                 self.assertNotIn(secret,text)
         self.assertEqual(self.client.get(self.quote_base).status_code,403)
         self.assertEqual(self.client.get('/api/tarifas-mano-obra/').status_code,403)
+        # Un técnico no asignado ve la intervención, pero no la modifica.
         self.client.force_authenticate(self.other)
-        self.assertEqual(self.client.get(self.base).status_code,403)
+        seen=self.client.get(self.base)
+        self.assertEqual(seen.status_code,200,seen.content)
+        self.assertFalse(seen.json()['puede_editar'])
+        self.assertEqual(self.client.patch(self.base,{'revision':seen.json()['revision'],'diagnostico':'Ajeno'},format='json').status_code,403)
 
     def test_stale_save_and_submission(self):
         data=self.save()
@@ -415,8 +424,10 @@ class TechnicalInterventionAPITests(TestCase):
         response=self.client.patch(f'/api/catalogo-trabajos/{self.work}/',{'equipos':[]},format='json')
         self.assertEqual(response.status_code,200,response.content)
         self.assertEqual(self.work_equipment(),'')
+        # Quien solo ve la intervención consulta el catálogo, pero no corrige sus equipos.
         self.client.force_authenticate(self.other)
-        self.assertEqual(self.client.get(self.base+'trabajos/').status_code,403)
+        self.assertEqual(self.client.get(self.base+'trabajos/').status_code,200)
+        self.assertEqual(self.client.patch(f'/api/catalogo-trabajos/{self.work}/',{'equipos':[]},format='json').status_code,403)
 
     def test_progress_keeps_scope_and_quoted_price(self):
         self.save();self.send();issued=self.issue()
@@ -625,26 +636,26 @@ class TechnicalInterventionAPITests(TestCase):
         result=self.client.post('/api/catalogo-trabajos/',{'nombre':'Alta sin revisión'},format='json')
         self.assertEqual(result.status_code,403)
 
-    def test_legacy_budget_can_create_an_extension_without_duplicate_stock(self):
+    def test_legacy_approved_budget_is_changed_by_annulling_it_first(self):
         initial=self.quote()
         exec_void("INSERT INTO quote_items(quote_id,tipo,repuesto_id,descripcion,qty,precio_u) VALUES (%s,'repuesto',%s,'Filtro anterior',1,20)",[initial['quote_id'],self.part])
         with patch('service.views.quotes_views.render_quote_pdf',return_value=('Anterior.pdf',b'%PDF-anterior')):
             issued=self.client.post(self.quote_base+'emitir/',{},format='json')
         self.assertEqual(issued.status_code,200,issued.content)
         self.approve()
+        self.assertFalse(self.quote()['can_create_new_version'])
+        # Un presupuesto aprobado no se modifica con una versión nueva: primero se revoca la aprobación.
         response=self.client.post(self.quote_base+'versiones/',{},format='json')
-        self.assertEqual(response.status_code,200,response.content)
-        draft=response.json()
+        self.assertEqual(response.status_code,400,response.content)
+        with patch('service.views.quotes_views.notify_quote_approved_annulled',return_value={'notified':False}):
+            cancelled=self.client.post(self.quote_base+'anular/',{'motivo':'Se agrega un filtro que pidió el cliente.'},format='json')
+        self.assertEqual(cancelled.status_code,200,cancelled.content)
+        draft=cancelled.json()
         self.assertTrue(draft['is_editable'])
         self.assertIsNone(draft['technical'])
         self.assertEqual(draft['version_num'],2)
         result=self.client.patch(self.quote_base+f"items/{draft['items'][0]['id']}/",{'qty':3},format='json')
         self.assertEqual(result.status_code,200,result.content)
-        with patch('service.views.quotes_views.render_quote_pdf',return_value=('Ampliado.pdf',b'%PDF-ampliado')):
-            self.assertEqual(self.client.post(self.quote_base+'emitir/',{},format='json').status_code,200)
-        cancelled=self.client.post(self.quote_base+'anular/',{},format='json')
-        self.assertEqual(cancelled.status_code,200,cancelled.content)
-        self.assertEqual(cancelled.json()['version_num'],3)
         with patch('service.views.quotes_views.render_quote_pdf',return_value=('Ampliado.pdf',b'%PDF-ampliado')):
             self.assertEqual(self.client.post(self.quote_base+'emitir/',{},format='json').status_code,200)
         self.approve();self.approve()
@@ -675,3 +686,145 @@ class TechnicalInterventionAPITests(TestCase):
         self.assertEqual(result.status_code,200,result.content)
         self.issue();self.approve()
         self.assertEqual(q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand'],17)
+
+    def reject(self):
+        self.client.force_authenticate(self.manager)
+        with patch('service.views.quotes_views.notify_presupuesto_rechazado_reparado'), \
+             patch('service.views.quotes_views.notify_quote_approved_annulled',return_value={'notified':False}):
+            response=self.client.post(self.quote_base+'rechazar/',{'rechazo_comentario':'El cliente no acepta.',
+                                      'presupuesto_rechazado_cobro_neto':'1000'},format='json')
+        self.assertEqual(response.status_code,200,response.content)
+        return response.json()
+
+    def stock(self):
+        return q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand']
+
+    def order_state(self):
+        return q("SELECT estado::text AS estado FROM ingresos WHERE id=%s",[self.ingreso],one=True)['estado']
+
+    def change_part_quantity(self,quantity):
+        self.client.force_authenticate(self.tech)
+        items=self.client.get(self.base).json()['items']
+        for item in items:
+            if item['tipo']=='repuesto':
+                item['cantidad_prevista']=quantity
+        self.save(items=items);self.send()
+
+    def pending_ids(self):
+        from django.db import connection
+        from service.views.colas_views import _ids,_sql_pendientes_presupuesto
+        with connection.cursor() as cur:
+            return _ids(cur,_sql_pendientes_presupuesto(),[])
+
+    def test_submit_records_the_state_event_and_an_extension_returns_to_pending(self):
+        self.save()
+        self.assertNotIn(self.ingreso,self.pending_ids())
+        self.send()
+        event=q("SELECT a_estado::text AS a_estado FROM ingreso_events WHERE ticket_id=%s ORDER BY id DESC LIMIT 1",[self.ingreso],one=True)
+        self.assertEqual(event['a_estado'],'diagnosticado')
+        self.assertIn(self.ingreso,self.pending_ids())
+        self.issue();self.approve()
+        self.assertEqual(self.order_state(),'reparar')
+        self.assertNotIn(self.ingreso,self.pending_ids())
+        self.change_part_quantity(2)
+        self.assertEqual(self.order_state(),'diagnosticado')
+        self.assertIn(self.ingreso,self.pending_ids())
+        self.assertTrue(self.quote()['can_create_new_version'])
+
+    def test_rejected_extension_rejects_everything_and_returns_the_approved_stock(self):
+        self.save();self.send();self.issue();self.approve()
+        self.assertEqual(self.stock(),19)
+        self.change_part_quantity(2)
+        self.client.force_authenticate(self.manager)
+        created=self.client.post(self.quote_base+'versiones/',{},format='json')
+        self.assertEqual(created.status_code,200,created.content)
+        self.issue();self.reject()
+        self.assertEqual(self.stock(),20)
+        states=[row['estado'] for row in q("SELECT estado::text AS estado FROM quotes WHERE ingreso_id=%s ORDER BY version_num",[self.ingreso])]
+        self.assertEqual(states,['anulado','rechazado'])
+        self.assertEqual(q("SELECT presupuesto_estado::text AS p FROM ingresos WHERE id=%s",[self.ingreso],one=True)['p'],'rechazado')
+
+    def test_rejection_can_be_reverted(self):
+        self.save();self.send();self.issue();self.reject()
+        self.assertTrue(self.quote()['can_revert_rejection'])
+        reverted=self.client.post(self.quote_base+'revertir-rechazo/',{},format='json')
+        self.assertEqual(reverted.status_code,200,reverted.content)
+        row=q("""SELECT presupuesto_estado::text AS presupuesto,resolucion,presupuesto_rechazado_cobro_neto AS cobro
+                 FROM ingresos WHERE id=%s""",[self.ingreso],one=True)
+        self.assertEqual(row,dict(presupuesto='presupuestado',resolucion=None,cobro=None))
+        self.approve()
+        self.assertEqual(self.stock(),19)
+
+    def test_after_a_rejection_the_technician_can_send_another_solution(self):
+        self.save();self.send();self.issue();self.reject()
+        self.change_part_quantity(3)
+        self.assertEqual(self.order_state(),'diagnosticado')
+        self.client.force_authenticate(self.manager)
+        created=self.client.post(self.quote_base+'versiones/',{},format='json')
+        self.assertEqual(created.status_code,200,created.content)
+        self.assertEqual(created.json()['version_num'],2)
+
+    def test_approved_quote_without_changes_is_annulled_and_copied_as_quoted(self):
+        self.save();self.send()
+        self.client.force_authenticate(self.manager)
+        revised=self.client.patch(self.quote_base+'mano-obra-tecnica/',{'minutos_presupuestados':200},format='json')
+        self.assertEqual(revised.status_code,200,revised.content)
+        issued=self.issue();self.approve()
+        self.assertFalse(self.quote()['can_create_new_version'])
+        self.assertEqual(self.client.post(self.quote_base+'versiones/',{},format='json').status_code,400)
+        with patch('service.views.quotes_views.notify_quote_approved_annulled',return_value={'notified':False}):
+            cancelled=self.client.post(self.quote_base+'anular/',{'motivo':'El cliente pidió corregir el precio.'},format='json')
+        self.assertEqual(cancelled.status_code,200,cancelled.content)
+        self.assertEqual(Decimal(cancelled.json()['mano_obra']),Decimal(issued['mano_obra']))
+        self.assertEqual(cancelled.json()['technical']['labor_snapshot']['minutos_presupuestados'],200)
+        self.assertEqual(self.stock(),20)
+
+    def test_deactivated_part_is_reported_instead_of_failing(self):
+        self.save()
+        exec_void("UPDATE catalogo_repuestos SET activo=FALSE WHERE id=%s",[self.part])
+        current=self.client.get(self.base).json()
+        response=self.client.post(self.base+'enviar/',{'revision':current['revision']},format='json')
+        self.assertEqual(response.status_code,400,response.content)
+        self.assertIn('fue desactivado en el catálogo',response.content.decode('utf-8'))
+
+    def test_rate_hierarchy_uses_the_most_specific_scope(self):
+        brand=exec_returning("INSERT INTO marcas(nombre) VALUES ('Marca de jerarquía') RETURNING id")
+        model=exec_returning("INSERT INTO models(marca_id,nombre,tipo_equipo) VALUES (%s,'Modelo J-1','Concentrador') RETURNING id",[brand])
+        exec_void("UPDATE devices SET marca_id=%s,model_id=%s,variante='Doble' WHERE id=(SELECT device_id FROM ingresos WHERE id=%s)",[brand,model,self.ingreso])
+        rate=lambda: technical.matching_rate(technical.ingreso_data(self.ingreso))['primera_hora']
+        self.assertEqual(rate(),100)
+        for scope,first in [((None,'Marca de jerarquía',None,None),200),(('concentrador','Marca de jerarquía',None,None),300),
+                            ((None,None,model,None),400),((None,None,model,'doble'),500)]:
+            technical.save_rate(scope,first,60,None)
+            self.assertEqual(rate(),first)
+        # Otra variante del mismo modelo usa la tarifa del modelo.
+        exec_void("UPDATE devices SET variante='Simple' WHERE id=(SELECT device_id FROM ingresos WHERE id=%s)",[self.ingreso])
+        self.assertEqual(rate(),400)
+
+    def test_final_price_metrics_split_parts_and_labor(self):
+        from service.views.metricas_views import _revenue_sql
+        quote_id=self.quote()['quote_id']
+        exec_void("DELETE FROM quote_items WHERE quote_id=%s",[quote_id])
+        exec_void("""INSERT INTO quote_items(quote_id,tipo,descripcion,qty,precio_u,precio_u_fuera_precio_final,technical_final_price)
+                     VALUES (%s,'repuesto','Pieza',2,0,300,FALSE),(%s,'servicio','Reparación completa',1,1000,NULL,TRUE)""",[quote_id,quote_id])
+        labor,_=_revenue_sql('mano_obra')
+        parts,_=_revenue_sql('repuesto')
+        totals=lambda: q(f"SELECT SUM({labor}) AS labor,SUM({parts}) AS parts FROM quote_items qi WHERE qi.quote_id=%s",[quote_id],one=True)
+        self.assertEqual((totals()['labor'],totals()['parts']),(400,600))
+        # Si el precio final no cubre los repuestos, todo cuenta como repuestos.
+        exec_void("UPDATE quote_items SET precio_u=500 WHERE quote_id=%s AND technical_final_price",[quote_id])
+        self.assertEqual((totals()['labor'],totals()['parts']),(0,500))
+
+    def test_pending_catalog_request_is_closed_with_the_order(self):
+        self.save()
+        created=self.client.post('/api/solicitudes-catalogo/',dict(ingreso_id=self.ingreso,tipo='repuesto',nombre='Pieza faltante'),format='json')
+        self.assertEqual(created.status_code,201,created.content)
+        exec_void("UPDATE ingresos SET estado='entregado' WHERE id=%s",[self.ingreso])
+        self.client.force_authenticate(self.manager)
+        self.assertEqual(self.client.get('/api/solicitudes-catalogo/').status_code,200)
+        row=q("SELECT estado,respuesta FROM technical_catalog_requests WHERE id=%s",[created.json()['id']],one=True)
+        self.assertEqual(row['estado'],'rechazada')
+        self.assertIn('se cerró',row['respuesta'])
+        self.client.force_authenticate(self.tech)
+        again=self.client.post('/api/solicitudes-catalogo/',dict(ingreso_id=self.ingreso,tipo='repuesto',nombre='Otra pieza'),format='json')
+        self.assertEqual(again.status_code,400,again.content)

@@ -76,7 +76,7 @@ class TechnicalWorkCatalogDetailView(APIView):
     def patch(self,request,item_id):
         require_manager(request)
         if 'equipos' in request.data:
-            # Administración corrige los equipos que se asociaron al usar el trabajo.
+            # El jefe corrige los equipos que se asociaron al usar el trabajo.
             lines = request.data['equipos']
             if not isinstance(lines,list) or len(lines)>1000 or not all(isinstance(line,str) and len(line.strip())<=300 for line in lines):
                 raise ValidationError("Indicá los equipos asociados como una lista de textos.")
@@ -93,10 +93,20 @@ class TechnicalRatesView(APIView):
 
     def get(self,request):
         require_manager(request)
-        return Response(dict(tarifas=q("SELECT tipo_equipo,marca,primera_hora,hora_adicional,hora_desde_septima FROM technical_labor_rates ORDER BY tipo_equipo"),
+        rates = q(technical.RATE_SELECT + """ ORDER BY COALESCE(r.tipo_equipo,LOWER(m.tipo_equipo),''),
+                  COALESCE(LOWER(r.marca),LOWER(b.nombre),''),COALESCE(m.nombre,''),COALESCE(r.variante,'')""") or []
+        for rate in rates:
+            rate['alcance'] = technical.rate_scope_label(rate)
+        return Response(dict(tarifas=rates,
             precios_finales=q("SELECT id,nombre,precio_final,activo FROM technical_work_catalog ORDER BY nombre"),
             configuracion=q("SELECT diagnostico_limpieza FROM technical_billing_config WHERE id=1",one=True),
-            tipos_equipo=q("SELECT nombre FROM catalogo_tipos_equipo WHERE activo ORDER BY nombre")))
+            tipos_equipo=q("SELECT nombre FROM catalogo_tipos_equipo WHERE activo ORDER BY nombre"),
+            marcas=q("SELECT nombre FROM marcas ORDER BY nombre"),
+            modelos=q("""SELECT m.id,m.nombre,COALESCE(b.nombre,'') AS marca,COALESCE(m.tipo_equipo,'') AS tipo_equipo
+                         FROM models m LEFT JOIN marcas b ON b.id=m.marca_id ORDER BY b.nombre,m.nombre"""),
+            variantes=q("""SELECT DISTINCT model_id AS modelo_id,BTRIM(variante) AS variante FROM (
+                             SELECT id AS model_id,variante FROM models UNION ALL SELECT model_id,variante FROM devices) v
+                           WHERE model_id IS NOT NULL AND NULLIF(BTRIM(variante),'') IS NOT NULL ORDER BY 1,2""")))
 
     def put(self,request):
         require_manager(request)
@@ -113,24 +123,16 @@ class TechnicalRatesView(APIView):
             if 'diagnostico_limpieza' in data:
                 value = technical.decimal_value(data['diagnostico_limpieza'],'Diagnóstico y limpieza')
                 exec_void("UPDATE technical_billing_config SET diagnostico_limpieza=%s WHERE id=1",[value])
-            if 'tipo_equipo' in data:
-                kind = str(data['tipo_equipo']).strip().lower()
-                if not kind or len(kind)>160:
-                    raise ValidationError("Seleccioná un tipo de equipo.")
+            if 'eliminar_tarifa_id' in data:
+                exec_void('DELETE FROM technical_labor_rates WHERE id=%s',[technical.catalog_identifier(data['eliminar_tarifa_id'])])
+            if 'primera_hora' in data:
+                scope = technical.rate_scope(data)
                 first = technical.decimal_value(data.get('primera_hora'),'Primera hora')
                 following = technical.decimal_value(data.get('hora_adicional'),'Hora adicional')
-                previous = q('SELECT marca,hora_desde_septima FROM technical_labor_rates WHERE tipo_equipo=%s',[kind],one=True) or {}
-                brand = str(data.get('marca',previous.get('marca')) or '').strip()
-                if len(brand)>160:
-                    raise ValidationError('La marca admite hasta 160 caracteres.')
-                if brand and q('SELECT id FROM technical_labor_rates WHERE LOWER(BTRIM(marca))=LOWER(%s) AND tipo_equipo<>%s',[brand,kind],one=True):
-                    raise ValidationError('La marca ya tiene una tarifa configurada. Editá esa tarifa.')
-                third_raw = data.get('hora_desde_septima',previous.get('hora_desde_septima'))
+                third_raw = data.get('hora_desde_septima')
                 third = technical.decimal_value(third_raw,'Hora desde la séptima') if third_raw not in (None,'') else None
-                exec_void("""INSERT INTO technical_labor_rates(tipo_equipo,primera_hora,hora_adicional,hora_desde_septima,marca) VALUES (%s,%s,%s,%s,%s)
-                           ON CONFLICT (tipo_equipo) DO UPDATE SET primera_hora=EXCLUDED.primera_hora,
-                           hora_adicional=EXCLUDED.hora_adicional,hora_desde_septima=EXCLUDED.hora_desde_septima,
-                           marca=EXCLUDED.marca,updated_at=now()""",[kind,first,following,third,brand or None])
+                rate_id = technical.catalog_identifier(data['id']) if data.get('id') not in (None,'') else None
+                technical.save_rate(scope,first,following,third,rate_id,keep_third='hora_desde_septima' not in data)
         return self.get(request)
 
 
@@ -149,6 +151,7 @@ class TechnicalCatalogRequestsView(APIView):
 
     def get(self,request):
         require_manager(request)
+        technical.close_orphan_requests()
         return Response(q("""SELECT r.*,COALESCE(u.nombre,'') AS solicitante_nombre
                          FROM technical_catalog_requests r LEFT JOIN users u ON u.id=r.created_by
                          ORDER BY (r.estado='pendiente') DESC,r.id DESC LIMIT 500"""))
@@ -187,6 +190,9 @@ class TechnicalCatalogRequestDetailView(APIView):
             row = q("SELECT * FROM technical_catalog_requests WHERE id=%s",[request_id],one=True)
             if not row:
                 raise NotFound("Solicitud inexistente.")
+            # En una orden entregada no corresponde dar de alta nada: la solicitud se cierra sola.
+            if request_id in technical.close_orphan_requests(row['ingreso_id']):
+                return Response({'ok':True,'cerrada':True})
             technical.ingreso_data(row['ingreso_id'],request.user,write=True,lock=True)
             row = q("SELECT * FROM technical_catalog_requests WHERE id=%s FOR UPDATE",[request_id],one=True)
             if row['estado']!='pendiente':

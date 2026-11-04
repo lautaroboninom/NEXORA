@@ -216,6 +216,14 @@ ACTIVITY_FIELD_LABELS = {
     "informe_preliminar": "Informe preliminar",
     "comentarios": "Comentarios",
     "resolucion": "Resolución",
+    "minutos_estimados": "Tiempo estimado (minutos)",
+    "minutos_reales": "Tiempo real (minutos)",
+    "sin_falla": "Sin falla",
+    "observaciones": "Observaciones",
+    "trabajo_id": "Trabajo",
+    "repuesto_id": "Repuesto",
+    "cantidad_prevista": "Cantidad prevista",
+    "cantidad_realizada": "Cantidad realizada",
     "presupuesto_estado": "Estado de presupuesto",
     "total": "Total",
     "subtotal": "Subtotal",
@@ -289,7 +297,14 @@ ACTIVITY_CHANGE_TABLES = (
     "ingreso_accesorios",
     "ingreso_alquiler_accesorios",
     "catalogo_repuestos",
+    "technical_interventions",
+    "technical_intervention_items",
 )
+
+# La carga técnica reemplaza al texto de trabajos realizados: es actividad de diagnóstico.
+ACTIVITY_TECHNICAL_TABLES = {"technical_interventions", "technical_intervention_items"}
+# Contadores internos de la carga técnica, que no describen trabajo del técnico.
+ACTIVITY_TECHNICAL_IGNORED_FIELDS = ("id", "ingreso_id", "revision", "scope_revision", "submitted_revision", "submitted_at", "updated_by")
 
 
 def _table_exists_local(table_name: str, schema_name: str | None = None) -> bool:
@@ -505,6 +520,47 @@ def _sql_in_clause(values):
     if not seq:
         return None, []
     return ",".join(["%s"] * len(seq)), seq
+
+
+def _has_column_local(table_name: str, column_name: str) -> bool:
+    if connection.vendor != "postgresql":
+        return False
+    with connection.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_name=%s AND column_name=%s LIMIT 1",
+            [table_name, column_name],
+        )
+        return cur.fetchone() is not None
+
+
+def _revenue_sql(kind, alias="qi"):
+    """Importe y filtro de mano de obra o de repuestos de los ítems de presupuesto.
+
+    Con precio final, la reparación es un ítem servicio y los repuestos quedan en $0 con
+    su precio de lista aparte: los repuestos cuentan a ese precio y la mano de obra es lo
+    que resta hasta el precio final. Si el precio final no cubre los repuestos, todo el
+    importe cuenta como repuestos.
+    """
+    plain = f"{alias}.qty*{alias}.precio_u"
+    if not _has_column_local("quote_items", "technical_final_price"):
+        return f"CASE WHEN {alias}.tipo='{kind}' THEN {plain} ELSE 0 END", f"{alias}.tipo='{kind}'"
+    parts = (
+        "(SELECT COALESCE(SUM(p.qty*p.precio_u_fuera_precio_final),0) FROM quote_items p "
+        f"WHERE p.quote_id={alias}.quote_id AND p.tipo='repuesto')"
+    )
+    if kind == "mano_obra":
+        return (
+            f"CASE WHEN {alias}.tipo='mano_obra' THEN {plain} "
+            f"WHEN {alias}.technical_final_price THEN GREATEST({plain}-{parts},0) ELSE 0 END",
+            f"({alias}.tipo='mano_obra' OR {alias}.technical_final_price)",
+        )
+    final = f"(SELECT SUM(f.qty*f.precio_u) FROM quote_items f WHERE f.quote_id={alias}.quote_id AND f.technical_final_price)"
+    return (
+        f"CASE WHEN {alias}.tipo<>'repuesto' THEN 0 "
+        f"WHEN {alias}.precio_u_fuera_precio_final IS NULL OR {final} IS NULL THEN {plain} "
+        f"ELSE ROUND({alias}.qty*{alias}.precio_u_fuera_precio_final*LEAST(1,{final}/NULLIF({parts},0)),2) END",
+        f"{alias}.tipo='repuesto'",
+    )
 
 
 def _load_ingreso_context(ingreso_ids):
@@ -733,7 +789,7 @@ def _normalize_change_log_row(row, ingreso_context_map, repuesto_context_map):
             },
         )
 
-    if column_name in ACTIVITY_DIAG_FIELDS:
+    if column_name in ACTIVITY_DIAG_FIELDS or table_name in ACTIVITY_TECHNICAL_TABLES:
         detail = f"{_activity_field_label(column_name)}: {_truncate_text(row.get('new_value'))}"
         if compact_count > 1:
             detail = f"{detail} ({compact_count} cambios compactados)"
@@ -1061,8 +1117,10 @@ def _load_change_log_activity_rows(since, until, tecnico_id=None):
         )
         ingreso_exprs.append("iala.ingreso_id")
 
+    technical_clause, technical_params = _sql_in_clause(ACTIVITY_TECHNICAL_TABLES)
+    ignored_clause, ignored_params = _sql_in_clause(ACTIVITY_TECHNICAL_IGNORED_FIELDS)
     tecnico_where = ""
-    params = [since, until, *role_params, *table_params]
+    params = [since, until, *role_params, *table_params, *technical_params, *ignored_params]
     if tecnico_id is not None:
         tecnico_where = " AND cl.user_id = %s"
         params.append(tecnico_id)
@@ -1089,6 +1147,7 @@ def _load_change_log_activity_rows(since, until, tecnico_id=None):
           AND LOWER(COALESCE(NULLIF(TRIM(cl.user_role), ''), COALESCE(u.rol, ''))) IN ({role_clause})
           AND LOWER(cl.table_name) IN ({table_clause})
           AND LOWER(cl.column_name) NOT IN ('created_at', 'updated_at')
+          AND NOT (LOWER(cl.table_name) IN ({technical_clause}) AND LOWER(cl.column_name) IN ({ignored_clause}))
           {tecnico_where}
         ORDER BY cl.ts DESC, cl.id DESC
         """,
@@ -1314,6 +1373,8 @@ class FeriadosView(APIView):
 class MetricasSeriesView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request):
+        mo_amount, mo_filter = _revenue_sql("mano_obra")
+        rep_amount, rep_filter = _revenue_sql("repuesto")
         require_roles(request, ["jefe"])  # solo Jefe
         since, until = _parse_range_params(request)
         join_dm, where_i, where_params = _filters_join_where(request)
@@ -1593,23 +1654,23 @@ class MetricasSeriesView(APIView):
                 "ORDER BY period ASC, facturacion DESC\n"
             ), [since, until, *where_params]) or []
             mo_tec = q((
-                f"SELECT {ym_qap} AS period, i.asignado_a AS tecnico_id, COALESCE(u.nombre,'') AS tecnico_nombre, ROUND(SUM(qi.qty*qi.precio_u),2) AS monto_mo\n"
+                f"SELECT {ym_qap} AS period, i.asignado_a AS tecnico_id, COALESCE(u.nombre,'') AS tecnico_nombre, ROUND(SUM({mo_amount}),2) AS monto_mo\n"
                 "FROM quote_items qi JOIN quotes q ON q.id=qi.quote_id\n"
                 "JOIN ingresos i ON i.id=q.ingreso_id\n"
                 f"{join_dm}\n"
                 "LEFT JOIN users u ON u.id=i.asignado_a\n"
-                "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='mano_obra'"
+                f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {mo_filter}"
                 f"{where_i}\n"
                 "GROUP BY period, i.asignado_a, tecnico_nombre\n"
                 "ORDER BY period ASC, monto_mo DESC\n"
             ), [since, until, *where_params]) or []
             rep_tec = q((
-                f"SELECT {ym_qap} AS period, i.asignado_a AS tecnico_id, COALESCE(u.nombre,'') AS tecnico_nombre, ROUND(SUM(qi.qty*qi.precio_u),2) AS monto_repuestos\n"
+                f"SELECT {ym_qap} AS period, i.asignado_a AS tecnico_id, COALESCE(u.nombre,'') AS tecnico_nombre, ROUND(SUM({rep_amount}),2) AS monto_repuestos\n"
                 "FROM quote_items qi JOIN quotes q ON q.id=qi.quote_id\n"
                 "JOIN ingresos i ON i.id=q.ingreso_id\n"
                 f"{join_dm}\n"
                 "LEFT JOIN users u ON u.id=i.asignado_a\n"
-                "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='repuesto'"
+                f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {rep_filter}"
                 f"{where_i}\n"
                 "GROUP BY period, i.asignado_a, tecnico_nombre\n"
                 "ORDER BY period ASC, monto_repuestos DESC\n"
@@ -1646,25 +1707,25 @@ class MetricasSeriesView(APIView):
                 "ORDER BY period ASC, facturacion DESC\n"
             ), [since, until, *where_params]) or []
             mom = q((
-                f"SELECT {ym_qap} AS period, d.marca_id AS marca_id, COALESCE(b.nombre,'') AS marca_nombre, ROUND(SUM(qi.qty*qi.precio_u),2) AS monto_mo\n"
+                f"SELECT {ym_qap} AS period, d.marca_id AS marca_id, COALESCE(b.nombre,'') AS marca_nombre, ROUND(SUM({mo_amount}),2) AS monto_mo\n"
                 "FROM quote_items qi JOIN quotes q ON q.id=qi.quote_id\n"
                 "JOIN ingresos i ON i.id=q.ingreso_id\n"
                 "JOIN devices d ON d.id=i.device_id\n"
                 "LEFT JOIN marcas b ON b.id=d.marca_id\n"
                 f"{join_dm}\n"
-                "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='mano_obra'"
+                f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {mo_filter}"
                 f"{where_i}\n"
                 "GROUP BY period, d.marca_id, marca_nombre\n"
                 "ORDER BY period ASC, monto_mo DESC\n"
             ), [since, until, *where_params]) or []
             repm = q((
-                f"SELECT {ym_qap} AS period, d.marca_id AS marca_id, COALESCE(b.nombre,'') AS marca_nombre, ROUND(SUM(qi.qty*qi.precio_u),2) AS monto_repuestos\n"
+                f"SELECT {ym_qap} AS period, d.marca_id AS marca_id, COALESCE(b.nombre,'') AS marca_nombre, ROUND(SUM({rep_amount}),2) AS monto_repuestos\n"
                 "FROM quote_items qi JOIN quotes q ON q.id=qi.quote_id\n"
                 "JOIN ingresos i ON i.id=q.ingreso_id\n"
                 "JOIN devices d ON d.id=i.device_id\n"
                 "LEFT JOIN marcas b ON b.id=d.marca_id\n"
                 f"{join_dm}\n"
-                "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='repuesto'"
+                f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {rep_filter}"
                 f"{where_i}\n"
                 "GROUP BY period, d.marca_id, marca_nombre\n"
                 "ORDER BY period ASC, monto_repuestos DESC\n"
@@ -1701,25 +1762,25 @@ class MetricasSeriesView(APIView):
                 "ORDER BY period ASC, facturacion DESC\n"
             ), [since, until, *where_params]) or []
             mot = q((
-                f"SELECT {ym_qap} AS period, COALESCE(m.tipo_equipo,'') AS tipo_equipo, ROUND(SUM(qi.qty*qi.precio_u),2) AS monto_mo\n"
+                f"SELECT {ym_qap} AS period, COALESCE(m.tipo_equipo,'') AS tipo_equipo, ROUND(SUM({mo_amount}),2) AS monto_mo\n"
                 "FROM quote_items qi JOIN quotes q ON q.id=qi.quote_id\n"
                 "JOIN ingresos i ON i.id=q.ingreso_id\n"
                 "JOIN devices d ON d.id=i.device_id\n"
                 "LEFT JOIN models m ON m.id=d.model_id\n"
                 f"{join_dm}\n"
-                "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='mano_obra'"
+                f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {mo_filter}"
                 f"{where_i}\n"
                 "GROUP BY period, tipo_equipo\n"
                 "ORDER BY period ASC, monto_mo DESC\n"
             ), [since, until, *where_params]) or []
             rept = q((
-                f"SELECT {ym_qap} AS period, COALESCE(m.tipo_equipo,'') AS tipo_equipo, ROUND(SUM(qi.qty*qi.precio_u),2) AS monto_repuestos\n"
+                f"SELECT {ym_qap} AS period, COALESCE(m.tipo_equipo,'') AS tipo_equipo, ROUND(SUM({rep_amount}),2) AS monto_repuestos\n"
                 "FROM quote_items qi JOIN quotes q ON q.id=qi.quote_id\n"
                 "JOIN ingresos i ON i.id=q.ingreso_id\n"
                 "JOIN devices d ON d.id=i.device_id\n"
                 "LEFT JOIN models m ON m.id=d.model_id\n"
                 f"{join_dm}\n"
-                "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='repuesto'"
+                f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {rep_filter}"
                 f"{where_i}\n"
                 "GROUP BY period, tipo_equipo\n"
                 "ORDER BY period ASC, monto_repuestos DESC\n"
@@ -1756,25 +1817,25 @@ class MetricasSeriesView(APIView):
                 "ORDER BY period ASC, facturacion DESC\n"
             ), [since, until, *where_params]) or []
             moc = q((
-                f"SELECT {ym_qap} AS period, c.id AS cliente_id, COALESCE(c.razon_social,'') AS cliente_nombre, ROUND(SUM(qi.qty*qi.precio_u),2) AS monto_mo\n"
+                f"SELECT {ym_qap} AS period, c.id AS cliente_id, COALESCE(c.razon_social,'') AS cliente_nombre, ROUND(SUM({mo_amount}),2) AS monto_mo\n"
                 "FROM quote_items qi JOIN quotes q ON q.id=qi.quote_id\n"
                 "JOIN ingresos i ON i.id=q.ingreso_id\n"
                 "JOIN devices d ON d.id=i.device_id\n"
                 "JOIN customers c ON c.id=d.customer_id\n"
                 f"{join_dm}\n"
-                "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='mano_obra'"
+                f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {mo_filter}"
                 f"{where_i}\n"
                 "GROUP BY period, c.id, cliente_nombre\n"
                 "ORDER BY period ASC, monto_mo DESC\n"
             ), [since, until, *where_params]) or []
             repc = q((
-                f"SELECT {ym_qap} AS period, c.id AS cliente_id, COALESCE(c.razon_social,'') AS cliente_nombre, ROUND(SUM(qi.qty*qi.precio_u),2) AS monto_repuestos\n"
+                f"SELECT {ym_qap} AS period, c.id AS cliente_id, COALESCE(c.razon_social,'') AS cliente_nombre, ROUND(SUM({rep_amount}),2) AS monto_repuestos\n"
                 "FROM quote_items qi JOIN quotes q ON q.id=qi.quote_id\n"
                 "JOIN ingresos i ON i.id=q.ingreso_id\n"
                 "JOIN devices d ON d.id=i.device_id\n"
                 "JOIN customers c ON c.id=d.customer_id\n"
                 f"{join_dm}\n"
-                "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='repuesto'"
+                f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {rep_filter}"
                 f"{where_i}\n"
                 "GROUP BY period, c.id, cliente_nombre\n"
                 "ORDER BY period ASC, monto_repuestos DESC\n"
@@ -1792,6 +1853,8 @@ class MetricasSeriesView(APIView):
 class MetricasFinanzasView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request):
+        mo_amount, mo_filter = _revenue_sql("mano_obra")
+        rep_amount, rep_filter = _revenue_sql("repuesto")
         require_roles(request, ["jefe", "jefe_veedor"])
         since, until = _parse_range_params(request)
         join_dm, where_i, where_params = _filters_join_where(request)
@@ -1826,8 +1889,8 @@ class MetricasFinanzasView(APIView):
             "LEFT JOIN ("
             "  SELECT quote_id,\n"
             "         ROUND(SUM(qi.qty*qi.precio_u),2) AS subtotal,\n"
-            "         ROUND(SUM(CASE WHEN qi.tipo='mano_obra' THEN qi.qty*qi.precio_u ELSE 0 END),2) AS mano_obra,\n"
-            "         ROUND(SUM(CASE WHEN qi.tipo='repuesto' THEN qi.qty*qi.precio_u ELSE 0 END),2) AS repuestos,\n"
+            f"         ROUND(SUM({mo_amount}),2) AS mano_obra,\n"
+            f"         ROUND(SUM({rep_amount}),2) AS repuestos,\n"
             "         ROUND(SUM(CASE WHEN qi.tipo='repuesto' THEN qi.qty*COALESCE(qi.costo_u_neto, CASE WHEN cfg.mult > 0 THEN qi.precio_u / cfg.mult ELSE 0 END) ELSE 0 END),2) AS costo_repuestos\n"
             "  FROM quote_items qi\n"
             "  CROSS JOIN (SELECT COALESCE((SELECT multiplicador_general FROM repuestos_config ORDER BY id LIMIT 1), 1) AS mult) cfg\n"
@@ -1922,6 +1985,8 @@ class MetricasFinanzasView(APIView):
 class MetricasFinanzasLiberadosView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request):
+        mo_amount, mo_filter = _revenue_sql("mano_obra")
+        rep_amount, rep_filter = _revenue_sql("repuesto")
         require_roles(request, ["jefe", "jefe_veedor"])
         tz = timezone.get_current_timezone()
         month = (request.GET.get("month") or "").strip()
@@ -2017,8 +2082,8 @@ class MetricasFinanzasLiberadosView(APIView):
             "LEFT JOIN (\n"
             "  SELECT quote_id,\n"
             "         ROUND(SUM(qi.qty*qi.precio_u),2) AS subtotal,\n"
-            "         ROUND(SUM(CASE WHEN qi.tipo='mano_obra' THEN qi.qty*qi.precio_u ELSE 0 END),2) AS mano_obra,\n"
-            "         ROUND(SUM(CASE WHEN qi.tipo='repuesto' THEN qi.qty*qi.precio_u ELSE 0 END),2) AS repuestos,\n"
+            f"         ROUND(SUM({mo_amount}),2) AS mano_obra,\n"
+            f"         ROUND(SUM({rep_amount}),2) AS repuestos,\n"
             "         ROUND(SUM(CASE WHEN qi.tipo='repuesto' THEN qi.qty*COALESCE(qi.costo_u_neto, CASE WHEN cfg.mult > 0 THEN qi.precio_u / cfg.mult ELSE 0 END) ELSE 0 END),2) AS costo_repuestos\n"
             "    FROM quote_items qi\n"
             "    CROSS JOIN (SELECT COALESCE((SELECT multiplicador_general FROM repuestos_config ORDER BY id LIMIT 1), 1) AS mult) cfg\n"
@@ -2207,6 +2272,8 @@ class MetricasCalibracionView(APIView):
 class MetricasResumenView(APIView):
     permission_classes = [permissions.IsAuthenticated]
     def get(self, request):
+        mo_amount, mo_filter = _revenue_sql("mano_obra")
+        rep_amount, rep_filter = _revenue_sql("repuesto")
         require_roles(request, ["jefe"])  # solo Jefe
         since, until = _parse_range_params(request)
         join_dm, where_i, where_params = _filters_join_where(request)
@@ -2412,25 +2479,25 @@ class MetricasResumenView(APIView):
             "ORDER BY facturacion DESC\n"
         ), [since, until, *where_params]) or []
         util_mo_rows = q((
-            "SELECT i.asignado_a AS tecnico_id, COALESCE(u.nombre,'') AS tecnico_nombre, ROUND(SUM(qi.qty*qi.precio_u),2) AS utilidad_mo\n"
+            f"SELECT i.asignado_a AS tecnico_id, COALESCE(u.nombre,'') AS tecnico_nombre, ROUND(SUM({mo_amount}),2) AS utilidad_mo\n"
             "FROM quote_items qi\n"
             "JOIN quotes q ON q.id=qi.quote_id\n"
             "JOIN ingresos i ON i.id=q.ingreso_id\n"
             f"{join_dm}\n"
             "LEFT JOIN users u ON u.id=i.asignado_a\n"
-            "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='mano_obra'"
+            f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {mo_filter}"
             f"{where_i}\n"
             "GROUP BY i.asignado_a, tecnico_nombre\n"
             "ORDER BY utilidad_mo DESC\n"
         ), [since, until, *where_params]) or []
         rep_rows = q((
-            "SELECT i.asignado_a AS tecnico_id, COALESCE(u.nombre,'') AS tecnico_nombre, ROUND(SUM(qi.qty*qi.precio_u),2) AS ingreso_repuestos\n"
+            f"SELECT i.asignado_a AS tecnico_id, COALESCE(u.nombre,'') AS tecnico_nombre, ROUND(SUM({rep_amount}),2) AS ingreso_repuestos\n"
             "FROM quote_items qi\n"
             "JOIN quotes q ON q.id=qi.quote_id\n"
             "JOIN ingresos i ON i.id=q.ingreso_id\n"
             f"{join_dm}\n"
             "LEFT JOIN users u ON u.id=i.asignado_a\n"
-            "WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND qi.tipo='repuesto'"
+            f"WHERE q.estado='aprobado' AND q.fecha_aprobado BETWEEN %s AND %s AND {rep_filter}"
             f"{where_i}\n"
             "GROUP BY i.asignado_a, tecnico_nombre\n"
             "ORDER BY ingreso_repuestos DESC\n"

@@ -20,6 +20,7 @@ from ..notifications import (
     filter_email_recipients_by_preference,
     notify_presupuesto_aprobado,
     notify_presupuesto_rechazado_reparado,
+    resolve_notifications,
 )
 from ..quote_annulment_notifications import notify_quote_approved_annulled
 from ..quote_mg_notifications import notify_quote_mg_approved
@@ -932,6 +933,9 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
     selected_estado = _quote_estado_str(selected.get("estado"))
     head_estado = _quote_estado_str(head.get("estado"))
     is_editable = is_current and _quote_estado_for_response(selected_estado) == "pendiente"
+    technical_info = technical.quote_info(ingreso_id, head["quote_id"])
+    ingreso_estado = q("SELECT CAST(estado AS TEXT) AS estado FROM ingresos WHERE id=%s", [ingreso_id], one=True) or {}
+    ingreso_closed = ingreso_estado.get("estado") in technical.CLOSED_STATES
 
     return {
         "ingreso_id": ingreso_id,
@@ -957,9 +961,20 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
         "is_current": is_current,
         "is_editable": is_editable,
         "can_reject": is_current and _is_emitted_quote_state(head_estado),
-        "can_create_new_version": is_current and (head.get("estado") or "").strip() in {"rechazado", "presupuestado", "emitido", "aprobado"},
+        # Después de un rechazo siempre se puede armar otra versión. Sobre lo emitido o
+        # aprobado, solo cuando el técnico envió una ampliación; si no, primero se anula.
+        "can_create_new_version": is_current and (
+            head_estado == "rechazado"
+            or (
+                head_estado in {"presupuestado", "emitido", "aprobado"}
+                and bool(technical_info)
+                and technical_info["requiere_actualizacion"]
+                and technical_info["submitted_revision"] == technical_info["scope_revision"]
+            )
+        ),
+        "can_revert_rejection": is_current and head_estado == "rechazado" and not ingreso_closed,
         "items": items,
-        "technical": technical.quote_info(ingreso_id, head["quote_id"]),
+        "technical": technical_info,
         "versions": versions,
         "pdf_url": head.get("pdf_url") or "",
         "tot_repuestos": tot_rep,
@@ -975,8 +990,11 @@ def _clone_current_quote_version(ingreso_id: int) -> int:
         current = _get_current_quote_row(ingreso_id, for_update=True)
         if not current:
             raise ValidationError("Ingreso no encontrado o sin presupuesto")
-        if (current.get("estado") or "").strip() not in {"rechazado", "presupuestado", "emitido", "aprobado"}:
-            raise ValidationError("La versión vigente debe estar emitida, aprobada o rechazada.")
+        if (current.get("estado") or "").strip() != "rechazado":
+            raise ValidationError(
+                "Solo se puede crear una nueva versión cuando la vigente está rechazada. "
+                "Para modificar un presupuesto emitido o aprobado, primero anulalo."
+            )
 
         new_id = _clone_quote_version(current["id"])
         if technical.available():
@@ -1452,6 +1470,29 @@ class RechazarPresupuestoView(APIView):
                 [cobro_neto, current["id"], ingreso_id],
             )
 
+            superseded, ampliacion_motivo = _void_approval_replaced_by(
+                current["id"], current.get("version_num"), getattr(request.user, "id", None)
+            )
+            if superseded:
+                # El técnico pudo haber avanzado con lo aprobado: tiene que deshacerlo.
+                tecnico_a_avisar = ingreso_row.get("asignado_a")
+
+        if superseded:
+            try:
+                with transaction.atomic():
+                    notify_quote_approved_annulled(
+                        ingreso_id,
+                        superseded["id"],
+                        motivo=ampliacion_motivo,
+                        request=request,
+                        actor_name=getattr(request.user, "nombre", ""),
+                    )
+            except Exception:
+                logger.exception(
+                    "No se pudo avisar a Cobranzas de la aprobación anulada por el rechazo de la ampliación",
+                    extra={"ingreso_id": ingreso_id, "quote_id": superseded["id"]},
+                )
+
         if tecnico_a_avisar:
             actor_id = getattr(getattr(request, "user", None), "id", None)
             # Si el que rechaza es el propio técnico asignado ya sabe lo que hizo.
@@ -1464,6 +1505,63 @@ class RechazarPresupuestoView(APIView):
                         "No se pudo avisar al técnico que hay que deshacer la reparación",
                         extra={"ingreso_id": ingreso_id, "tecnico_id": tecnico_a_avisar},
                     )
+        return _quote_response(request, ingreso_id)
+
+
+class RevertirRechazoPresupuestoView(APIView):
+    """Deja sin efecto un rechazo: el cliente se arrepintió o se cargó por error."""
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, ingreso_id: int):
+        if not user_has_permission(request.user, "action.presupuesto.manage"):
+            raise PermissionDenied("Se requiere permiso para administrar presupuestos.")
+        with transaction.atomic():
+            ingreso_row = q(
+                "SELECT CAST(estado AS TEXT) AS estado FROM ingresos WHERE id=%s FOR UPDATE",
+                [ingreso_id],
+                one=True,
+            )
+            if not ingreso_row:
+                raise ValidationError("Ingreso no encontrado")
+            current = _get_current_quote_row(ingreso_id, for_update=True)
+            if not current or _quote_estado_str(current.get("estado")) != "rechazado":
+                raise ValidationError("Solo se puede revertir el rechazo de la versión vigente.")
+            if ingreso_row.get("estado") in technical.CLOSED_STATES:
+                raise ValidationError("La orden ya está cerrada: no se puede revertir el rechazo.")
+            _set_audit_user(request)
+            # La versión vuelve a quedar emitida tal como se le envió al cliente, para
+            # aprobarla o armar otra. El rechazo queda registrado en la auditoría.
+            exec_void(
+                "UPDATE quotes SET estado='presupuestado', fecha_rechazado=NULL, rechazo_comentario=NULL WHERE id=%s",
+                [current["id"]],
+            )
+            exec_void(
+                """
+                UPDATE ingresos
+                   SET presupuesto_estado='presupuestado',
+                       presupuesto_rechazado_cobro_neto=NULL,
+                       presupuesto_rechazado_quote_id=NULL,
+                       resolucion = CASE
+                           WHEN LOWER(COALESCE(resolucion,'')) = 'presupuesto_rechazado'
+                               THEN NULL
+                           ELSE resolucion
+                       END
+                 WHERE id=%s
+                """,
+                [ingreso_id],
+            )
+        # Si se le había pedido al técnico deshacer la reparación, ese aviso ya no corresponde.
+        try:
+            with transaction.atomic():
+                resolve_notifications(
+                    "presupuesto_rechazado_reparado", entity_type="ingreso", entity_id=ingreso_id
+                )
+        except Exception:
+            logger.exception(
+                "No se pudo cerrar el aviso de deshacer la reparación",
+                extra={"ingreso_id": ingreso_id},
+            )
         return _quote_response(request, ingreso_id)
 
 
@@ -1847,6 +1945,88 @@ class AprobarPresupuestoView(APIView):
         return _quote_response(request, ingreso_id)
 
 
+def _return_approved_quote_stock(qid: int, user_id) -> None:
+    """Devuelve al stock los repuestos que descontó la aprobación de una versión."""
+    items = q(
+        """
+        SELECT repuesto_id, SUM(qty) AS qty
+        FROM quote_items
+        WHERE quote_id=%s
+          AND tipo='repuesto'
+          AND repuesto_id IS NOT NULL
+        GROUP BY repuesto_id
+        """,
+        [qid],
+    ) or []
+    for it in items:
+        rep_id = it.get("repuesto_id")
+        if not rep_id:
+            continue
+        qty = money(it.get("qty") or 0)
+        if qty == 0:
+            continue
+
+        rep_row = q(
+            """
+            SELECT id, stock_on_hand
+            FROM catalogo_repuestos
+            WHERE id=%s
+            FOR UPDATE
+            """,
+            [rep_id],
+            one=True,
+        )
+        if not rep_row:
+            continue
+
+        stock_prev = money(rep_row.get("stock_on_hand") or 0)
+        delta = money(qty)
+        stock_new = money(stock_prev + delta)
+
+        exec_void(
+            "UPDATE catalogo_repuestos SET stock_on_hand=%s, updated_at=NOW() WHERE id=%s",
+            [stock_new, rep_id],
+        )
+        exec_void(
+            """
+            INSERT INTO repuestos_movimientos
+              (repuesto_id, tipo, qty, stock_prev, stock_new, ref_tipo, ref_id, created_by)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+            """,
+            [rep_id, "ingreso_anulacion_aprobado", delta, stock_prev, stock_new, "quote", qid, user_id],
+        )
+
+
+def _void_approval_replaced_by(rejected_quote_id: int, version_num, user_id):
+    """Rechazar una ampliación rechaza todo el presupuesto.
+
+    La versión aprobada que la ampliación reemplazaba deja de valer y sus repuestos
+    vuelven al stock. Si el cliente acepta solo una parte, se arma un presupuesto nuevo
+    con lo que aprueba. Devuelve la versión anulada y el motivo, o (None, None).
+    """
+    superseded = technical.superseded_approval(rejected_quote_id)
+    if not superseded:
+        return None, None
+    motivo = (
+        f"El cliente rechazó la ampliación (versión {version_num or 1}): "
+        "se rechazó todo el presupuesto."
+    )
+    _return_approved_quote_stock(superseded["id"], user_id)
+    if _quote_annulment_columns_available():
+        exec_void(
+            """
+            UPDATE quotes
+               SET estado='anulado', stock_applied=FALSE, anulacion_motivo=%s,
+                   fecha_anulado=now(), anulado_por=%s
+             WHERE id=%s
+            """,
+            [motivo, user_id, superseded["id"]],
+        )
+    else:
+        exec_void("UPDATE quotes SET estado='anulado', stock_applied=FALSE WHERE id=%s", [superseded["id"]])
+    return superseded, motivo
+
+
 class AnularPresupuestoView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -1896,63 +2076,7 @@ class AnularPresupuestoView(APIView):
             _set_audit_user(request)
 
             if current_estado == "aprobado":
-                items = q(
-                    """
-                    SELECT repuesto_id, SUM(qty) AS qty
-                    FROM quote_items
-                    WHERE quote_id=%s
-                      AND tipo='repuesto'
-                      AND repuesto_id IS NOT NULL
-                    GROUP BY repuesto_id
-                    """,
-                    [qid],
-                ) or []
-                for it in items:
-                    rep_id = it.get("repuesto_id")
-                    if not rep_id:
-                        continue
-                    qty = money(it.get("qty") or 0)
-                    if qty == 0:
-                        continue
-
-                    rep_row = q(
-                        """
-                        SELECT id, stock_on_hand
-                        FROM catalogo_repuestos
-                        WHERE id=%s
-                        FOR UPDATE
-                        """,
-                        [rep_id],
-                        one=True,
-                    )
-                    if not rep_row:
-                        continue
-
-                    stock_prev = money(rep_row.get("stock_on_hand") or 0)
-                    delta = money(qty)
-                    stock_new = money(stock_prev + delta)
-
-                    exec_void(
-                        "UPDATE catalogo_repuestos SET stock_on_hand=%s, updated_at=NOW() WHERE id=%s",
-                        [stock_new, rep_id],
-                    )
-                    exec_void(
-                        """
-                        INSERT INTO repuestos_movimientos
-                          (repuesto_id, tipo, qty, stock_prev, stock_new, ref_tipo, ref_id, created_by)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-                        """,
-                        [
-                            rep_id,
-                            "ingreso_anulacion_aprobado",
-                            delta,
-                            stock_prev,
-                            stock_new,
-                            "quote",
-                            qid,
-                            getattr(request.user, "id", None),
-                        ],
-                    )
+                _return_approved_quote_stock(qid, getattr(request.user, "id", None))
 
             # La versión anulada se conserva como histórica -con su fecha de
             # emisión, la de aprobación, su PDF y sus ítems- y lo que se edita a
@@ -1976,9 +2100,11 @@ class AnularPresupuestoView(APIView):
                 if current_estado != 'aprobado':
                     previous_approval = q("SELECT id FROM quotes WHERE ingreso_id=%s AND estado='aprobado' ORDER BY version_num DESC,id DESC LIMIT 1", [ingreso_id], one=True)
                     exec_void("UPDATE quotes SET supersedes_quote_id=%s WHERE id=%s", [previous_approval['id'] if previous_approval else None,replacement_id])
-                if q("SELECT ingreso_id FROM technical_interventions WHERE ingreso_id=%s", [ingreso_id], one=True):
-                    exec_void("DELETE FROM quote_items WHERE quote_id=%s", [replacement_id])
-                    technical.sync_draft(ingreso_id, replacement_id)
+                # El reemplazo conserva lo presupuestado (horas revisadas, bonificación y
+                # precio final): recalcularlo desde la carga técnica podía fallar o perder
+                # lo acordado, y en una OS cerrada ya no se puede volver a enviar.
+                technical.copy_quote(qid, replacement_id)
+                _refresh_quote_totals(replacement_id)
             if current_estado == "aprobado":
                 exec_void(
                     """

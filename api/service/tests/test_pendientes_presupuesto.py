@@ -16,7 +16,7 @@ from rest_framework.test import APIClient
 
 from service.auth import issue_token
 from service.models import User
-from service.views.colas_views import _SQL_PENDIENTES_PRESUPUESTO, _ids
+from service.views.colas_views import _ids, _sql_pendientes_presupuesto
 
 
 @skipUnless(connection.vendor == "postgresql", "Requiere PostgreSQL")
@@ -127,7 +127,7 @@ class PendientesPresupuestoTests(TestCase):
 
         # Verificar también el contador de colas del sidebar
         with connection.cursor() as cur:
-            cola_ids = _ids(cur, _SQL_PENDIENTES_PRESUPUESTO, [])
+            cola_ids = _ids(cur, _sql_pendientes_presupuesto(), [])
             self.assertIn(ingreso_id, cola_ids)
 
         colas_resp = self.client.get("/api/colas/novedades/", HTTP_HOST="localhost")
@@ -149,7 +149,7 @@ class PendientesPresupuestoTests(TestCase):
         self.assertIn(ingreso_id, [row["id"] for row in response.data])
 
         with connection.cursor() as cur:
-            cola_ids = _ids(cur, _SQL_PENDIENTES_PRESUPUESTO, [])
+            cola_ids = _ids(cur, _sql_pendientes_presupuesto(), [])
             self.assertIn(ingreso_id, cola_ids)
 
     def test_equipo_de_cliente_alquilado_sigue_fuera_de_pendientes(self):
@@ -167,7 +167,7 @@ class PendientesPresupuestoTests(TestCase):
         self.assertNotIn(ingreso_id, [row["id"] for row in response.data])
 
         with connection.cursor() as cur:
-            cola_ids = _ids(cur, _SQL_PENDIENTES_PRESUPUESTO, [])
+            cola_ids = _ids(cur, _sql_pendientes_presupuesto(), [])
             self.assertNotIn(ingreso_id, cola_ids)
 
     def test_no_aplica_directo_sin_quote_previa_y_quitar(self):
@@ -196,7 +196,7 @@ class PendientesPresupuestoTests(TestCase):
         self.assertNotIn(ingreso_id, [r["id"] for r in res_pend.data])
 
         with connection.cursor() as cur:
-            cola_ids = _ids(cur, _SQL_PENDIENTES_PRESUPUESTO, [])
+            cola_ids = _ids(cur, _sql_pendientes_presupuesto(), [])
             self.assertNotIn(ingreso_id, cola_ids)
 
         # Quitar 'No aplica' debe restaurar a pendiente
@@ -208,7 +208,7 @@ class PendientesPresupuestoTests(TestCase):
         self.assertIn(ingreso_id, [r["id"] for r in res_pend2.data])
 
         with connection.cursor() as cur:
-            cola_ids2 = _ids(cur, _SQL_PENDIENTES_PRESUPUESTO, [])
+            cola_ids2 = _ids(cur, _sql_pendientes_presupuesto(), [])
             self.assertIn(ingreso_id, cola_ids2)
 
     def test_equipo_con_presupuesto_no_aplica_no_aparece_en_pendientes(self):
@@ -226,7 +226,7 @@ class PendientesPresupuestoTests(TestCase):
         self.assertNotIn(ingreso_id, ids)
 
         with connection.cursor() as cur:
-            cola_ids = _ids(cur, _SQL_PENDIENTES_PRESUPUESTO, [])
+            cola_ids = _ids(cur, _sql_pendientes_presupuesto(), [])
             self.assertNotIn(ingreso_id, cola_ids)
 
     def test_equipo_en_estanteria_con_presupuesto_emitido_aparece_en_presupuestados(self):
@@ -275,7 +275,7 @@ class PendientesPresupuestoTests(TestCase):
         self.assertNotIn(no_aplica_id, ids)
 
         with connection.cursor() as cur:
-            cola_ids = _ids(cur, _SQL_PENDIENTES_PRESUPUESTO, [])
+            cola_ids = _ids(cur, _sql_pendientes_presupuesto(), [])
             self.assertIn(pendiente_id, cola_ids)
             self.assertNotIn(no_aplica_id, cola_ids)
 
@@ -289,7 +289,7 @@ class PendientesPresupuestoTests(TestCase):
                     ubicacion_nombre="Estantería de Alquiler",
                 )
                 with connection.cursor() as cur:
-                    cola_ids = _ids(cur, _SQL_PENDIENTES_PRESUPUESTO, [])
+                    cola_ids = _ids(cur, _sql_pendientes_presupuesto(), [])
                     self.assertNotIn(ingreso_id, cola_ids)
 
     def test_mg_alquilado_se_reconoce_por_el_codigo_no_solo_por_el_motivo(self):
@@ -310,7 +310,7 @@ class PendientesPresupuestoTests(TestCase):
         self.assertIn(ingreso_id, [row["id"] for row in response.data])
 
         with connection.cursor() as cur:
-            self.assertIn(ingreso_id, _ids(cur, _SQL_PENDIENTES_PRESUPUESTO, []))
+            self.assertIn(ingreso_id, _ids(cur, _sql_pendientes_presupuesto(), []))
 
     def test_no_se_repara_con_presupuesto_emitido_aparece_en_presupuestados(self):
         """La salida la frena el presupuesto emitido: si no figura acá, nadie lo resuelve."""

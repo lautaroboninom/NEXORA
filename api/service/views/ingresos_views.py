@@ -1785,10 +1785,7 @@ class PendientesPresupuestoView(APIView):
         owner_list_sql = _owner_list_select_sql()
         from .. import technical_interventions as technical
         has_technical = technical.available()
-        technical_extra = """ OR EXISTS (
-          SELECT 1 FROM technical_interventions ti WHERE ti.ingreso_id=t.id
-          AND ti.scope_revision IS DISTINCT FROM q.technical_revision
-        )""" if has_technical else ""
+        technical_extra = technical.PENDING_QUEUE_EXTRA_SQL if has_technical else ""
         with connection.cursor() as cur:
             _set_audit_user(request)
             cur.execute(
@@ -8535,7 +8532,10 @@ class IngresoDetalleView(APIView):
             except Exception:
                 prev = None
             if prev:
-                row["garantia_reparacion_trabajos"] = prev.get("trabajos_realizados")
+                from .. import technical_interventions as technical
+                row["garantia_reparacion_trabajos"] = technical.performed_work_text(
+                    prev["id"], prev.get("trabajos_realizados")
+                ) or None
             else:
                 row["garantia_reparacion_trabajos"] = None
         row["os"] = os_label(row["id"])

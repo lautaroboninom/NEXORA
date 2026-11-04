@@ -139,6 +139,22 @@ BEGIN
   END IF;
 END $$;
 
+-- Presupuesto sustituido: la versión aprobada o emitida que reemplaza una ampliación de la carga técnica.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'quote_estado') THEN
+    IF NOT EXISTS (
+      SELECT 1
+        FROM pg_type t
+        JOIN pg_enum e ON e.enumtypid = t.oid
+       WHERE t.typname = 'quote_estado'
+         AND e.enumlabel = 'sustituido'
+    ) THEN
+      ALTER TYPE quote_estado ADD VALUE 'sustituido';
+    END IF;
+  END IF;
+END $$;
+
 -- Corrección idempotente para bases existentes creadas con etiquetas de enum mal codificadas.
 DO $$
 DECLARE
@@ -3741,7 +3757,6 @@ CREATE TABLE IF NOT EXISTS technical_billing_config (
 );
 ALTER TABLE technical_labor_rates ADD COLUMN IF NOT EXISTS hora_desde_septima NUMERIC(12,2) NULL CHECK (hora_desde_septima >= 0);
 ALTER TABLE technical_labor_rates ADD COLUMN IF NOT EXISTS marca TEXT NULL CHECK (marca IS NULL OR BTRIM(marca) <> '');
-CREATE UNIQUE INDEX IF NOT EXISTS uq_technical_labor_brand ON technical_labor_rates (LOWER(BTRIM(marca))) WHERE marca IS NOT NULL;
 INSERT INTO technical_billing_config(id) VALUES (1) ON CONFLICT DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS technical_interventions (
@@ -3807,6 +3822,29 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_quote_technical_item ON quote_items(quote_i
 ALTER TABLE technical_interventions ADD COLUMN IF NOT EXISTS id INTEGER GENERATED ALWAYS AS IDENTITY UNIQUE;
 ALTER TABLE technical_labor_rates ADD COLUMN IF NOT EXISTS id INTEGER GENERATED ALWAYS AS IDENTITY UNIQUE;
 
+-- Tarifas por alcance: tipo de equipo, marca (en todos sus tipos o en uno), modelo y
+-- variante. Al presupuestar gana la más específica que coincide con el equipo.
+ALTER TABLE technical_labor_rates ADD COLUMN IF NOT EXISTS modelo_id INTEGER NULL REFERENCES models(id) ON DELETE CASCADE;
+ALTER TABLE technical_labor_rates ADD COLUMN IF NOT EXISTS variante TEXT NULL CHECK (variante IS NULL OR BTRIM(variante) <> '');
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+             WHERE c.conrelid='technical_labor_rates'::regclass AND c.contype='p' AND a.attname='tipo_equipo') THEN
+    ALTER TABLE technical_labor_rates DROP CONSTRAINT technical_labor_rates_pkey;
+    ALTER TABLE technical_labor_rates ALTER COLUMN tipo_equipo DROP NOT NULL;
+    -- Hasta acá una tarifa de marca valía para todos los tipos de la marca y su tipo era solo la clave.
+    UPDATE technical_labor_rates SET tipo_equipo=NULL WHERE marca IS NOT NULL;
+    ALTER TABLE technical_labor_rates ADD CONSTRAINT technical_labor_rates_pkey PRIMARY KEY (id);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='ck_technical_labor_scope') THEN
+    ALTER TABLE technical_labor_rates ADD CONSTRAINT ck_technical_labor_scope CHECK (
+      (modelo_id IS NULL AND variante IS NULL AND (tipo_equipo IS NOT NULL OR marca IS NOT NULL))
+      OR (modelo_id IS NOT NULL AND tipo_equipo IS NULL AND marca IS NULL));
+  END IF;
+END $$;
+DROP INDEX IF EXISTS uq_technical_labor_brand;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_technical_labor_scope ON technical_labor_rates
+  (COALESCE(tipo_equipo,''),COALESCE(LOWER(BTRIM(marca)),''),COALESCE(modelo_id,0),COALESCE(LOWER(BTRIM(variante)),''));
+
 -- Auditar tiempos, alcance, altas y tarifas con el mismo mecanismo que el resto de NEXORA.
 DO $$ DECLARE tabla TEXT; BEGIN
  IF to_regprocedure('audit.log_row_change()') IS NOT NULL THEN
@@ -3833,8 +3871,9 @@ DO $$ BEGIN
 
   -- Valores impresos aumentados una sola vez en un 34 % y redondeados a centavos.
   -- Los alias conservan las denominaciones existentes del catálogo de equipos.
+  -- La tarifa de Inogen vale para todos los tipos de equipo de la marca.
   INSERT INTO technical_labor_rates(tipo_equipo,marca,primera_hora,hora_adicional,hora_desde_septima)
-  SELECT LOWER(item.nombre),rates.marca,rates.primera,rates.adicional,rates.septima
+  SELECT CASE WHEN rates.marca IS NULL THEN LOWER(item.nombre) END,rates.marca,rates.primera,rates.adicional,rates.septima
   FROM (VALUES
     (24909.21,10073.57,6959.92,NULL::TEXT,ARRAY['Aspirador','Aspirador a baterías']),
     (29539.39,11428.93,9670.63,NULL::TEXT,ARRAY['Bomba de alimentación','Bomba de alimentacion','Bomba de aspiración de drenaje','Bomba de aspiracion de drenaje','Bomba de infusión','Cabezales de bomba']),

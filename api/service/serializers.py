@@ -319,6 +319,7 @@ class QuoteDetailSerializer(serializers.Serializer):
     is_editable = serializers.BooleanField(required=False)
     can_reject = serializers.BooleanField(required=False)
     can_create_new_version = serializers.BooleanField(required=False)
+    can_revert_rejection = serializers.BooleanField(required=False)
     items = QuoteItemSerializer(many=True)
     versions = QuoteVersionSummarySerializer(many=True, required=False)
     pdf_url = serializers.CharField(required=False, allow_blank=True)

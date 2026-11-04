@@ -27,6 +27,12 @@ REMITO_PDF_INGRESS_ROLES = ("admin", "supervisor", "jefe", "jefe_veedor", "jefe_
 REMITO_PDF_DELIVERY_DEFAULT_ROLES = ("admin", "recepcion", "cobranzas")
 REMITO_PDF_INGRESS_DEFAULT_ROLES = ("admin", "recepcion", "cobranzas")
 REMITO_PDF_CHANNELS = ("email",)
+# Las altas del catálogo técnico llegan a quien tiene el permiso efectivo de presupuestar o
+# a quien las pidió, que puede ser cualquier rol con una excepción de permisos. Quedan
+# afuera solo los roles que no trabajan con la carga técnica.
+TECHNICAL_CATALOG_NOTIFICATION_ROLES = (
+    "tecnico", "jefe", "jefe_veedor", "jefe_suplente", "admin", "supervisor", "ventas",
+)
 
 
 NOTIFICATION_CATALOG = [
@@ -138,8 +144,8 @@ NOTIFICATION_CATALOG = [
         "description": "Trabajo o repuesto solicitado por un técnico, para que lo revise quien presupuesta.",
         "group": "Presupuestos",
         # La audiencia se limita además por permiso efectivo en technical_catalog_notifications.
-        "default_roles": ["jefe", "jefe_suplente"],
-        "allowed_roles": MANAGEMENT_NOTIFICATION_ROLES,
+        "default_roles": TECHNICAL_CATALOG_NOTIFICATION_ROLES,
+        "allowed_roles": TECHNICAL_CATALOG_NOTIFICATION_ROLES,
         "channels": ("bell",),
     },
     {
@@ -148,8 +154,8 @@ NOTIFICATION_CATALOG = [
         "description": "Aprobación o rechazo de un trabajo o repuesto que solicitaste.",
         "group": "Presupuestos",
         # Responde a quien pidió el alta: el técnico asignado o quien presupuesta.
-        "default_roles": [*TECHNICAL_NOTIFICATION_ROLES, "admin", "supervisor", "ventas"],
-        "allowed_roles": (*TECHNICAL_NOTIFICATION_ROLES, "admin", "supervisor", "ventas"),
+        "default_roles": TECHNICAL_CATALOG_NOTIFICATION_ROLES,
+        "allowed_roles": TECHNICAL_CATALOG_NOTIFICATION_ROLES,
         "channels": ("bell",),
     },
     {

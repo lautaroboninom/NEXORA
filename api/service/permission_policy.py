@@ -7,7 +7,27 @@
 # - string: single required permission
 # - list[str]: OR semantics (any permission grants access)
 VIEW_PERMISSION_MATRIX = {
-    "TechnicalInterventionView": {"GET": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"], "PATCH": "action.ingreso.edit_diagnosis"},
+    # La intervención no tiene importes: la ve quien puede abrir la hoja de servicio y la
+    # modifican el técnico asignado y quien presupuesta (se controla en technical_interventions).
+    "TechnicalInterventionView": {
+        "GET": [
+            "page.ingresos_history",
+            "page.work_queues",
+            "page.budget_queues",
+            "page.logistics",
+            "page.liberados",
+            "page.service_sheet_principal",
+            "action.ingreso.edit_basics",
+            "action.ingreso.edit_diagnosis",
+            "action.ingreso.edit_location",
+            "action.ingreso.edit_delivery",
+            "action.ingreso.manage_derivations",
+            "action.ingreso.repair_transitions",
+            "action.ingreso.baja_alta",
+            "action.presupuesto.manage",
+        ],
+        "PATCH": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"],
+    },
     "TechnicalSubmitView": {"POST": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"]},
     "TechnicalPartsView": {"GET": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"]},
     "TechnicalInterventionWorksView": {"GET": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"]},
@@ -282,13 +302,15 @@ VIEW_PERMISSION_MATRIX = {
     "ServiceOrderBillingInvoiceView": {"POST": "action.billing.register_os_invoice"},
     "ServiceOrderBillingPdfView": {"GET": "action.billing.view"},
     # Presupuestos
-    "QuoteDetailView": {"GET": ["page.budget_queues", "action.presupuesto.manage", "action.presupuesto.view_costs"]},
+    # page.ingresos_history: el cobro de presupuesto rechazado de Diagnóstico toma de acá su referencia.
+    "QuoteDetailView": {"GET": ["page.ingresos_history", "page.budget_queues", "action.presupuesto.manage", "action.presupuesto.view_costs"]},
     "QuoteItemsView": {"POST": "action.presupuesto.manage"},
     "QuoteItemDetailView": {"PATCH": "action.presupuesto.manage", "DELETE": "action.presupuesto.manage"},
     "QuoteResumenView": {"PATCH": "action.presupuesto.manage"},
     "EmitirPresupuestoView": {"POST": "action.presupuesto.manage"},
     "AprobarPresupuestoView": {"POST": "action.presupuesto.manage"},
     "RechazarPresupuestoView": {"POST": "action.presupuesto.manage"},
+    "RevertirRechazoPresupuestoView": {"POST": "action.presupuesto.manage"},
     "QuoteVersionesView": {"POST": "action.presupuesto.manage"},
     "AnularPresupuestoView": {"POST": "action.presupuesto.manage"},
     "NoAplicaPresupuestoView": {"POST": "action.presupuesto.manage"},

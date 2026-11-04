@@ -474,6 +474,19 @@ def equipment_label(row: dict[str, Any]) -> str:
     ) or "Equipo"
 
 
+def _with_performed_work(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Trabajos realizados: el texto anterior de la orden y lo realizado en la carga técnica."""
+    from . import technical_interventions as technical
+
+    texts = technical.performed_work_texts(
+        [int(row.get("ingreso_id")) for row in rows],
+        {int(row.get("ingreso_id")): row.get("trabajos_realizados") for row in rows},
+    )
+    for row in rows:
+        row["trabajos_realizados"] = texts.get(int(row.get("ingreso_id")), row.get("trabajos_realizados"))
+    return rows
+
+
 def _format_service_order_item(
     row: dict[str, Any],
     *,
@@ -570,7 +583,7 @@ def list_service_orders_to_bill(filters: dict[str, Any] | None = None) -> dict[s
         """,
         [*params, limit],
     ) or []
-    items = [_format_service_order_item(row) for row in rows]
+    items = [_format_service_order_item(row) for row in _with_performed_work(rows)]
     return {"items": items, "total": len(items)}
 
 
@@ -581,7 +594,7 @@ def get_service_order_billing_item(ingreso_id: int, *, include_invoiced: bool = 
     if not include_invoiced:
         where.append("NULLIF(TRIM(COALESCE(t.factura_numero, '')), '') IS NULL")
     row = q(f"{sql} WHERE {' AND '.join(where)} LIMIT 1", params, one=True)
-    return _format_service_order_item(row, include_budget_items=True) if row else None
+    return _format_service_order_item(_with_performed_work([row])[0], include_budget_items=True) if row else None
 
 
 @transaction.atomic

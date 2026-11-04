@@ -64,11 +64,9 @@ class Command(BaseCommand):
                 for alias in aliases:
                     if name!='Inogen':
                         exec_void('INSERT INTO catalogo_tipos_equipo(nombre) VALUES (%s) ON CONFLICT DO NOTHING',[alias])
-                    exec_void('''INSERT INTO technical_labor_rates(tipo_equipo,marca,primera_hora,hora_adicional,hora_desde_septima)
-                        VALUES (LOWER(%s),%s,%s,%s,%s) ON CONFLICT (tipo_equipo) DO UPDATE
-                        SET marca=EXCLUDED.marca,primera_hora=EXCLUDED.primera_hora,hora_adicional=EXCLUDED.hora_adicional,
-                            hora_desde_septima=EXCLUDED.hora_desde_septima,updated_at=now()''',
-                        [alias,'Inogen' if name=='Inogen' else None,first,following,seventh])
+                    # La tarifa de Inogen vale para todos los tipos de equipo de la marca.
+                    scope = (None,'Inogen',None,None) if name=='Inogen' else (alias.lower(),None,None,None)
+                    technical.save_rate(scope,first,following,seventh)
             refreshed = []
             if options['refresh_drafts']:
                 pending = q('''SELECT q.ingreso_id FROM quotes q JOIN technical_interventions t ON t.ingreso_id=q.ingreso_id

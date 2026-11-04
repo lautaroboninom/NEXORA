@@ -130,7 +130,7 @@ def _fecha_txt(fecha_evento=None) -> str:
 
 
 def _ingreso_info(ingreso_id: int) -> dict:
-    return (
+    info = (
         q(
             """
             SELECT c.razon_social AS cliente,
@@ -159,6 +159,11 @@ def _ingreso_info(ingreso_id: int) -> dict:
         )
         or {}
     )
+    if info:
+        from . import technical_interventions as technical
+
+        info["trabajos_realizados"] = technical.performed_work_text(ingreso_id, info.get("trabajos_realizados"))
+    return info
 
 
 def _device_info(device_id: int) -> dict:

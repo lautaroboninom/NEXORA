@@ -273,11 +273,13 @@ import { apiErrorMessage, errorTextFromData, looksLikeHtmlResponse } from "./htt
   }
 
   /* ===== Wrapper HTTP ===== */
-  async function http(path, { method = "GET", body, headers, skipBejermanActivity = false, bejermanActivity = null } = {}) {
+  async function http(path, { method = "GET", body, headers, skipBejermanActivity = false, bejermanActivity = null, keepalive = false } = {}) {
     const endBejermanActivity = beginBejermanActivity(path, { method, skipBejermanActivity, bejermanActivity });
     try {
       const res = await fetch(`${BASE}${path}`, {
         method,
+        // keepalive: el pedido termina aunque se cierre la pestaña (autoguardado al salir).
+        keepalive,
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
@@ -1540,6 +1542,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const postQuoteRechazar = (ingresoId, payload = {}) =>
     api.post(`/api/quotes/${ingresoId}/rechazar/`, payload);
 
+  export const postQuoteRevertirRechazo = (ingresoId) =>
+    api.post(`/api/quotes/${ingresoId}/revertir-rechazo/`);
+
   export const postQuoteNuevaVersion = (ingresoId) =>
     api.post(`/api/quotes/${ingresoId}/versiones/`);
 
@@ -1678,7 +1683,7 @@ export const postModelo = (brandId, payloadOrNombre) => {
 
 // Carga técnica: estos recursos no entregan información comercial.
 export const getTechnicalIntervention = (id) => api.get(`/api/ingresos/${id}/intervencion/`);
-export const saveTechnicalIntervention = (id, data) => api.patch(`/api/ingresos/${id}/intervencion/`, data);
+export const saveTechnicalIntervention = (id, data, opts) => api.patch(`/api/ingresos/${id}/intervencion/`, data, opts);
 export const submitTechnicalIntervention = (id, revision) => api.post(`/api/ingresos/${id}/intervencion/enviar/`, { revision });
 export const getTechnicalWorks = (all = false) => api.get(`/api/catalogo-trabajos/${all ? '?todos=1' : ''}`);
 export const createTechnicalWork = (nombre) => api.post('/api/catalogo-trabajos/', { nombre });

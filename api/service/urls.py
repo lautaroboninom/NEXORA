@@ -7,7 +7,7 @@ from .views import (
     # flujo ingresos / ténico
     MisPendientesView,
     EmitirPresupuestoView, AprobarPresupuestoView, QuotePdfView,
-    NoAplicaPresupuestoView, QuitarNoAplicaPresupuestoView, RechazarPresupuestoView, QuoteVersionesView,
+    NoAplicaPresupuestoView, QuitarNoAplicaPresupuestoView, RechazarPresupuestoView, RevertirRechazoPresupuestoView, QuoteVersionesView,
     PendientesPresupuestoView, PresupuestadosView, PresupuestadosExportView,
     MarcarReparadoView, MarcarParaRepararView, QuitarRepararView, MarcarControladoSinDefectoView, MarcarNoSeReparaView, QuitarEstadoFinalReparacionView, EntregarIngresoView, GarantiaReparacionCheckView, GarantiaFabricaCheckView,
     HabilitarReparacionCotizacionView,
@@ -353,6 +353,7 @@ urlpatterns = [
     path("quotes/<int:ingreso_id>/emitir/", EmitirPresupuestoView.as_view()),
     path("quotes/<int:ingreso_id>/aprobar/", AprobarPresupuestoView.as_view()),
     path("quotes/<int:ingreso_id>/rechazar/", RechazarPresupuestoView.as_view()),
+    path("quotes/<int:ingreso_id>/revertir-rechazo/", RevertirRechazoPresupuestoView.as_view()),
     path("quotes/<int:ingreso_id>/versiones/", QuoteVersionesView.as_view()),
     path("quotes/<int:ingreso_id>/no-aplica/", NoAplicaPresupuestoView.as_view()),
     path("quotes/<int:ingreso_id>/no-aplica/quitar/", QuitarNoAplicaPresupuestoView.as_view()),

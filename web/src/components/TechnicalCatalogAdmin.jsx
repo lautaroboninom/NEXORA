@@ -4,8 +4,20 @@ import { useAuth } from "../context/AuthContext";
 import { can, PERMISSION_CODES } from "../lib/permissions";
 import { getTechnicalRates, saveTechnicalRates, getTechnicalWorks, createTechnicalWork, patchTechnicalWork, getTechnicalCatalogRequests, resolveTechnicalCatalogRequest, getTechnicalParts } from "../lib/api";
 
-const newRate = { tipo_equipo: "", marca: "", primera_hora: "", hora_adicional: "", hora_desde_septima: "" };
-const editableRate = (row) => ({ ...row, marca: row.marca || "", hora_desde_septima: row.hora_desde_septima ?? row.hora_adicional });
+// Alcances de una tarifa, de menor a mayor prioridad: tipo de equipo, marca (en todos sus
+// tipos o en uno), modelo y variante del modelo. Al presupuestar gana la más específica.
+const newRate = { id: null, nivel: "tipo", tipo_equipo: "", marca: "", todos_los_tipos: true, modelo_id: "", variante: "",
+  primera_hora: "", hora_adicional: "", hora_desde_septima: "" };
+const editableRate = (row) => ({ ...newRate, ...row, nivel: row.modelo_id ? "modelo" : row.marca ? "marca" : "tipo",
+  tipo_equipo: row.tipo_equipo || "", marca: row.marca || "", todos_los_tipos: Boolean(row.marca && !row.tipo_equipo),
+  modelo_id: row.modelo_id ?? "", variante: row.variante || "", hora_desde_septima: row.hora_desde_septima ?? row.hora_adicional });
+
+function ratePayload(rate) {
+  const base = { id: rate.id || null, primera_hora: rate.primera_hora, hora_adicional: rate.hora_adicional, hora_desde_septima: rate.hora_desde_septima };
+  if (rate.nivel === "modelo") return { ...base, modelo_id: rate.modelo_id, variante: rate.variante };
+  if (rate.nivel === "marca") return { ...base, marca: rate.marca, todos_los_tipos: rate.todos_los_tipos, tipo_equipo: rate.todos_los_tipos ? "" : rate.tipo_equipo };
+  return { ...base, tipo_equipo: rate.tipo_equipo };
+}
 
 export default function TechnicalCatalogAdmin({ onUpdated }) {
   const { user } = useAuth();
@@ -150,17 +162,28 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
             </form>
           </div>}
         </section>
-        <section><h3 className="font-semibold mb-2">Tarifas por tipo de equipo</h3><p className="text-sm text-slate-600 mb-3">Importes netos en pesos. Mínimo de una hora; luego se aplica la fracción proporcional del tramo correspondiente. Una tarifa por marca tiene prioridad sobre el tipo de equipo.</p>
-          <form className="flex flex-wrap gap-3 items-end" onSubmit={(e) => { e.preventDefault(); run(() => saveTechnicalRates(rate)); }}>
-            <label className="text-sm">Tipo de equipo<input required list="technical-equipment-types" className="block border rounded p-2" value={rate.tipo_equipo} onChange={(e) => { const match = data.tarifas.find((row) => row.tipo_equipo === e.target.value.toLowerCase()); setRate(match ? editableRate(match) : { ...rate, tipo_equipo: e.target.value }); }} />
-              <datalist id="technical-equipment-types">{data.tipos_equipo.map((row) => <option key={row.nombre} value={row.nombre} />)}</datalist></label>
-            <label className="text-sm">Marca (opcional)<input className="block border rounded p-2 w-36" value={rate.marca} onChange={(e) => setRate({ ...rate, marca: e.target.value })} placeholder="Ej.: Inogen" /></label>
+        <section><h3 className="font-semibold mb-2">Tarifas de mano de obra</h3><p className="text-sm text-slate-600 mb-3">Importes netos en pesos. Mínimo de una hora; luego se aplica la fracción proporcional del tramo correspondiente. Prioridad, de menor a mayor: tipo de equipo, marca en todos sus tipos, marca en un tipo, modelo y variante. Para cada equipo se usa la más específica.</p>
+          <form className="flex flex-wrap gap-3 items-end" onSubmit={(e) => { e.preventDefault(); run(async () => { await saveTechnicalRates(ratePayload(rate)); setRate(newRate); }); }}>
+            <label className="text-sm">Alcance<select className="block border rounded p-2" value={rate.nivel} onChange={(e) => setRate({ ...rate, nivel: e.target.value })}>
+              <option value="tipo">Tipo de equipo</option><option value="marca">Marca</option><option value="modelo">Modelo o variante</option></select></label>
+            {rate.nivel === "marca" && <label className="text-sm">Marca<input required list="technical-rate-brands" className="block border rounded p-2 w-40" value={rate.marca} onChange={(e) => setRate({ ...rate, marca: e.target.value })} placeholder="Ej.: Inogen" />
+              <datalist id="technical-rate-brands">{(data.marcas || []).map((row) => <option key={row.nombre} value={row.nombre} />)}</datalist></label>}
+            {rate.nivel === "marca" && <label className="text-sm flex items-center gap-2 pb-2"><input type="checkbox" checked={rate.todos_los_tipos} onChange={(e) => setRate({ ...rate, todos_los_tipos: e.target.checked })} />Vale para todos los tipos de equipo de la marca</label>}
+            {(rate.nivel === "tipo" || (rate.nivel === "marca" && !rate.todos_los_tipos)) && <label className="text-sm">Tipo de equipo<input required list="technical-equipment-types" className="block border rounded p-2" value={rate.tipo_equipo} onChange={(e) => setRate({ ...rate, tipo_equipo: e.target.value })} />
+              <datalist id="technical-equipment-types">{data.tipos_equipo.map((row) => <option key={row.nombre} value={row.nombre} />)}</datalist></label>}
+            {rate.nivel === "modelo" && <label className="text-sm">Modelo<select required className="block border rounded p-2 max-w-xs" value={rate.modelo_id} onChange={(e) => setRate({ ...rate, modelo_id: e.target.value, variante: "" })}>
+              <option value="">Elegí el modelo</option>
+              {(data.modelos || []).map((row) => <option key={row.id} value={row.id}>{[row.marca, row.nombre].filter(Boolean).join(" ")}{row.tipo_equipo ? ` (${row.tipo_equipo})` : ""}</option>)}</select></label>}
+            {rate.nivel === "modelo" && <label className="text-sm">Variante (opcional)<input list="technical-rate-variants" className="block border rounded p-2 w-40" value={rate.variante} onChange={(e) => setRate({ ...rate, variante: e.target.value })} />
+              <datalist id="technical-rate-variants">{(data.variantes || []).filter((row) => String(row.modelo_id) === String(rate.modelo_id)).map((row) => <option key={row.variante} value={row.variante} />)}</datalist></label>}
             <label className="text-sm">Primera hora<input required type="number" step="0.01" min="0" className="block border rounded p-2 w-36" value={rate.primera_hora} onChange={(e) => setRate({ ...rate, primera_hora: e.target.value })} /></label>
             <label className="text-sm">De la 2.ª a la 6.ª hora<input required type="number" step="0.01" min="0" className="block border rounded p-2 w-36" value={rate.hora_adicional} onChange={(e) => setRate({ ...rate, hora_adicional: e.target.value })} /></label>
             <label className="text-sm">Desde la 7.ª hora<input required type="number" step="0.01" min="0" className="block border rounded p-2 w-36" value={rate.hora_desde_septima} onChange={(e) => setRate({ ...rate, hora_desde_septima: e.target.value })} /></label>
-            <button disabled={busy} className="border rounded px-3 py-2">Guardar tarifa</button>
+            <button disabled={busy} className="border rounded px-3 py-2">{rate.id ? "Guardar cambios" : "Guardar tarifa"}</button>
+            {rate.id && <button type="button" disabled={busy} className="border rounded px-3 py-2" onClick={() => setRate(newRate)}>Nueva tarifa</button>}
+            {rate.id && <button type="button" disabled={busy} className="text-red-700 underline p-2" onClick={() => { if (confirm("¿Quitar esta tarifa? Los equipos que la usaban pasan a la tarifa del nivel anterior.")) run(async () => { await saveTechnicalRates({ eliminar_tarifa_id: rate.id }); setRate(newRate); }); }}>Quitar tarifa</button>}
           </form>
-          <ul className="text-sm space-y-1 mt-3">{data.tarifas.map((row) => <li key={row.tipo_equipo}><button type="button" className="text-blue-700 underline text-left" onClick={() => setRate(editableRate(row))}>{row.tipo_equipo}{row.marca ? ` (marca: ${row.marca})` : ""}</button>: primera hora $ {row.primera_hora}; de la 2.ª a la 6.ª $ {row.hora_adicional}; desde la 7.ª $ {row.hora_desde_septima ?? row.hora_adicional}</li>)}</ul>
+          <ul className="text-sm space-y-1 mt-3">{data.tarifas.map((row) => <li key={row.id}><button type="button" className="text-blue-700 underline text-left" onClick={() => setRate(editableRate(row))}>{row.alcance}</button>: primera hora $ {row.primera_hora}; de la 2.ª a la 6.ª $ {row.hora_adicional}; desde la 7.ª $ {row.hora_desde_septima ?? row.hora_adicional}</li>)}</ul>
         </section>
         <section><h3 className="font-semibold mb-2">Precios finales por reparación</h3>
           <p className="text-sm text-slate-600 mb-3">Cubren todos los repuestos y la mano de obra de la orden. Se cobran una sola vez por reparación, sin sumar las horas. Dejá el importe vacío para retirar el precio fijo de un trabajo.</p>

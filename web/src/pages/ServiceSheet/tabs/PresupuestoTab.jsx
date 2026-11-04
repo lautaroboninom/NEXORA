@@ -14,6 +14,7 @@ import {
   postQuoteEmitir,
   postQuoteAprobar,
   postQuoteRechazar,
+  postQuoteRevertirRechazo,
   postQuoteAnular,
   postQuoteNuevaVersion,
   postQuoteNoAplica,
@@ -697,6 +698,23 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     }
   }
 
+  async function revertirRechazo() {
+    const vuelve = isCotizacion ? "La cotización vuelve a quedar emitida para aprobarla" : "El presupuesto vuelve a quedar emitido para aprobarlo";
+    if (!confirm(`¿Revertir el rechazo? ${vuelve} y se quita el cobro de la revisión.`)) return;
+    try {
+      setCreandoVersion(true);
+      setQErr("");
+      const r = await postQuoteRevertirRechazo(id);
+      setSelectedQuoteId(null);
+      setQuote(r);
+      if (typeof refreshIngreso === "function") await refreshIngreso();
+    } catch (e) {
+      setQErr(e?.message || "No se pudo revertir el rechazo");
+    } finally {
+      setCreandoVersion(false);
+    }
+  }
+
   async function crearNuevaVersion() {
     try {
       setCreandoVersion(true);
@@ -933,6 +951,11 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
             type="button"
           >
             {anulando ? "Anulando..." : `Anular ${tituloDoc}`}
+          </button>
+        )}
+        {canManagePresupuesto && quote?.is_current && quote?.can_revert_rejection && (
+          <button className="bg-amber-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={revertirRechazo} disabled={creandoVersion} type="button">
+            {creandoVersion ? "Revirtiendo..." : "Revertir rechazo"}
           </button>
         )}
         {canManagePresupuesto && !quote?.technical && quote?.is_current && quote?.can_create_new_version && (

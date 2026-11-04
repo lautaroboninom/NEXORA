@@ -68,8 +68,9 @@ export default function TechnicalQuoteReview({ ingresoId, quote, editable, onUpd
           : <LaborHoursInput value={hours} onChange={setHours} disabled={!editable || busy} />}
         {editable && <button disabled={busy} className="rounded border bg-white px-3 py-2 text-sm">Actualizar cálculo</button>}
       </div>
-      {!labor.sin_falla && !fixedWork && <p className="text-xs text-slate-600">Primera hora: $ {labor.primera_hora ?? "pendiente"} · De la 2.ª a la 6.ª: $ {labor.hora_adicional ?? "pendiente"} · Desde la 7.ª: $ {labor.hora_desde_septima ?? labor.hora_adicional ?? "pendiente"}{labor.marca_tarifa ? ` · Tarifa por marca: ${labor.marca_tarifa}` : ""}</p>}
+      {!labor.sin_falla && !fixedWork && <p className="text-xs text-slate-600">Primera hora: $ {labor.primera_hora ?? "pendiente"} · De la 2.ª a la 6.ª: $ {labor.hora_adicional ?? "pendiente"} · Desde la 7.ª: $ {labor.hora_desde_septima ?? labor.hora_adicional ?? "pendiente"}{labor.alcance_tarifa ? ` · Tarifa: ${labor.alcance_tarifa}` : labor.marca_tarifa ? ` · Tarifa por marca: ${labor.marca_tarifa}` : ""}</p>}
     </form>}
-    {canCreateVersion && !editable && ["presupuestado", "emitido", "aprobado", "rechazado"].includes(quote.estado) && <button type="button" className="rounded bg-slate-700 text-white px-3 py-2" onClick={onVersion}>Crear nueva versión para revisión</button>}
+    {/* Sobre lo emitido o aprobado solo se arma otra versión si el técnico envió una ampliación; si no, se anula primero. */}
+    {canCreateVersion && !editable && quote.can_create_new_version && <button type="button" className="rounded bg-slate-700 text-white px-3 py-2" onClick={onVersion}>Crear nueva versión para revisión</button>}
   </section>;
 }

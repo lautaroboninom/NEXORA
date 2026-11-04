@@ -45,11 +45,33 @@ _SQL_MIS_PENDIENTES = """
                             'vendido_pendiente_entrega','vendido_entregado')
 """
 
-_SQL_PENDIENTES_PRESUPUESTO = f"""
+def _sql_pendientes_presupuesto() -> str:
+    """El mismo recorte que PendientesPresupuestoView, ampliaciones enviadas incluidas.
+
+    Se arma por request porque el fragmento de la carga técnica depende de que su
+    esquema exista, y a la hora de importar todavía no hay conexión.
+    """
+    from .. import technical_interventions as technical
+
+    has_technical = technical.available()
+    quote_join = (
+        """
+      LEFT JOIN LATERAL (
+        SELECT q2.technical_revision
+          FROM quotes q2
+         WHERE q2.ingreso_id = t.id
+         ORDER BY COALESCE(q2.version_num, 1) DESC, q2.id DESC
+         LIMIT 1
+      ) q ON TRUE"""
+        if has_technical
+        else ""
+    )
+    technical_extra = technical.PENDING_QUEUE_EXTRA_SQL if has_technical else ""
+    return f"""
     SELECT t.id
       FROM ingresos t
-      JOIN devices d ON d.id = t.device_id
-     WHERE COALESCE(t.presupuesto_estado, 'pendiente') = 'pendiente'
+      JOIN devices d ON d.id = t.device_id{quote_join}
+     WHERE (COALESCE(t.presupuesto_estado, 'pendiente') = 'pendiente' {technical_extra})
        -- Es el mismo recorte que PendientesPresupuestoView: ni una nueva salida de
        -- alquiler ni la baja del equipo resuelven el presupuesto pendiente.
        AND t.estado NOT IN ('ingresado','entregado','liberado','no_se_repara',
@@ -132,7 +154,7 @@ class ColasNovedadesView(APIView):
                     )
             if ver_presupuestos:
                 colas["pendientes_presupuesto"] = _ids(
-                    cur, _SQL_PENDIENTES_PRESUPUESTO, []
+                    cur, _sql_pendientes_presupuesto(), []
                 )
 
         return Response({"colas": colas})

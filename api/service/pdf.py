@@ -598,6 +598,9 @@ def _get_data(ingreso_id: int, quote_id: int | None = None):
         else:
             head["accesorios"] = (head["accesorios"] or "").strip() + "\n" + acc_text
 
+    # Trabajos realizados: el texto anterior de la orden y lo realizado en la carga técnica.
+    from . import technical_interventions as technical
+    head["trabajos_realizados"] = technical.performed_work_text(ingreso_id, head.get("trabajos_realizados"))
     return head, items
 
 
@@ -1554,10 +1557,6 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
     head, _items = _get_data(ingreso_id)
     if not head:
         return b"", f"Remito_{ingreso_id}.pdf"
-    from . import technical_interventions as technical
-    if technical.available() and technical.q("SELECT ingreso_id FROM technical_interventions WHERE ingreso_id=%s", [ingreso_id], one=True):
-        live = technical.detail(ingreso_id)
-        head['trabajos_realizados'] = technical.work_text(live, actual=True)
     rejected_budget_context = get_rejected_budget_context(ingreso_id)
     rejected_quote = rejected_budget_context.get("rejected_quote")
 

@@ -33,8 +33,8 @@ class TechnicalCatalogRequestsTests(TestCase):
             VALUES ('Trabajo existente para pruebas de solicitudes') RETURNING id""")
         self.part = exec_returning("""INSERT INTO catalogo_repuestos(codigo,nombre,costo_neto,costo_moneda,stock_on_hand,stock_min)
             VALUES ('CAT-REQ-TEST','Repuesto de prueba de solicitudes',10,'ARS',20,0) RETURNING id""")
-        exec_void("""INSERT INTO technical_labor_rates(tipo_equipo,primera_hora,hora_adicional)
-            VALUES ('concentrador',100,60) ON CONFLICT(tipo_equipo) DO UPDATE SET primera_hora=100,hora_adicional=60""")
+        exec_void("DELETE FROM technical_labor_rates WHERE tipo_equipo='concentrador' AND marca IS NULL")
+        exec_void("INSERT INTO technical_labor_rates(tipo_equipo,primera_hora,hora_adicional) VALUES ('concentrador',100,60)")
         self.client = APIClient()
         self.client.force_authenticate(self.tech)
         self.base = f'/api/ingresos/{self.ingreso}/intervencion/'

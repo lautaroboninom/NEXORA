@@ -268,7 +268,7 @@ export default function DiagnosticoTab({
   }
 
   async function marcarControladoSinDefecto() {
-    if (technicalDirty) { setErr("Guardá los cambios de la intervención técnica antes de cambiar el estado."); return; }
+    if (technicalDirty) { setErr("Esperá a que se guarden los cambios de la intervención técnica antes de cambiar el estado."); return; }
     try {
       setSavingAll(true);
       const resp = await postMarcarControladoSinDefecto(id);
@@ -287,7 +287,7 @@ export default function DiagnosticoTab({
   }
 
   async function marcarReparado() {
-    if (technicalDirty) { setErr("Guardá los cambios de la intervención técnica antes de cambiar el estado."); return; }
+    if (technicalDirty) { setErr("Esperá a que se guarden los cambios de la intervención técnica antes de cambiar el estado."); return; }
     try {
       setMarcandoReparado(true);
       const resp = await postMarcarReparado(id);
@@ -310,7 +310,7 @@ export default function DiagnosticoTab({
   }
 
   async function marcarNoSeRepara() {
-    if (technicalDirty) { setErr("Guardá los cambios de la intervención técnica antes de cambiar el estado."); return; }
+    if (technicalDirty) { setErr("Esperá a que se guarden los cambios de la intervención técnica antes de cambiar el estado."); return; }
     try {
       setMarcandoNoSeRepara(true);
       await postMarcarNoSeRepara(id);

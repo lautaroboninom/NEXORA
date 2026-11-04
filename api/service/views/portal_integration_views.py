@@ -37,7 +37,7 @@ from .ingreso_tests_views import (
     _safe_json,
     _trim_text,
 )
-from .quotes_views import _ingresos_has_permite_reparacion_col, _send_stock_min_alerts
+from .quotes_views import _ingresos_has_permite_reparacion_col, _send_stock_min_alerts, _void_approval_replaced_by
 
 
 TALLER_LOCATION = "taller"
@@ -1282,7 +1282,10 @@ def _reject_budget_from_portal(row, reason=""):
     ingreso_id = row.get("id")
     qid = row.get("quote_id")
     with transaction.atomic():
-        locked = q("SELECT estado FROM quotes WHERE id=%s FOR UPDATE", [qid], one=True) or {}
+        # Primero la OS y después el presupuesto, en el mismo orden que el resto de los
+        # caminos: al revés, dos operaciones simultáneas podían trabarse entre sí.
+        q("SELECT id FROM ingresos WHERE id=%s FOR UPDATE", [ingreso_id], one=True)
+        locked = q("SELECT estado, version_num FROM quotes WHERE id=%s FOR UPDATE", [qid], one=True) or {}
         if (locked.get("estado") or "").strip() != "presupuestado":
             return False
         exec_void(
@@ -1296,6 +1299,7 @@ def _reject_budget_from_portal(row, reason=""):
             [reason or None, qid],
         )
         exec_void("UPDATE ingresos SET presupuesto_estado='rechazado' WHERE id=%s", [ingreso_id])
+        _void_approval_replaced_by(qid, locked.get("version_num"), None)
     return True
 
 

@@ -38,7 +38,8 @@ class TechnicalPricingSeedTests(TestCase):
         self.apply()
         expected=[]
         for name,first,following,seventh,aliases in adjusted_rates():
-            expected.extend(dict(tipo_equipo=alias.lower(),marca='Inogen' if name=='Inogen' else None,
+            # La tarifa de Inogen vale para todos los tipos de equipo de la marca.
+            expected.extend(dict(tipo_equipo=None if name=='Inogen' else alias.lower(),marca='Inogen' if name=='Inogen' else None,
                 primera_hora=first,hora_adicional=following,hora_desde_septima=seventh) for alias in aliases)
         self.assertCountEqual(self.rates(),expected)
         for name,amount in FIXED_PRICES:
