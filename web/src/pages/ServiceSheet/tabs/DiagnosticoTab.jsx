@@ -653,7 +653,6 @@ export default function DiagnosticoTab({
       </div>
 
       <TechnicalInterventionEditor ingresoId={id} disabled={!canEditDiag} refreshKey={data?.estado}
-        equipmentHint={[data?.marca, data?.modelo, data?.equipo_variante].filter(Boolean).join(" | ")}
         onSaved={refreshIngreso} onDirtyChange={setTechnicalDirty} />
 
       <IngresoPhotos ingresoId={Number(id)} canManage={canManagePhotos} />

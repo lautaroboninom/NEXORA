@@ -10,6 +10,7 @@ VIEW_PERMISSION_MATRIX = {
     "TechnicalInterventionView": {"GET": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"], "PATCH": "action.ingreso.edit_diagnosis"},
     "TechnicalSubmitView": {"POST": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"]},
     "TechnicalPartsView": {"GET": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"]},
+    "TechnicalInterventionWorksView": {"GET": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"]},
     "TechnicalWorkCatalogView": {"GET": ["action.ingreso.edit_diagnosis", "action.presupuesto.manage"], "POST": "action.presupuesto.manage"},
     "TechnicalWorkCatalogDetailView": {"PATCH": "action.presupuesto.manage"},
     "TechnicalRatesView": {"GET": "action.presupuesto.manage", "PUT": "action.presupuesto.manage"},

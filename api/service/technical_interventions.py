@@ -75,7 +75,9 @@ def can_manage(user):
 def ingreso_data(ingreso_id, user=None, *, write=False, lock=False):
     row = q("""SELECT i.id, i.asignado_a, i.estado::text, i.resolucion, i.descripcion_problema,
                COALESCE(i.trabajos_realizados,'') AS trabajos_historicos,
-               COALESCE(NULLIF(d.tipo_equipo,''), m.tipo_equipo,'') AS tipo_equipo, COALESCE(b.nombre,'') AS marca
+               COALESCE(NULLIF(d.tipo_equipo,''), m.tipo_equipo,'') AS tipo_equipo, COALESCE(b.nombre,'') AS marca,
+               COALESCE(m.nombre,'') AS modelo,
+               COALESCE(NULLIF(i.equipo_variante,''), NULLIF(d.variante,''), m.variante,'') AS variante
           FROM ingresos i JOIN devices d ON d.id=i.device_id
           LEFT JOIN models m ON m.id=d.model_id
           LEFT JOIN marcas b ON b.id=COALESCE(d.marca_id,m.marca_id)
@@ -101,6 +103,82 @@ def _audit(user, ingreso_id):
     exec_void("SELECT set_config('app.user_id', %s, true)", [str(user.id)])
     exec_void("SELECT set_config('app.user_role', %s, true)", [str(user.rol)])
     exec_void("SELECT set_config('app.ingreso_id', %s, true)", [str(ingreso_id)])
+
+
+def equipment_hints(ingreso):
+    # Las mismas búsquedas con las que el presupuesto prioriza los repuestos del equipo.
+    brand, model, variant = (str(ingreso.get(key) or '').strip() for key in ('marca','modelo','variante'))
+    hints = []
+    for parts in ([brand,model,variant],[brand,model],[model,variant],[model]):
+        hint = ' | '.join(filter(None,parts))
+        if hint and hint.lower() not in {value.lower() for value in hints}:
+            hints.append(hint)
+    return hints
+
+
+def _equipment_line(ingreso, *, variant=True):
+    """Equipo en el formato del catálogo de repuestos: «Marca | Modelo | Variante». Sin modelo no hay equipo."""
+    if not str(ingreso.get('modelo') or '').strip():
+        return ''
+    keys = ('marca','modelo','variante') if variant else ('marca','modelo')
+    return ' | '.join(filter(None,(str(ingreso.get(key) or '').strip() for key in keys)))
+
+
+def _covers(lines, line):
+    # Una línea asociada cubre al equipo si coincide desde el comienzo: la marca abarca
+    # todos sus modelos y el modelo, todas sus variantes.
+    from .views.repuestos_views import _normalize_equipo_token, _parse_equipo_lines, _split_equipo_parts
+    target = [_normalize_equipo_token(part) for part in _split_equipo_parts(line)]
+    for entry in _parse_equipo_lines(lines):
+        parts = [_normalize_equipo_token(part) for part in _split_equipo_parts(entry)]
+        if parts and parts == target[:len(parts)]:
+            return True
+    return False
+
+
+def work_catalog(ingreso):
+    line = _equipment_line(ingreso)
+    rows = q("SELECT id,nombre,equipos FROM technical_work_catalog WHERE activo ORDER BY nombre") or []
+    return [dict(id=row['id'],nombre=row['nombre'],asociado=bool(line) and _covers(row['equipos'],line)) for row in rows]
+
+
+def catalog_parts(ingreso, text='', limit=50):
+    """Repuestos activos sin importes: primero los asociados al equipo de la orden, como en el presupuesto."""
+    from .views.repuestos_views import _equipo_hint_rank, _parse_equipo_lines
+    hints = equipment_hints(ingreso)
+    like = f"%{str(text or '').strip()}%"
+    candidates = q("""SELECT id,codigo,nombre,estado FROM catalogo_repuestos
+                      WHERE activo AND NULLIF(BTRIM(estado),'') IS NOT NULL AND (codigo ILIKE %s OR nombre ILIKE %s)
+                      ORDER BY codigo DESC""",[like,like]) or []
+    ranks = {row['id']:_equipo_hint_rank(hints,row['estado']) for row in candidates}
+    # El orden por código se conserva entre repuestos con la misma coincidencia.
+    associated = sorted((row for row in candidates if ranks[row['id']] > 0),key=lambda row: ranks[row['id']],reverse=True)
+    others = q("""SELECT id,codigo,nombre,estado FROM catalogo_repuestos
+                  WHERE activo AND (codigo ILIKE %s OR nombre ILIKE %s) AND NOT (id=ANY(%s::int[]))
+                  ORDER BY codigo DESC LIMIT %s""",[like,like,[row['id'] for row in associated],limit]) or []
+    return [dict(id=row['id'],codigo=row['codigo'],nombre=row['nombre'],
+                 equipos_asociados=_parse_equipo_lines(row['estado']),asociado=ranks.get(row['id'],0) > 0)
+            for row in [*associated[:limit],*others]]
+
+
+def remember_equipment(ingreso):
+    """Asocia los trabajos y repuestos de la orden con su equipo: cada equipo completa sus listas con el uso."""
+    from .views.repuestos_views import _parse_equipo_lines
+    line = _equipment_line(ingreso)
+    if not line:
+        return
+    # Los trabajos quedan asociados al modelo; los repuestos, también a la variante, como en su catálogo.
+    for table,column,key,entry,touch in (('technical_work_catalog','equipos','trabajo_id',_equipment_line(ingreso,variant=False),''),
+                                         ('catalogo_repuestos','estado','repuesto_id',line,',updated_at=now()')):
+        used = q(f"""SELECT id,{column} AS equipos FROM {table}
+                     WHERE id IN (SELECT {key} FROM technical_intervention_items WHERE ingreso_id=%s)""",[ingreso['id']]) or []
+        missing = [row['id'] for row in used if not _covers(row['equipos'],line)]
+        if not missing:
+            continue
+        # Bloquear y releer conserva una asociación registrada en paralelo desde otra orden.
+        for row in q(f"SELECT id,{column} AS equipos FROM {table} WHERE id=ANY(%s::int[]) ORDER BY id FOR UPDATE",[missing]) or []:
+            if not _covers(row['equipos'],line):
+                exec_void(f"UPDATE {table} SET {column}=%s{touch} WHERE id=%s",['\n'.join([*_parse_equipo_lines(row['equipos']),entry]),row['id']])
 
 
 def items(ingreso_id):
@@ -211,6 +289,7 @@ def save(ingreso_id, user, data):
                 else:
                     exec_void("""UPDATE technical_intervention_items SET tipo=%s,trabajo_id=%s,repuesto_id=%s,
                                 cantidad_prevista=%s,cantidad_realizada=%s,observaciones=%s WHERE id=%s AND ingreso_id=%s""", [*values,item['id'],ingreso_id])
+            remember_equipment(ingreso)
         exec_void("""UPDATE technical_interventions SET revision=revision+1,scope_revision=scope_revision+%s,
                    minutos_estimados=%s,minutos_reales=%s,sin_falla=%s,observaciones=%s,updated_at=now(),updated_by=%s WHERE ingreso_id=%s""",
                   [int(changed),estimated,actual,no_fault,notes,user.id,ingreso_id])
@@ -361,7 +440,7 @@ def sync_draft(ingreso_id, quote_id):
 def submit(ingreso_id,user,expected):
     from .views.quotes_views import _ensure_current_quote, _get_current_quote_row
     with transaction.atomic():
-        ingreso_data(ingreso_id,user,write=True,lock=True)
+        ingreso = ingreso_data(ingreso_id,user,write=True,lock=True)
         intervention = _ensure(ingreso_id)
         _check_revision(intervention,expected)
         _audit(user,ingreso_id)
@@ -372,6 +451,8 @@ def submit(ingreso_id,user,expected):
             raise ValidationError("Hay solicitudes de alta pendientes de resolver.")
         if not data['sin_falla'] and data['minutos_estimados']<=0:
             raise ValidationError("Ingresá el tiempo estimado de trabajo.")
+        # Incluye los artículos que administración agregó al aprobar una solicitud de alta.
+        remember_equipment(ingreso)
         _ensure_current_quote(ingreso_id)
         current = _get_current_quote_row(ingreso_id,for_update=True)
         if current['estado'] == 'pendiente':

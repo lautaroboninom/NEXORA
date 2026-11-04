@@ -30,7 +30,7 @@ services:
       BEJERMAN_SYNC_ENABLED: '0'
       BEJERMAN_PURCHASE_EMISSION_ENABLED: '0'
       BEJERMAN_WSDL_URL: http://127.0.0.1:9/integracion-deshabilitada
-      ALLOWED_ORIGINS: http://localhost:5177
+      ALLOWED_ORIGINS: http://localhost:5177,http://100.91.53.60:5177
       PUBLIC_WEB_URL: http://localhost:5177
     ports: ['127.0.0.1:18110:8000']
     depends_on:
@@ -45,7 +45,7 @@ services:
     environment:
       VITE_DEV_API_PROXY: http://api:8000
       VITE_SW: '0'
-    ports: ['127.0.0.1:5177:5173']
+    ports: ['127.0.0.1:5177:5173', '100.91.53.60:5177:5173']
     depends_on: [api]
     command: npm run dev -- --host 0.0.0.0
 volumes:

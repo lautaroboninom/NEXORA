@@ -26,6 +26,7 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
   const [options, setOptions] = useState([]);
   const [target, setTarget] = useState("");
   const [reason, setReason] = useState("");
+  const [workName, setWorkName] = useState("");
   const [notice, setNotice] = useState("");
   const [requestsLoading, setRequestsLoading] = useState(false);
   const [requestsLoaded, setRequestsLoaded] = useState(false);
@@ -71,7 +72,7 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
       const row = rows.find((item) => String(item.id) === linkedRequestId);
       handledRequest.current = linkedRequestId;
       if (row?.estado === "pendiente") {
-        setResolution(row); setTarget(""); setSearch(row.nombre); setReason("");
+        setResolution(row); setTarget(""); setSearch(row.nombre); setWorkName(row.nombre); setReason("");
       } else {
         setResolution(null);
         setNotice(row ? `La solicitud «${row.nombre}» ya fue ${row.estado}.` : "La solicitud indicada no está disponible en esta lista.");
@@ -99,7 +100,7 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
   async function run(task) { setBusy(true); setError(""); setNotice(""); try { await task(); await load(); } catch (e) { setError(e.message); } finally { setBusy(false); } }
   async function resolve(data) {
     const ingresoId = resolution.ingreso_id;
-    await resolveTechnicalCatalogRequest(resolution.id, { ...data, respuesta: reason });
+    await resolveTechnicalCatalogRequest(resolution.id, data);
     setResolution(null);
     setNotice(data.estado === "rechazada" ? "Solicitud rechazada. El técnico puede consultar el motivo en la ficha." : "Solicitud aprobada y agregada a la orden. El técnico ya puede actualizar su carga.");
     await onUpdated?.(ingresoId);
@@ -115,16 +116,39 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
           <div className="flex flex-wrap items-center justify-between gap-3 mb-2"><h3 className="font-semibold">Solicitudes pendientes ({pendingRequests.length})</h3><button type="button" disabled={busy || requestsLoading} className="border rounded px-3 py-2 disabled:opacity-50" onClick={() => { setError(""); refreshRequests().catch((e) => setError(e.message)); }}>{requestsLoading ? "Actualizando solicitudes..." : "Recargar solicitudes"}</button></div>
           <p className="text-sm mb-2">Podés crear un trabajo desde la solicitud o vincular uno existente. Para un repuesto nuevo, <a className="text-blue-700 underline" href="/catalogo/repuestos" target="_blank" rel="noreferrer">abrí el catálogo de repuestos</a>, crealo y luego vinculalo.</p>
           {!pendingRequests.length && <p className="text-sm text-slate-600">No hay solicitudes de alta pendientes.</p>}
-          <ul className="text-sm space-y-2">{pendingRequests.map((row) => <li key={row.id} className="border rounded p-3 flex flex-wrap justify-between gap-2"><span><Link className="text-blue-700 underline" to={`/ingresos/${row.ingreso_id}?tab=diagnostico`}>OS {String(row.ingreso_id).padStart(5, "0")}</Link> · {row.tipo}: {row.nombre}{row.tipo === "repuesto" && Number(row.cantidad) > 1 && ` · cantidad ${row.cantidad}`}{row.solicitante_nombre && <span className="block text-slate-600">Solicitante: {row.solicitante_nombre}</span>}{row.observaciones && <span className="block text-slate-600">{row.observaciones}</span>}</span><button type="button" disabled={busy} className="text-blue-700 underline" onClick={() => { setResolution(row); setTarget(""); setSearch(row.nombre); setReason(""); setNotice(""); }}>Resolver solicitud</button></li>)}</ul>
-          {resolution && <form ref={resolutionForm} className="mt-3 rounded border border-blue-200 bg-blue-50 p-3 space-y-3" onSubmit={(e) => { e.preventDefault(); run(() => resolve({ estado: "aprobada", catalog_id: Number(target) })); }}>
-            <p className="font-medium">Resolver «{resolution.nombre}» · <Link className="text-blue-700 underline" to={`/ingresos/${resolution.ingreso_id}?tab=diagnostico`}>OS {String(resolution.ingreso_id).padStart(5, "0")}</Link></p>
-            {resolution.tipo === "trabajo" && <button type="button" disabled={busy} className="bg-blue-700 text-white rounded px-3 py-2 disabled:opacity-50" onClick={() => run(() => resolve({ estado: "aprobada", crear_trabajo: true }))}>Crear trabajo y agregar a la orden</button>}
-            <p className="text-sm">O vinculá un artículo activo del catálogo:</p>
-            {resolution.tipo === "repuesto" && <input aria-label="Buscar artículo para vincular" className="border rounded p-2 w-full" value={search} onChange={(e) => { setSearch(e.target.value); setTarget(""); setOptions([]); }} disabled={busy} />}
-            <select required aria-label="Artículo aprobado" className="border rounded p-2 w-full" value={target} onChange={(e) => setTarget(e.target.value)} disabled={busy}><option value="">Seleccionar artículo existente</option>{options.map((row) => <option key={row.id} value={row.id}>{row.codigo ? `${row.codigo} · ` : ""}{row.nombre}</option>)}</select>
-            <input aria-label="Respuesta a la solicitud" className="border rounded p-2 w-full" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Respuesta o motivo del rechazo" disabled={busy} />
-            <div className="flex flex-wrap gap-3"><button disabled={busy || !target} className="bg-blue-700 text-white rounded px-3 py-2">Aprobar y agregar a la orden</button><button type="button" disabled={busy || !reason.trim()} className="text-red-700 underline" onClick={() => run(() => resolve({ estado: "rechazada" }))}>Rechazar con motivo</button><button type="button" disabled={busy} className="underline" onClick={() => setResolution(null)}>Cancelar</button></div>
-          </form>}
+          <ul className="text-sm space-y-2">{pendingRequests.map((row) => <li key={row.id} className="border rounded p-3 flex flex-wrap justify-between gap-2"><span><Link className="text-blue-700 underline" to={`/ingresos/${row.ingreso_id}?tab=diagnostico`}>OS {String(row.ingreso_id).padStart(5, "0")}</Link> · {row.tipo}: {row.nombre}{row.tipo === "repuesto" && Number(row.cantidad) > 1 && ` · cantidad ${row.cantidad}`}{row.solicitante_nombre && <span className="block text-slate-600">Solicitante: {row.solicitante_nombre}</span>}{row.observaciones && <span className="block text-slate-600">{row.observaciones}</span>}</span><button type="button" disabled={busy} className="text-blue-700 underline" onClick={() => { setResolution(row); setTarget(""); setSearch(row.nombre); setWorkName(row.nombre); setReason(""); setNotice(""); }}>Resolver solicitud</button></li>)}</ul>
+          {resolution && <div ref={resolutionForm} className="mt-3 rounded-lg border border-blue-200 bg-blue-50 p-4 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="font-semibold">Resolver solicitud de {resolution.tipo} «{resolution.nombre}» · <Link className="text-blue-700 underline" to={`/ingresos/${resolution.ingreso_id}?tab=diagnostico`}>OS {String(resolution.ingreso_id).padStart(5, "0")}</Link></p>
+                {(resolution.solicitante_nombre || resolution.observaciones) && <p className="text-sm text-slate-600">{resolution.solicitante_nombre && `Solicitante: ${resolution.solicitante_nombre}`}{resolution.solicitante_nombre && resolution.observaciones && " · "}{resolution.observaciones}</p>}
+              </div>
+              <button type="button" disabled={busy} className="border rounded bg-white px-3 py-2 text-sm" onClick={() => setResolution(null)}>Cancelar</button>
+            </div>
+            <p className="text-sm">Elegí una de estas opciones:</p>
+            <div className={`grid gap-4 ${resolution.tipo === "trabajo" ? "md:grid-cols-2" : ""}`}>
+              {resolution.tipo === "trabajo" && <form className="rounded border bg-white p-3 flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); run(() => resolve({ estado: "aprobada", crear_trabajo: true, nombre_trabajo: workName.trim() })); }}>
+                <h4 className="font-medium">1. Crear un trabajo nuevo</h4>
+                <label className="text-sm font-medium">Nombre del trabajo<input required maxLength={250} className="block w-full border rounded p-2 mt-1 font-normal" value={workName} onChange={(e) => setWorkName(e.target.value)} disabled={busy} /></label>
+                <p className="text-xs text-slate-600">Se agrega al catálogo con este nombre. Podés corregirlo antes de aprobar.</p>
+                <button disabled={busy || !workName.trim()} className="mt-auto self-start bg-blue-700 text-white rounded px-3 py-2 text-sm disabled:opacity-50">Crear trabajo y agregarlo a la orden</button>
+              </form>}
+              <form className="rounded border bg-white p-3 flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); run(() => resolve({ estado: "aprobada", catalog_id: Number(target) })); }}>
+                <h4 className="font-medium">{resolution.tipo === "trabajo" ? "2. Usar un trabajo que ya existe" : "1. Vincular un repuesto del catálogo"}</h4>
+                {resolution.tipo === "repuesto" && <label className="text-sm font-medium">Buscar repuesto<input className="block w-full border rounded p-2 mt-1 font-normal" value={search} onChange={(e) => { setSearch(e.target.value); setTarget(""); setOptions([]); }} disabled={busy} /></label>}
+                <label className="text-sm font-medium">{resolution.tipo === "trabajo" ? "Trabajo del catálogo" : "Repuesto"}<select required className="block w-full border rounded p-2 mt-1 font-normal" value={target} onChange={(e) => setTarget(e.target.value)} disabled={busy}><option value="">{resolution.tipo === "trabajo" ? "Seleccionar trabajo existente" : "Seleccionar repuesto"}</option>{options.map((row) => <option key={row.id} value={row.id}>{row.codigo ? `${row.codigo} · ` : ""}{row.nombre}</option>)}</select></label>
+                <p className="text-xs text-slate-600">{resolution.tipo === "trabajo" ? "Usalo si el trabajo ya está cargado, aunque tenga otro nombre." : "Si el repuesto no aparece, crealo en el catálogo de repuestos y buscalo de nuevo."}</p>
+                <button disabled={busy || !target} className="mt-auto self-start bg-blue-700 text-white rounded px-3 py-2 text-sm disabled:opacity-50">Vincular y agregar a la orden</button>
+              </form>
+            </div>
+            <form className="rounded border border-red-200 bg-white p-3 space-y-2" onSubmit={(e) => { e.preventDefault(); run(() => resolve({ estado: "rechazada", respuesta: reason.trim() })); }}>
+              <h4 className="font-medium text-red-800">{resolution.tipo === "trabajo" ? "3" : "2"}. Rechazar la solicitud</h4>
+              <div className="flex flex-wrap gap-3 items-end">
+                <label className="grow min-w-0 text-sm font-medium">Motivo del rechazo<input required className="block w-full border rounded p-2 mt-1 font-normal" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="El técnico lo verá en la ficha" disabled={busy} /></label>
+                <button disabled={busy || !reason.trim()} className="border border-red-300 text-red-800 bg-white rounded px-3 py-2 text-sm disabled:opacity-50">Rechazar solicitud</button>
+              </div>
+            </form>
+          </div>}
         </section>
         <section><h3 className="font-semibold mb-2">Tarifas por tipo de equipo</h3><p className="text-sm text-slate-600 mb-3">Importes netos en pesos. Mínimo de una hora; luego se aplica la fracción proporcional del tramo correspondiente. Una tarifa por marca tiene prioridad sobre el tipo de equipo.</p>
           <form className="flex flex-wrap gap-3 items-end" onSubmit={(e) => { e.preventDefault(); run(() => saveTechnicalRates(rate)); }}>
@@ -153,7 +177,11 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
         </form>
         <section><h3 className="font-semibold mb-2">Catálogo de trabajos</h3>
           <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); run(async () => { await createTechnicalWork(newWork); setNewWork(""); }); }}><input required className="border rounded p-2 grow min-w-0" aria-label="Nombre del nuevo trabajo" value={newWork} onChange={(e) => setNewWork(e.target.value)} placeholder="Nombre del trabajo" /><button disabled={busy} className="border rounded px-3">Crear trabajo</button></form>
-          <ul className="text-sm mt-3 space-y-2">{works.map((row) => <li key={row.id} className="flex items-center justify-between gap-3"><span>{row.nombre}{!row.activo && " (inactivo)"}</span><button type="button" disabled={busy} className="text-blue-700 underline" onClick={() => run(() => patchTechnicalWork(row.id, { activo: !row.activo }))}>{row.activo ? "Desactivar" : "Activar"}</button></li>)}</ul>
+          <p className="text-sm text-slate-600 mt-2">Cada trabajo queda asociado a los equipos donde se usó, y los técnicos ven primero esos trabajos. Quitá un equipo si la asociación no corresponde.</p>
+          <ul className="text-sm mt-3 space-y-2">{works.map((row) => <li key={row.id}>
+            <div className="flex items-center justify-between gap-3"><span>{row.nombre}{!row.activo && " (inactivo)"}</span><button type="button" disabled={busy} className="text-blue-700 underline" onClick={() => run(() => patchTechnicalWork(row.id, { activo: !row.activo }))}>{row.activo ? "Desactivar" : "Activar"}</button></div>
+            {row.equipos?.length > 0 && <ul className="mt-1 flex flex-wrap gap-1" aria-label={`Equipos asociados a ${row.nombre}`}>{row.equipos.map((equipment) => <li key={equipment} className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-700">{equipment}<button type="button" disabled={busy} className="text-red-700" aria-label={`Quitar ${equipment} de ${row.nombre}`} title="Quitar equipo" onClick={() => run(() => patchTechnicalWork(row.id, { equipos: row.equipos.filter((value) => value !== equipment) }))}>×</button></li>)}</ul>}
+          </li>)}</ul>
         </section>
       </>}
     </div>

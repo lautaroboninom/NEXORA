@@ -67,7 +67,7 @@ class Command(BaseCommand):
     help = 'Carga usuarios, clientes, repuestos y escenarios ficticios en el desarrollo técnico aislado.'
 
     def add_arguments(self, parser):
-        parser.add_argument('--password', required=True)
+        parser.add_argument('--password', default='demo1234')
 
     def handle(self, *args, **options):
         if (connection.settings_dict['NAME'] != 'nexora_technical_dev'
@@ -87,6 +87,8 @@ class Command(BaseCommand):
                 if person.nombre in {'Revisión de presupuestos', 'Técnico de demostración'}:
                     exec_void('UPDATE users SET nombre=%s WHERE id=%s', [name, person.id])
                 people[role] = person
+            # Cada ejecución deja a todos los usuarios de demostración con la misma contraseña conocida.
+            exec_void("UPDATE users SET hash_pw=%s WHERE email LIKE '%%@tecnica.invalid'", [make_password(options['password'])])
             self.tech, self.manager = people['tecnico'], people['jefe']
             self.client = APIClient()
             self.client.force_authenticate(self.manager)

@@ -324,7 +324,7 @@ class TechnicalInterventionAPITests(TestCase):
 
     def test_technical_responses_and_commercial_permissions(self):
         self.save();self.send()
-        for suffix in ['', 'repuestos/?q=TEC']:
+        for suffix in ['', 'repuestos/?q=TEC', 'trabajos/']:
             response=self.client.get(self.base+suffix)
             self.assertEqual(response.status_code,200,response.content)
             text=response.content.decode('utf-8')
@@ -348,12 +348,75 @@ class TechnicalInterventionAPITests(TestCase):
         response=self.client.get(self.base+'repuestos/?q=TEC-TEST')
         self.assertEqual(response.status_code,200,response.content)
         part=next(row for row in response.json() if row['id']==self.part)
-        self.assertEqual(set(part),{'id','codigo','nombre','equipos_asociados'})
+        self.assertEqual(set(part),{'id','codigo','nombre','equipos_asociados','asociado'})
         self.assertEqual(part['equipos_asociados'],equipment)
         exec_void("UPDATE catalogo_repuestos SET estado=NULL WHERE id=%s",[self.part])
         response=self.client.get(self.base+'repuestos/?q=TEC-TEST')
         self.assertEqual(response.status_code,200,response.content)
         self.assertEqual(next(row for row in response.json() if row['id']==self.part)['equipos_asociados'],[])
+
+    def set_equipment(self,variante):
+        brand=q("SELECT id FROM marcas WHERE nombre='Marca técnica de prueba'",one=True)
+        brand=brand['id'] if brand else exec_returning("INSERT INTO marcas(nombre) VALUES ('Marca técnica de prueba') RETURNING id")
+        model=q("SELECT id FROM models WHERE marca_id=%s",[brand],one=True)
+        model=model['id'] if model else exec_returning("INSERT INTO models(marca_id,nombre,tipo_equipo) VALUES (%s,'Modelo T-1','Concentrador') RETURNING id",[brand])
+        exec_void("UPDATE devices SET marca_id=%s,model_id=%s,variante=%s WHERE id=(SELECT device_id FROM ingresos WHERE id=%s)",[brand,model,variante,self.ingreso])
+
+    def clear_work_equipment(self):
+        # La base de demostración ya asocia sus trabajos con los equipos donde se usaron.
+        exec_void("UPDATE technical_work_catalog SET equipos='' WHERE id=%s",[self.work])
+
+    def work_equipment(self):
+        return q('SELECT equipos FROM technical_work_catalog WHERE id=%s',[self.work],one=True)['equipos']
+
+    def part_equipment(self):
+        return q('SELECT estado FROM catalogo_repuestos WHERE id=%s',[self.part],one=True)['estado']
+
+    def test_used_articles_are_associated_with_their_equipment(self):
+        self.clear_work_equipment();self.set_equipment('Doble flujo')
+        other=exec_returning("""INSERT INTO catalogo_repuestos(codigo,nombre,costo_neto,costo_moneda,stock_on_hand,stock_min)
+                                VALUES ('TEC-TEST-OTRO','Repuesto de otro equipo',10,'ARS',5,0) RETURNING id""")
+        works=self.client.get(self.base+'trabajos/')
+        self.assertEqual(works.status_code,200,works.content)
+        self.assertFalse(any(row['asociado'] for row in works.json()))
+        self.save();self.save()
+        self.assertEqual(self.work_equipment(),'Marca técnica de prueba | Modelo T-1')
+        self.assertEqual(self.part_equipment(),'Marca técnica de prueba | Modelo T-1 | Doble flujo')
+        works=self.client.get(self.base+'trabajos/').json()
+        self.assertEqual([row['id'] for row in works if row['asociado']],[self.work])
+        parts=self.client.get(self.base+'repuestos/?q=TEC-TEST').json()
+        self.assertEqual([(row['id'],row['asociado']) for row in parts],[(self.part,True),(other,False)])
+        # Otra variante del mismo modelo ya tiene el trabajo y suma su línea en el repuesto.
+        self.set_equipment('Simple')
+        self.save()
+        self.assertEqual(self.work_equipment(),'Marca técnica de prueba | Modelo T-1')
+        self.assertEqual(self.part_equipment(),'Marca técnica de prueba | Modelo T-1 | Doble flujo\nMarca técnica de prueba | Modelo T-1 | Simple')
+
+    def test_brand_association_covers_its_models_and_devices_without_model_are_not_associated(self):
+        before=self.work_equipment()
+        self.save()
+        self.assertEqual(self.work_equipment(),before)
+        self.assertIsNone(self.part_equipment())
+        exec_void("UPDATE catalogo_repuestos SET estado='MARCA TECNICA DE PRUEBA' WHERE id=%s",[self.part])
+        self.set_equipment('')
+        self.save()
+        self.assertEqual(self.part_equipment(),'MARCA TECNICA DE PRUEBA')
+
+    def test_work_equipment_is_managed_only_by_administration(self):
+        self.clear_work_equipment();self.set_equipment('');self.save()
+        works=self.client.get(self.base+'trabajos/')
+        self.assertEqual(works.status_code,200,works.content)
+        self.assertTrue(all(set(row)=={'id','nombre','asociado'} for row in works.json()))
+        self.assertEqual(self.client.patch(f'/api/catalogo-trabajos/{self.work}/',{'equipos':[]},format='json').status_code,403)
+        self.client.force_authenticate(self.manager)
+        listed=next(row for row in self.client.get('/api/catalogo-trabajos/?todos=1').json() if row['id']==self.work)
+        self.assertEqual(listed['equipos'],['Marca técnica de prueba | Modelo T-1'])
+        self.assertEqual(self.client.patch(f'/api/catalogo-trabajos/{self.work}/',{'equipos':'texto'},format='json').status_code,400)
+        response=self.client.patch(f'/api/catalogo-trabajos/{self.work}/',{'equipos':[]},format='json')
+        self.assertEqual(response.status_code,200,response.content)
+        self.assertEqual(self.work_equipment(),'')
+        self.client.force_authenticate(self.other)
+        self.assertEqual(self.client.get(self.base+'trabajos/').status_code,403)
 
     def test_progress_keeps_scope_and_quoted_price(self):
         self.save();self.send();issued=self.issue()

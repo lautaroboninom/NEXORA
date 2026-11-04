@@ -1681,7 +1681,8 @@ export const submitTechnicalIntervention = (id, revision) => api.post(`/api/ingr
 export const getTechnicalWorks = (all = false) => api.get(`/api/catalogo-trabajos/${all ? '?todos=1' : ''}`);
 export const createTechnicalWork = (nombre) => api.post('/api/catalogo-trabajos/', { nombre });
 export const patchTechnicalWork = (id, data) => api.patch(`/api/catalogo-trabajos/${id}/`, data);
-export const getTechnicalParts = (id, query = '', hint = '') => api.get(`/api/ingresos/${id}/intervencion/repuestos/?${new URLSearchParams({ q: query, limit: '50', equipo_hint: hint })}`);
+export const getTechnicalParts = (id, query = '') => api.get(`/api/ingresos/${id}/intervencion/repuestos/?${new URLSearchParams({ q: query })}`);
+export const getTechnicalInterventionWorks = (id) => api.get(`/api/ingresos/${id}/intervencion/trabajos/`);
 export const requestTechnicalCatalogItem = (data) => api.post('/api/solicitudes-catalogo/', data);
 export const getTechnicalCatalogRequests = () => api.get('/api/solicitudes-catalogo/');
 export const resolveTechnicalCatalogRequest = (id, data) => api.patch(`/api/solicitudes-catalogo/${id}/`, data);

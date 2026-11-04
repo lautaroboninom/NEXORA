@@ -63,6 +63,10 @@ def notify_catalog_request_resolved(request_id):
         kind = 'trabajo' if row['tipo'] == 'trabajo' else 'repuesto'
         body = f"{row['nombre']}."
         if row['estado'] == 'aprobada':
+            table = 'technical_work_catalog' if row['tipo'] == 'trabajo' else 'catalogo_repuestos'
+            item = q(f"SELECT nombre FROM {table} WHERE id=%s", [row['resolved_catalog_id']], one=True)
+            if item and item['nombre'].strip().lower() != row['nombre'].strip().lower():
+                body += f" Se agregó como «{item['nombre'].strip()}»."
             body += ' El artículo ya está agregado a la intervención técnica.'
         if row.get('respuesta'):
             body += '\n' + row['respuesta']

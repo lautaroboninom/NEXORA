@@ -171,7 +171,7 @@ from .views.portal_integration_views import (
 
 
 from .views.technical_interventions_views import (
-    TechnicalInterventionView, TechnicalSubmitView, TechnicalPartsView,
+    TechnicalInterventionView, TechnicalSubmitView, TechnicalPartsView, TechnicalInterventionWorksView,
     TechnicalWorkCatalogView, TechnicalWorkCatalogDetailView, TechnicalRatesView,
     TechnicalLaborReviewView, TechnicalCatalogRequestsView, TechnicalCatalogRequestDetailView,
 )
@@ -180,6 +180,7 @@ urlpatterns = [
     path("ingresos/<int:ingreso_id>/intervencion/", TechnicalInterventionView.as_view()),
     path("ingresos/<int:ingreso_id>/intervencion/enviar/", TechnicalSubmitView.as_view()),
     path("ingresos/<int:ingreso_id>/intervencion/repuestos/", TechnicalPartsView.as_view()),
+    path("ingresos/<int:ingreso_id>/intervencion/trabajos/", TechnicalInterventionWorksView.as_view()),
     path("catalogo-trabajos/", TechnicalWorkCatalogView.as_view()),
     path("catalogo-trabajos/<int:item_id>/", TechnicalWorkCatalogDetailView.as_view()),
     path("tarifas-mano-obra/", TechnicalRatesView.as_view()),

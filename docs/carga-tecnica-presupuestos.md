@@ -7,10 +7,17 @@ La rama `feature/presupuestos-carga-tecnica` contiene este desarrollo separado. 
 ```powershell
 docker compose -f docker-compose.technical-dev.yml up -d --build
 docker compose -f docker-compose.technical-dev.yml exec -T api python manage.py apply_technical_interventions_schema
-docker compose -f docker-compose.technical-dev.yml exec -T api python manage.py seed_technical_dev_preview --password 'CargaTecnica-demo-2026!'
+docker compose -f docker-compose.technical-dev.yml exec -T api python manage.py seed_technical_dev_preview
 ```
 
-La interfaz está en http://localhost:5177 y la API en http://localhost:18110. Los usuarios de demostración son `presupuestos@tecnica.invalid` y `tecnico@tecnica.invalid`, con la contraseña elegida al ejecutar el comando. El seed de demostración incluye clientes, equipos, repuestos y stock ficticios. Las tarifas y los precios completos confirmados por el negocio se instalan con el esquema, mediante un seed separado y versionado. La base `nexora_technical_dev`, su volumen y sus contenedores son exclusivos de este trabajo. No se usan `.env.prod`, trabajadores de correo ni sincronizadores externos. El comando de demostración rechaza otras bases de datos y no reemplaza órdenes ni valores ya cargados.
+La interfaz está en http://localhost:5177 y la API en http://localhost:18110. Usuarios de demostración:
+
+| Usuario | Contraseña | Rol |
+|---|---|---|
+| `presupuestos@tecnica.invalid` | `demo1234` | Jefe |
+| `tecnico@tecnica.invalid` | `demo1234` | Técnico |
+
+Cada ejecución del seed vuelve a poner esa contraseña a todos los usuarios `@tecnica.invalid`; con `--password` se puede elegir otra. El seed de demostración incluye clientes, equipos, repuestos y stock ficticios. Las tarifas y los precios completos confirmados por el negocio se instalan con el esquema, mediante un seed separado y versionado. La base `nexora_technical_dev`, su volumen y sus contenedores son exclusivos de este trabajo. No se usan `.env.prod`, trabajadores de correo ni sincronizadores externos. El comando de demostración rechaza otras bases de datos y no reemplaza órdenes ni valores ya cargados.
 
 Las imágenes incorporan el código y el esquema: después de modificar archivos, reconstruir el servicio correspondiente. Esta configuración evita montajes de archivos desde rutas UNC, que Docker Desktop puede interpretar como directorios.
 
@@ -54,7 +61,8 @@ Para empezar desde la lista de trabajo, ingresar como `tecnico@tecnica.invalid` 
 1. El técnico asignado abre Diagnóstico y Reparación y completa diagnóstico, trabajos y repuestos de catálogo, una cantidad por artículo y un único campo «Mano de obra (horas)». Admite decimales con coma, por ejemplo `0,5`, `1,25` o `1,5`. Marca «Realizado» en los trabajos terminados e «Instalado» en las piezas colocadas. Guarda sus cambios y confirma «Enviar a presupuestar».
    Guardar conserva el estado de la orden. El pase inicial a «Diagnosticado» y su fecha automática se registran únicamente al completar el envío, después de las validaciones y de preparar el borrador. Editar los campos de diagnóstico o fecha desde la ficha general tampoco adelanta el estado. Se conservan las fechas cargadas manualmente y los estados posteriores o las resoluciones especiales.
    Cuando el envío termina correctamente, el botón queda gris, deshabilitado y con el texto «Enviado a presupuestar». Se vuelve a habilitar al modificar la carga; si el envío falla, permite reintentarlo.
-   El selector de repuestos muestra código, descripción y equipos asociados cuando están configurados. Al seleccionar uno se puede consultar la lista completa de marcas, modelos y variantes asociadas. Esta información se obtiene del mismo catálogo administrativo y no incluye importes.
+   «Trabajo del catálogo» es un buscador que muestra primero los trabajos usados en el modelo del equipo de la orden. Al escribir se busca en todo el catálogo. «Repuesto del catálogo» funciona como el selector del presupuesto: muestra primero los repuestos asociados a la marca, el modelo y la variante del equipo, y luego el resto. Cada opción muestra código, descripción y equipos asociados. Esta información no incluye importes.
+   Al guardar o enviar la carga, cada trabajo queda asociado a la marca y el modelo, y cada repuesto, también a la variante. Las listas de cada equipo se completan así con el uso. Una asociación de marca abarca todos sus modelos, y una de modelo, todas sus variantes, por lo que no se repiten líneas. Un equipo sin modelo no genera asociaciones. Administración puede quitar asociaciones incorrectas en «Catálogo de trabajos»; las de los repuestos se corrigen en su catálogo.
 2. Si falta un artículo, solicita su alta. Administración lo crea o identifica en el catálogo y resuelve la solicitud; el artículo aprobado se agrega a la intervención. Las solicitudes pendientes impiden completar el envío.
 3. En Pendientes de presupuesto se distingue la preparación, las altas pendientes, la revisión y las ampliaciones. Desde «Trabajos, tarifas y solicitudes de alta» se administran los catálogos y los valores monetarios.
 4. Administración revisa los precios de los repuestos y el tiempo facturable. La lista técnica define los artículos; los cambios de alcance se hacen allí y se vuelven a enviar.
@@ -98,4 +106,6 @@ Se realizó la consulta real del [último año en SERVERDATA](reportes/carga_tec
 
 `apply_technical_interventions_schema` es idempotente y está incluido en `prepare_production_schema`. El mismo DDL figura en `sql/schema.sql`. Incluye auditoría de alcance, cantidades, tiempos, altas y tarifas. Los documentos emitidos se almacenan aparte para conservar los bytes originales y evitar duplicar contenido binario en la auditoría de cambios.
 
-También instala los datos de negocio iniciales mediante el seed `technical_pricing_20261016_v1`, registrado en `technical_data_seeds`. Incluye los once grupos de horas con sus tres tramos y los cuatro precios completos de Polywatch y compresores. Se ejecuta una sola vez en instalaciones y actualizaciones; conserva configuraciones monetarias previas y no repone valores que administración retire después. No crea usuarios, órdenes, repuestos ni movimientos de stock. La [guía del futuro despliegue](despliegue-carga-tecnica.md) describe esta separación y la comprobación de la carga.
+También instala los datos de negocio iniciales mediante el seed `technical_pricing_20261016_v1`, registrado en `technical_data_seeds`. Incluye los once grupos de horas con sus tres tramos y los cuatro precios completos de Polywatch y compresores. Se ejecuta una sola vez en instalaciones y actualizaciones; conserva configuraciones monetarias previas y no repone valores que administración retire después. No crea usuarios, órdenes, repuestos ni movimientos de stock.
+
+La columna `technical_work_catalog.equipos` guarda los equipos asociados a cada trabajo, una línea «Marca | Modelo» por equipo, en el mismo formato que los repuestos. El seed `technical_equipment_usage_20261030_v1` asocia una sola vez los trabajos y repuestos de las cargas existentes con sus equipos; después la asociación se actualiza al guardar cada carga. La [guía del futuro despliegue](despliegue-carga-tecnica.md) describe esta separación y la comprobación de la carga.

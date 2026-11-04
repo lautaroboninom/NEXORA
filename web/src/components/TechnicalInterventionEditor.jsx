@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { getTechnicalIntervention, saveTechnicalIntervention, submitTechnicalIntervention, getTechnicalParts, getTechnicalWorks, requestTechnicalCatalogItem } from "../lib/api";
+import { getTechnicalIntervention, saveTechnicalIntervention, submitTechnicalIntervention, getTechnicalParts, getTechnicalInterventionWorks, requestTechnicalCatalogItem } from "../lib/api";
 import { hoursTextFromMinutes, minutesFromHoursText } from "../lib/labor-hours";
 
 export const TECHNICAL_STATUS_LABELS = {
@@ -20,13 +20,63 @@ export function LaborHoursInput({ value, onChange, disabled, label = "Mano de ob
   </label>;
 }
 
-export default function TechnicalInterventionEditor({ ingresoId, disabled = false, equipmentHint, onSaved, onDirtyChange, refreshKey }) {
+const normalizeText = (value) => String(value || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+
+function equipmentSummary(lines) {
+  return lines.length > 3 ? `${lines.slice(0, 3).join("; ")} y ${lines.length - 3} más` : lines.join("; ");
+}
+
+// Selector con lista desplegable, como el de repuestos del presupuesto, agrupado por asociación al equipo.
+function CatalogCombobox({ id, label, placeholder, value, onChange, groups, onPick, renderOption, emptyText, hint, disabled }) {
+  const [open, setOpen] = useState(false);
+  const [highlight, setHighlight] = useState(0);
+  const listRef = useRef(null);
+  const options = groups.flatMap((group) => group.rows);
+  let offset = 0;
+  const visibleGroups = groups.filter((group) => group.rows.length).map((group) => { const start = offset; offset += group.rows.length; return { ...group, start }; });
+  useEffect(() => { setHighlight(0); }, [value, open]);
+  useEffect(() => { if (open) listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" }); }, [open, highlight]);
+  function pick(row) { onPick(row); setOpen(false); }
+  function handleKeyDown(e) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!open) { setOpen(true); return; }
+      if (options.length) setHighlight((current) => (current + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length);
+    } else if (e.key === "Enter" && open && options.length) {
+      e.preventDefault();
+      pick(options[Math.min(highlight, options.length - 1)]);
+    } else if (e.key === "Escape" && open) {
+      e.preventDefault();
+      setOpen(false);
+    }
+  }
+  return <div className="relative min-w-0">
+    <label htmlFor={id} className="block text-sm font-medium mb-1">{label}</label>
+    <input id={id} role="combobox" aria-expanded={open && !disabled} aria-controls={`${id}-options`} aria-autocomplete="list" autoComplete="off"
+      aria-activedescendant={open && options.length ? `${id}-option-${Math.min(highlight, options.length - 1)}` : undefined}
+      className="border rounded p-2 w-full" value={value} disabled={disabled} placeholder={placeholder}
+      onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onKeyDown={handleKeyDown}
+      onChange={(e) => { onChange(e.target.value); setOpen(true); }} />
+    {open && !disabled && <div ref={listRef} id={`${id}-options`} role="listbox" aria-label={label} className="absolute z-30 mt-1 w-full max-h-72 overflow-auto rounded border bg-white shadow" style={{ overscrollBehavior: "contain" }} onMouseDown={(e) => e.preventDefault()}>
+      {visibleGroups.map((group) => <div key={group.title} role="group" aria-label={group.title}>
+        <div className="sticky top-0 border-b bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-600">{group.title}</div>
+        {group.rows.map((row, index) => <button key={row.id} id={`${id}-option-${group.start + index}`} type="button" role="option" tabIndex={-1}
+          aria-selected={group.start + index === highlight} className={`block w-full text-left px-2 py-1 hover:bg-gray-100 ${group.start + index === highlight ? "bg-gray-100" : ""}`}
+          onMouseEnter={() => setHighlight(group.start + index)} onClick={() => pick(row)}>{renderOption(row)}</button>)}
+      </div>)}
+      {!options.length && <p className="px-2 py-1 text-xs text-gray-500">{emptyText}</p>}
+      {hint && options.length > 0 && <p className="border-t px-2 py-1 text-xs text-gray-500">{hint}</p>}
+    </div>}
+  </div>;
+}
+
+export default function TechnicalInterventionEditor({ ingresoId, disabled = false, onSaved, onDirtyChange, refreshKey }) {
   const [form, setForm] = useState(null);
   const [works, setWorks] = useState([]);
   const [parts, setParts] = useState([]);
   const [search, setSearch] = useState("");
-  const [selectedWork, setSelectedWork] = useState("");
-  const [selectedPart, setSelectedPart] = useState("");
+  const [workSearch, setWorkSearch] = useState("");
+  const [catalogVersion, setCatalogVersion] = useState(0);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -41,10 +91,10 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
   async function refreshData({ allowBusy = false } = {}) {
     if (statusRef.current.dirty || (statusRef.current.busy && !allowBusy)) return;
     const sequence = ++loadSequence.current;
-    const [value, catalog] = await Promise.all([getTechnicalIntervention(ingresoId), getTechnicalWorks()]);
+    const [value, catalog] = await Promise.all([getTechnicalIntervention(ingresoId), getTechnicalInterventionWorks(ingresoId)]);
     if (sequence !== loadSequence.current || statusRef.current.ingresoId !== ingresoId ||
         statusRef.current.dirty || (statusRef.current.busy && !allowBusy)) return;
-    setForm(prepareForm(value)); setWorks(catalog); setDirty(false);
+    setForm(prepareForm(value)); setWorks(catalog); setCatalogVersion((version) => version + 1); setDirty(false);
   }
 
   useEffect(() => {
@@ -72,11 +122,11 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
   }, [dirty]);
   useEffect(() => {
     let alive = true;
-    const timer = setTimeout(() => getTechnicalParts(ingresoId, search, equipmentHint)
+    const timer = setTimeout(() => getTechnicalParts(ingresoId, search)
       .then((rows) => { if (alive) setParts(rows); })
       .catch((e) => { if (alive) setError(e.message); }), 250);
     return () => { alive = false; clearTimeout(timer); };
-  }, [ingresoId, search, equipmentHint]);
+  }, [ingresoId, search, catalogVersion]);
 
   function change(patch) { loadSequence.current += 1; statusRef.current.dirty = true; setForm((old) => ({ ...old, ...patch })); setDirty(true); setNotice(""); }
   function changeItem(index, patch) { change({ items: form.items.map((item, i) => i === index ? { ...item, ...patch } : item) }); }
@@ -104,7 +154,10 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
         ({ id, tipo, trabajo_id, repuesto_id, cantidad_prevista,
           cantidad_realizada: realizado ? cantidad_prevista : Math.min(Number(cantidad_realizada), Number(cantidad_prevista)), observaciones })) };
     const value = await saveTechnicalIntervention(ingresoId, payload);
-    setForm(prepareForm(value)); statusRef.current.dirty = false; setDirty(false); await onSaved?.(); return value;
+    setForm(prepareForm(value)); statusRef.current.dirty = false; setDirty(false);
+    // Lo guardado queda asociado al equipo: las listas se actualizan con esa asociación.
+    setWorks(await getTechnicalInterventionWorks(ingresoId)); setCatalogVersion((version) => version + 1);
+    await onSaved?.(); return value;
   }
   async function run(action) {
     loadSequence.current += 1; statusRef.current.busy = true; setBusy(true); setError(""); setNotice("");
@@ -115,11 +168,27 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
   if (!form) return <div className="border rounded p-4 mt-4" role="status">{error || "Cargando intervención técnica..."}</div>;
   const locked = disabled || busy;
   const alreadySent = !dirty && form.submitted_revision != null && form.submitted_revision === form.scope_revision;
-  const selectedPartInfo = parts.find((row) => String(row.id) === String(selectedPart));
   const indexedItems = form.items.map((item, index) => ({ item, index }));
   const workItems = indexedItems.filter(({ item }) => item.tipo === "trabajo");
   const partItems = indexedItems.filter(({ item }) => item.tipo === "repuesto");
   const pendingRequests = form.solicitudes.filter((row) => row.estado === "pendiente");
+  const addedWorks = new Set(workItems.map(({ item }) => Number(item.trabajo_id)));
+  const addedParts = new Set(partItems.map(({ item }) => Number(item.repuesto_id)));
+  const workNeedle = normalizeText(workSearch.trim());
+  const availableWorks = works.filter((row) => !addedWorks.has(Number(row.id)) && normalizeText(row.nombre).includes(workNeedle));
+  // Sin búsqueda se ofrecen solo los trabajos del equipo; el resto del catálogo aparece al escribir.
+  const workGroups = [
+    { title: "Trabajos de este equipo", rows: availableWorks.filter((row) => row.asociado) },
+    { title: "Otros trabajos del catálogo", rows: workNeedle ? availableWorks.filter((row) => !row.asociado) : [] },
+  ];
+  const equipmentWorks = works.filter((row) => row.asociado).length;
+  const workEmptyText = workNeedle ? "Sin resultados. Si el trabajo no está en el catálogo, solicitá su alta."
+    : equipmentWorks ? "Ya agregaste los trabajos de este equipo. Escribí para buscar en todo el catálogo."
+      : "Este equipo todavía no tiene trabajos asociados. Escribí para buscar en todo el catálogo.";
+  const partGroups = [
+    { title: "Asociados a este equipo", rows: parts.filter((row) => row.asociado) },
+    { title: search.trim() ? "Otros repuestos del catálogo" : "Resto del catálogo", rows: parts.filter((row) => !row.asociado) },
+  ];
   return <section className="min-w-0 max-w-full border rounded-lg p-4 mt-4 space-y-4" aria-label="Intervención técnica">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold text-lg">Diagnóstico, trabajos y repuestos</h2>
@@ -132,21 +201,23 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
       <textarea className="block w-full border rounded p-2 min-h-[140px] mt-1 font-normal" value={form.diagnostico} disabled={locked} onChange={(e) => change({ diagnostico: e.target.value })} placeholder="Describí la falla encontrada y el diagnóstico técnico." />
     </label>
     {form.trabajos_historicos && <details className="rounded bg-slate-50 p-3"><summary className="cursor-pointer text-sm font-medium">Trabajos registrados anteriormente</summary><p className="whitespace-pre-wrap text-sm mt-2">{form.trabajos_historicos}</p></details>}
-    <div className="grid gap-4 md:grid-cols-2">
-      <div><label htmlFor={`work-${ingresoId}`} className="block text-sm font-medium mb-1">Trabajo del catálogo</label>
-        <div className="flex gap-2"><select id={`work-${ingresoId}`} className="border rounded p-2 w-full min-w-0" disabled={locked} value={selectedWork} onChange={(e) => setSelectedWork(e.target.value)}>
-          <option value="">Seleccionar trabajo</option>{works.map((row) => <option key={row.id} value={row.id}>{row.nombre}</option>)}
-        </select><button type="button" className="border rounded px-3" disabled={locked || !selectedWork} onClick={() => { add("trabajo", works.find((row) => Number(row.id) === Number(selectedWork))); setSelectedWork(""); }}>Agregar</button></div>
+    <div>
+      <div className="grid gap-4 md:grid-cols-2">
+        <CatalogCombobox id={`work-${ingresoId}`} label="Trabajo del catálogo" placeholder="Buscar trabajo" value={workSearch} onChange={setWorkSearch}
+          disabled={locked} groups={workGroups} emptyText={workEmptyText} hint={workNeedle ? "" : "¿No está? Escribí para buscar en todo el catálogo."}
+          onPick={(row) => { add("trabajo", row); setWorkSearch(""); }}
+          renderOption={(row) => <span className="block text-sm">{row.nombre}</span>} />
+        <CatalogCombobox id={`part-search-${ingresoId}`} label="Repuesto del catálogo" placeholder="Buscar por código o nombre" value={search} onChange={setSearch}
+          disabled={locked} groups={partGroups} emptyText="Sin resultados. Si el repuesto no está en el catálogo, solicitá su alta."
+          onPick={(row) => { add("repuesto", row); setSearch(""); }}
+          renderOption={(row) => <>
+            <span className="block text-xs text-gray-500">{row.codigo}</span>
+            <span className="block text-sm">{row.nombre}</span>
+            {row.equipos_asociados?.length > 0 && <span className="block text-xs text-gray-400 break-words" title={row.equipos_asociados.join("\n")}>Equipos: {equipmentSummary(row.equipos_asociados)}</span>}
+            {addedParts.has(Number(row.id)) && <span className="block text-xs text-blue-700">Ya está en la lista: suma una unidad.</span>}
+          </>} />
       </div>
-      <div><label htmlFor={`part-search-${ingresoId}`} className="block text-sm font-medium mb-1">Repuesto del catálogo</label>
-        <input id={`part-search-${ingresoId}`} className="border rounded p-2 w-full mb-2" value={search} disabled={locked} onChange={(e) => { setSearch(e.target.value); setSelectedPart(""); setParts([]); }} placeholder="Buscar por código o nombre" />
-        <div className="flex gap-2"><select aria-label="Repuesto encontrado" className="border rounded p-2 w-full min-w-0" disabled={locked} value={selectedPart} onChange={(e) => setSelectedPart(e.target.value)}>
-          <option value="">Seleccionar repuesto</option>{parts.map((row) => <option key={row.id} value={row.id}>{row.codigo} · {row.nombre}{row.equipos_asociados?.length ? ` — Equipos: ${row.equipos_asociados.join("; ")}` : ""}</option>)}
-        </select><button type="button" className="border rounded px-3" disabled={locked || !selectedPart} onClick={() => { add("repuesto", parts.find((row) => Number(row.id) === Number(selectedPart))); setSelectedPart(""); }}>Agregar</button></div>
-        {selectedPartInfo && <div className="mt-2 text-sm text-slate-600" role="status" aria-label="Equipos asociados al repuesto seleccionado">
-          {selectedPartInfo.equipos_asociados?.length ? <><p className="font-medium">Equipos asociados</p><ul className="list-disc ml-5 break-words">{selectedPartInfo.equipos_asociados.map((equipment, index) => <li key={`${equipment}-${index}`}>{equipment}</li>)}</ul></> : <p>Sin equipos asociados configurados.</p>}
-        </div>}
-      </div>
+      <p className="mt-1 text-xs text-slate-500">Los trabajos y repuestos que guardes quedan asociados a este equipo y aparecen primero en sus próximas órdenes.</p>
     </div>
     <div className="grid min-w-0 gap-4 md:grid-cols-2">
       <section className="min-w-0 rounded border bg-white" aria-labelledby={`technical-works-${ingresoId}`}>

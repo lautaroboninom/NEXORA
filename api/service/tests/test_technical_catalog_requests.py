@@ -159,6 +159,20 @@ class TechnicalCatalogRequestsTests(TestCase):
         self.assertEqual(request_row['resolved_catalog_id'], self.work)
         self.assertEqual(q('SELECT COUNT(*) AS n FROM technical_work_catalog WHERE LOWER(BTRIM(nombre))=LOWER(%s)', [name], one=True)['n'], 1)
 
+    def test_create_work_with_reviewed_name_and_tells_requester(self):
+        request_id = self.request_item(name='PRESION')
+        invalid = self.resolve(request_id, estado='aprobada', crear_trabajo=True, nombre_trabajo='x' * 251)
+        self.assertEqual(invalid.status_code, 400, invalid.content)
+        self.assertEqual(q('SELECT estado FROM technical_catalog_requests WHERE id=%s', [request_id], one=True)['estado'], 'pendiente')
+        result = self.resolve(request_id, estado='aprobada', crear_trabajo=True, nombre_trabajo='  Control de presión de prueba  ')
+        self.assertEqual(result.status_code, 200, result.content)
+        catalog_id = q('SELECT resolved_catalog_id FROM technical_catalog_requests WHERE id=%s', [request_id], one=True)['resolved_catalog_id']
+        self.assertEqual(q('SELECT nombre FROM technical_work_catalog WHERE id=%s', [catalog_id], one=True)['nombre'], 'Control de presión de prueba')
+        self.assertEqual(q('SELECT COUNT(*) AS n FROM technical_work_catalog WHERE LOWER(BTRIM(nombre))=%s', ['presion'], one=True)['n'], 0)
+        self.assertEqual(len(q('SELECT id FROM technical_intervention_items WHERE ingreso_id=%s AND trabajo_id=%s', [self.ingreso, catalog_id])), 1)
+        notice = self.notices(request_id, key=RESOLVED_KEY, user=self.tech)[0]
+        self.assertIn('Se agregó como «Control de presión de prueba».', notice['body'])
+
     def test_approve_existing_part_adds_quantity_once_without_changing_execution_or_stock(self):
         self.prepare()
         request_id = self.request_item(kind='repuesto', quantity=2)

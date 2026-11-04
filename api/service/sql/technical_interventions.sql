@@ -5,6 +5,8 @@ CREATE TABLE IF NOT EXISTS technical_work_catalog (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_technical_work_name ON technical_work_catalog (LOWER(BTRIM(nombre)));
 ALTER TABLE technical_work_catalog ADD COLUMN IF NOT EXISTS precio_final NUMERIC(12,2) NULL CHECK (precio_final >= 0);
+-- Equipos donde se usó cada trabajo, una línea «Marca | Modelo» por equipo, como los repuestos.
+ALTER TABLE technical_work_catalog ADD COLUMN IF NOT EXISTS equipos TEXT NOT NULL DEFAULT '';
 INSERT INTO technical_work_catalog(nombre) VALUES
  ('Limpieza y desinfección interna y externa'), ('Revisión técnica') ON CONFLICT DO NOTHING;
 

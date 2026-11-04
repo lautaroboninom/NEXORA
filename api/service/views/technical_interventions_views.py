@@ -35,20 +35,28 @@ class TechnicalPartsView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, ingreso_id):
-        from .repuestos_views import CatalogoRepuestosView
-        technical.ingreso_data(ingreso_id,request.user)
-        response = CatalogoRepuestosView().get(request)
-        return Response([{key:row.get(key) for key in ('id','codigo','nombre','equipos_asociados')} for row in response.data])
+        ingreso = technical.ingreso_data(ingreso_id,request.user)
+        return Response(technical.catalog_parts(ingreso,request.query_params.get('q','')))
+
+
+class TechnicalInterventionWorksView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, ingreso_id):
+        return Response(technical.work_catalog(technical.ingreso_data(ingreso_id,request.user)))
 
 
 class TechnicalWorkCatalogView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
+        from .repuestos_views import _parse_equipo_lines
         if not technical.can_manage(request.user) and not technical.user_has_permission(request.user,'action.ingreso.edit_diagnosis'):
             raise PermissionDenied()
-        all_items = technical.can_manage(request.user) and request.query_params.get('todos')=='1'
-        return Response(q("SELECT id,nombre,activo FROM technical_work_catalog" + ('' if all_items else ' WHERE activo') + ' ORDER BY nombre'))
+        if technical.can_manage(request.user) and request.query_params.get('todos')=='1':
+            rows = q("SELECT id,nombre,activo,equipos FROM technical_work_catalog ORDER BY nombre") or []
+            return Response([dict(row,equipos=_parse_equipo_lines(row['equipos'])) for row in rows])
+        return Response(q("SELECT id,nombre,activo FROM technical_work_catalog WHERE activo ORDER BY nombre"))
 
     def post(self, request):
         require_manager(request)
@@ -67,6 +75,13 @@ class TechnicalWorkCatalogDetailView(APIView):
 
     def patch(self,request,item_id):
         require_manager(request)
+        if 'equipos' in request.data:
+            # Administración corrige los equipos que se asociaron al usar el trabajo.
+            lines = request.data['equipos']
+            if not isinstance(lines,list) or len(lines)>1000 or not all(isinstance(line,str) and len(line.strip())<=300 for line in lines):
+                raise ValidationError("Indicá los equipos asociados como una lista de textos.")
+            exec_void("UPDATE technical_work_catalog SET equipos=%s WHERE id=%s",['\n'.join(filter(None,(line.strip() for line in lines))),item_id])
+            return Response({'ok':True})
         if not isinstance(request.data.get('activo'),bool):
             raise ValidationError("Indicá si el trabajo está activo.")
         exec_void("UPDATE technical_work_catalog SET activo=%s WHERE id=%s",[request.data['activo'],item_id])
@@ -188,11 +203,14 @@ class TechnicalCatalogRequestDetailView(APIView):
                 if not isinstance(create_work,bool) or (create_work and row['tipo']!='trabajo'):
                     raise ValidationError("Solo se puede crear un trabajo desde esta solicitud.")
                 if create_work:
-                    existing = q("SELECT id FROM technical_work_catalog WHERE LOWER(BTRIM(nombre))=LOWER(%s)",[row['nombre']],one=True)
+                    work_name = str(request.data.get('nombre_trabajo') or row['nombre']).strip()
+                    if not work_name or len(work_name)>250:
+                        raise ValidationError("Ingresá un nombre de trabajo de hasta 250 caracteres.")
+                    existing = q("SELECT id FROM technical_work_catalog WHERE LOWER(BTRIM(nombre))=LOWER(%s)",[work_name],one=True)
                     catalog_id = existing['id'] if existing else exec_returning("""INSERT INTO technical_work_catalog(nombre)
-                        VALUES (%s) ON CONFLICT DO NOTHING RETURNING id""",[row['nombre']])
+                        VALUES (%s) ON CONFLICT DO NOTHING RETURNING id""",[work_name])
                     if catalog_id is None:
-                        catalog_id = q("SELECT id FROM technical_work_catalog WHERE LOWER(BTRIM(nombre))=LOWER(%s)",[row['nombre']],one=True)['id']
+                        catalog_id = q("SELECT id FROM technical_work_catalog WHERE LOWER(BTRIM(nombre))=LOWER(%s)",[work_name],one=True)['id']
                 catalog_id = technical.catalog_identifier(catalog_id)
                 table = 'technical_work_catalog' if row['tipo']=='trabajo' else 'catalogo_repuestos'
                 if not q(f"SELECT id FROM {table} WHERE id=%s AND activo",[catalog_id],one=True):
