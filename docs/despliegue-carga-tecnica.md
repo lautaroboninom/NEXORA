@@ -37,9 +37,9 @@ SELECT nombre, applied_at
 FROM technical_data_seeds
 WHERE nombre = 'technical_pricing_20261016_v1';
 
-SELECT tipo_equipo, marca, primera_hora, hora_adicional, hora_desde_septima
+SELECT tipo_equipo, marca, modelo_id, variante, primera_hora, hora_adicional, hora_desde_septima
 FROM technical_labor_rates
-ORDER BY tipo_equipo;
+ORDER BY tipo_equipo NULLS FIRST, marca, modelo_id, variante;
 
 SELECT nombre, precio_final, activo
 FROM technical_work_catalog
@@ -48,3 +48,22 @@ ORDER BY nombre;
 ```
 
 No ejecutar pruebas ni `seed_technical_dev_preview` en producción. Los comandos `load_technical_hourly_rates` y `load_technical_fixed_prices` continúan restringidos a la base aislada de desarrollo y no son necesarios para desplegar.
+
+## Migración de las OS en curso
+
+Las OS abiertas que ya tienen diagnóstico o trabajos escritos pasan a la carga técnica con `migrate_technical_loads`. El comando interpreta esos textos con las reglas de `service/technical_migration.py`: identifica trabajos y repuestos de catálogo por código, distingue lo hecho («cambio de filtros», «control ok») de lo pendiente («necesita:», «A realizar:», «cambiar…») y propone como solicitudes de alta los artículos que no están en el catálogo. En las OS con presupuesto emitido o aprobado mandan los ítems del presupuesto, que quedan unidos a la carga para que no aparezcan como ampliación. Omite las OS derivadas, dadas de baja, devueltas o usadas como repuesto.
+
+El día del pase, después de aplicar el esquema:
+
+```bash
+# 1. Vista previa: no escribe nada y deja el informe para revisar.
+docker exec nexora-api python manage.py migrate_technical_loads --informe /tmp/migracion_carga_tecnica.html
+docker cp nexora-api:/tmp/migracion_carga_tecnica.html .
+
+# 2. Con la propuesta revisada, aplicar en nombre del jefe.
+docker exec nexora-api python manage.py migrate_technical_loads --aplicar --usuario <correo del jefe>
+```
+
+Cada OS se aplica en su propio savepoint: si una falla, se informa y el resto sigue. Volver a correrlo no duplica nada, porque solo toma las OS que todavía no tienen carga técnica. Las cargas no se envían solas: el técnico completa las horas, que el texto anterior no tiene, y envía a presupuestar. El texto anterior se conserva como «Trabajos registrados anteriormente».
+
+La propuesta del 04/11/2026 sobre los datos reales (405 OS abiertas) armó 299 cargas y omitió 106. Los artículos faltantes más frecuentes fueron la batería de alarma de los concentradores (31 OS), carcasas, bases plásticas y ruedas. Conviene darlos de alta en el catálogo de repuestos antes del pase para que se carguen directamente.
