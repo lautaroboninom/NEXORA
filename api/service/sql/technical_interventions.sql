@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS technical_intervention_items (
       OR (tipo='repuesto' AND repuesto_id IS NOT NULL AND trabajo_id IS NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_technical_items_ingreso ON technical_intervention_items(ingreso_id);
+-- Lo que la migración desde los textos anteriores dejó para revisar; no se imprime en documentos.
+ALTER TABLE technical_interventions ADD COLUMN IF NOT EXISTS notas_migracion TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS technical_catalog_requests (
   id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   ingreso_id INTEGER NOT NULL REFERENCES technical_interventions(ingreso_id) ON DELETE CASCADE,

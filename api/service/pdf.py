@@ -1215,7 +1215,10 @@ def render_quote_pdf(ingreso_id: int, quote_id: int | None = None):
         if stored and stored['technical_snapshot']:
             snapshot = technical.json_object(stored['technical_snapshot'])
             head['descripcion_problema'] = snapshot.get('diagnostico','')
-            head['trabajos_realizados'] = technical.work_text(snapshot)
+            # Una OS que pasó al método nuevo conserva primero el texto que tenía escrito.
+            historical = (technical.q("SELECT COALESCE(trabajos_realizados,'') AS texto FROM ingresos WHERE id=%s",
+                                      [ingreso_id], one=True) or {}).get('texto', '').strip()
+            head['trabajos_realizados'] = '\n'.join(filter(None, [historical, technical.work_text(snapshot)]))
             labor = technical.json_object(stored.get('labor_snapshot'))
             if labor.get('modo_cobro')=='precio_final':
                 head['trabajos_realizados'] += '\n' + labor['nombre_precio_final'] + ': precio final de la reparación, con mano de obra y repuestos incluidos.'

@@ -228,9 +228,10 @@ def detail(ingreso_id, user=None):
     if ingreso['estado'] in CLOSED_STATES:
         close_orphan_requests(ingreso_id)
     intervention = q("""SELECT revision, scope_revision, submitted_revision, minutos_estimados, minutos_reales,
-                     sin_falla, observaciones, submitted_at FROM technical_interventions WHERE ingreso_id=%s""", [ingreso_id], one=True)
+                     sin_falla, observaciones, submitted_at, notas_migracion FROM technical_interventions WHERE ingreso_id=%s""", [ingreso_id], one=True)
     result = intervention or dict(revision=0, scope_revision=0, submitted_revision=None, minutos_estimados=0,
-                                  minutos_reales=0, sin_falla=ingreso['estado']=='controlado_sin_defecto' or ingreso['resolucion']=='no_se_encontro_falla', observaciones='', submitted_at=None)
+                                  minutos_reales=0, sin_falla=ingreso['estado']=='controlado_sin_defecto' or ingreso['resolucion']=='no_se_encontro_falla', observaciones='', submitted_at=None,
+                                  notas_migracion='')
     result.update(ingreso_id=ingreso_id, diagnostico=ingreso['descripcion_problema'] or '',
                   trabajos_historicos=ingreso['trabajos_historicos'], tipo_equipo=ingreso['tipo_equipo'], items=items(ingreso_id))
     result['solicitudes'] = q("""SELECT id,tipo,nombre,cantidad,observaciones,estado,respuesta,created_at
@@ -272,7 +273,7 @@ def _check_revision(intervention, expected):
 def save(ingreso_id, user, data):
     if not user_has_permission(user, 'action.ingreso.edit_diagnosis'):
         raise PermissionDenied("No autorizado para modificar la intervención técnica.")
-    allowed = {'revision','diagnostico','minutos_estimados','minutos_reales','sin_falla','observaciones','items'}
+    allowed = {'revision','diagnostico','minutos_estimados','minutos_reales','sin_falla','observaciones','items','notas_revisadas'}
     if set(data) - allowed:
         raise ValidationError("La carga técnica solo admite campos técnicos.")
     with transaction.atomic():
@@ -345,6 +346,8 @@ def save(ingreso_id, user, data):
                    minutos_estimados=%s,minutos_reales=%s,sin_falla=%s,observaciones=%s,updated_at=now(),updated_by=%s WHERE ingreso_id=%s""",
                   [int(changed),estimated,actual,no_fault,notes,user.id,ingreso_id])
         exec_void('UPDATE ingresos SET descripcion_problema=%s WHERE id=%s',[diagnosis,ingreso_id])
+        if data.get('notas_revisadas') is True:
+            exec_void("UPDATE technical_interventions SET notas_migracion='' WHERE ingreso_id=%s",[ingreso_id])
     return detail(ingreso_id,user)
 
 
@@ -599,7 +602,8 @@ def submit(ingreso_id,user,expected):
             raise ValidationError("La orden está marcada sin presupuesto. Quitá esa marca antes de enviar la carga.")
         else:
             raise ValidationError("El jefe debe abrir una nueva versión del presupuesto para esta orden.")
-        exec_void("UPDATE technical_interventions SET submitted_revision=scope_revision,submitted_at=now() WHERE ingreso_id=%s",[ingreso_id])
+        # Enviar confirma lo que la migración desde el texto anterior había dejado para revisar.
+        exec_void("UPDATE technical_interventions SET submitted_revision=scope_revision,submitted_at=now(),notas_migracion='' WHERE ingreso_id=%s",[ingreso_id])
         # Guardar es preparar el diagnóstico: solo el envío confirmado pasa la orden a
         # diagnosticado, y así llega a Pendientes de presupuesto. Una ampliación también
         # la devuelve ahí aunque ya estuviera presupuestada o en reparación.

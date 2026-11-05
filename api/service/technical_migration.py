@@ -7,11 +7,15 @@ para revisar y después aplica. Los repuestos se identifican por código de cat�
 que es igual en todos los entornos.
 """
 
+import hashlib
+import json
 import re
 import unicodedata
 
 CLOSED_DONE_STATES = {'reparado', 'controlado_sin_defecto', 'no_se_repara'}
 EMITTED_QUOTE_STATES = {'presupuestado', 'emitido', 'aprobado'}
+# Estados cuyos ítems describen el trabajo de la OS: no un rechazado, anulado ni sustituido.
+QUOTE_ITEM_STATES = EMITTED_QUOTE_STATES | {'pendiente', 'no_aplica'}
 
 # Trabajos del catálogo. Los que no existen todavía se crean al aplicar la migración.
 REVISION = 'Revisión técnica'
@@ -31,7 +35,7 @@ WORK_RULES = [
     (SOFTWARE, r'actualiza\w* (de |del )?(sof|soft)|software'),
     (CALIBRACION, r'calibr'),
     (ELECTRONICA, r'reparacion de placa|fusible smd|leds? indicador|actualizacion de circuito|reparacion de llave|soldad'),
-    (MECANICA, r'arreglo de|reparacion de (encastre|pilares|vacuometro)|tapa superior|adaptacion|adaptadores|reposicion de tornillo|'
+    (MECANICA, r'arreglo de|reparacion de (encastre|pilares|vacuometro)|tapa superior|adaptacion|adaptadores|reposicion de (tornillo|tapon)|'
                r'tornillo faltante|reconexion|reincorporacion|recolocacion|reacople|pegado|soporte de ruedas|soporte para bateria|'
                r'suplemento|colocacion de (canasto|soporte|adaptacion)'),
     (AJUSTES, r'ajuste|correc+i?o|corregir|regulador|regulacion'),
@@ -203,6 +207,17 @@ FAMILY_MISSING_RULES = {
     **{name: [(r'pila', 'Pila interna de 3 V para CPAP/BPAP BMC')]
        for name in ('bmc_g1', 'bmc_auto_g1', 'bmc_bpap_g1', 'bmc_g2', 'bmc_auto_g2', 'bmc_g2s', 'bmc_g3', 'bmc_auto_g3', 'bmc_bpap_g3')},
 }
+# Si un faltante se da de alta en el catálogo con un nombre que cumpla estos patrones, la
+# migración lo carga directamente en lugar de pedir el alta.
+CATALOG_SEARCH = {
+    'Batería de alarma para concentrador (9 V)': [r'alarma', r'9 ?v'],
+    'Banda elástica para concentrador': [r'banda elastica'],
+    'Base plástica de concentrador': [r'base plastica'],
+    'Rueda para base de concentrador': [r'\brueda'],
+    'Porta filtro de concentrador': [r'porta ?filtro', r'concentr|longfian|jay'],
+    'Filtro bacteriano': [r'filtro bacteriano'],
+    'Perilla de flowmeter': [r'perilla', r'flowmeter|caudalimetro'],
+}
 MISSING_RULES = [
     (r'(pila|bateria) (de )?alarma|bateria 9 ?v', 'Batería de alarma para concentrador (9 V)'),
     (r'banda elastica|tira elastica', 'Banda elástica para concentrador'),
@@ -222,6 +237,7 @@ MISSING_RULES = [
     (r'rueda', 'Rueda para base de concentrador'),
     (r'bateria', 'Batería del equipo'),
     (r'manguera', 'Mangueras internas'),
+    (r'filtro', 'Filtro del equipo'),
     (r'cableado', 'Cableado interno del equipo'),
     (r'conjunto de desagote|perilla de desagote', 'Conjunto de desagote de incubadora'),
     (r'perilla', 'Perilla de flowmeter'),
@@ -351,6 +367,25 @@ def _match_part(piece, rules):
     return None
 
 
+def fingerprint(order):
+    """Huella de lo que interpreta la migración: si cambia, la propuesta revisada ya no vale."""
+    quote = order.get('presupuesto') or {}
+    items = [[item.get('id'), item.get('tipo'), item.get('descripcion'), str(item.get('qty')), item.get('repuesto_id')]
+             for item in quote.get('items') or []]
+    data = [order.get('estado'), order.get('resolucion'), order.get('trabajos') or '', order.get('diagnostico') or '',
+            bool(order.get('derivacion_activa')), quote.get('id'), quote.get('estado'), items]
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, default=str).encode('utf-8')).hexdigest()
+
+
+def _catalog_match(name, by_code):
+    """Un faltante que ya se dio de alta en el catálogo se reconoce por su nombre."""
+    patterns = CATALOG_SEARCH.get(name)
+    if not patterns:
+        return None
+    found = [code for code, row in by_code.items() if all(re.search(p, normalize(row.get('nombre'))) for p in patterns)]
+    return found[0] if len(found) == 1 else None
+
+
 def interpret(order, by_code, by_id):
     """Propuesta de carga técnica para una OS exportada."""
     trabajos, diagnostico = order.get('trabajos') or '', order.get('diagnostico') or ''
@@ -358,7 +393,8 @@ def interpret(order, by_code, by_id):
     quote = order.get('presupuesto') or {}
     quote_state = quote.get('estado') or ''
     proposal = dict(ingreso_id=order['id'], familia=family(order), accion='crear', motivo='', sin_falla=False,
-                    trabajos=[], repuestos=[], solicitudes=[], dudas=[], fuera_del_presupuesto=[],
+                    trabajos=[], repuestos=[], solicitudes=[], dudas=[], fuera_del_presupuesto=[], notas=[],
+                    huella=fingerprint(order),
                     vinculo='emitido' if quote_state in EMITTED_QUOTE_STATES else 'pendiente' if quote_state == 'pendiente' else None)
     if order.get('estado') == 'controlado_sin_defecto' or order.get('resolucion') == 'no_se_encontro_falla':
         proposal['sin_falla'] = True
@@ -367,6 +403,10 @@ def interpret(order, by_code, by_id):
             proposal['dudas'].append('El texto dice que «controlado sin defecto» se marcó por error: se carga con falla.')
     if order.get('estado') in SKIP_STATES:
         proposal.update(accion='omitir', motivo='La OS está derivada o marcada «no se repara».')
+        return proposal
+    # La derivación vive en su propia tabla: una OS derivada puede tener cualquier estado.
+    if order.get('derivacion_activa'):
+        proposal.update(accion='omitir', motivo='La OS tiene una derivación activa a un servicio externo.')
         return proposal
     if re.search(SKIP_PATTERNS, full):
         proposal.update(accion='omitir', motivo='El texto indica baja, derivación, devolución o uso como repuesto.')
@@ -408,7 +448,7 @@ def interpret(order, by_code, by_id):
         if match:
             items, rule_doubt = match
             for code, quantity in items:
-                current = parts.get(code, dict(codigo=code, cantidad=0, realizado=False, dudoso=False, origen=piece))
+                current = parts.get(code, dict(codigo=code, cantidad=0, realizado=False, dudoso=False, origen=piece, items_presupuesto=[]))
                 current['cantidad'] = max(current['cantidad'], listed_quantity or quantity)
                 current['realizado'] = current['realizado'] or done
                 current['dudoso'] = current['dudoso'] or rule_doubt or doubtful
@@ -416,10 +456,18 @@ def interpret(order, by_code, by_id):
             continue
         for pattern, name in missing_rules:
             if re.search(pattern, piece):
-                requests.setdefault(name, dict(nombre=name, cantidad=listed_quantity or 1, realizado=done, origen=piece))
+                code = _catalog_match(name, by_code)
+                if code:
+                    current = parts.get(code, dict(codigo=code, cantidad=0, realizado=False, dudoso=True, origen=piece, items_presupuesto=[]))
+                    current['cantidad'] = max(current['cantidad'], listed_quantity or 1)
+                    current['realizado'] = current['realizado'] or done
+                    parts[code] = current
+                else:
+                    requests.setdefault(name, dict(nombre=name, cantidad=listed_quantity or 1, realizado=done, origen=piece))
                 break
-    # Los repuestos ya presupuestados mandan: son lo que se le envió al cliente.
-    quoted = [item for item in quote.get('items') or [] if item.get('tipo') == 'repuesto']
+    # Los repuestos ya presupuestados mandan: son lo que se le envió al cliente. Un presupuesto
+    # rechazado, anulado o sustituido no describe lo que se va a hacer y no se toma.
+    quoted = [item for item in quote.get('items') or [] if item.get('tipo') == 'repuesto'] if quote_state in QUOTE_ITEM_STATES else []
     if quoted:
         from_quote = {}
         for item in quoted:
@@ -437,7 +485,13 @@ def interpret(order, by_code, by_id):
                     continue
                 code = match[0][0][0]
                 origin = f"ítem del presupuesto «{item.get('descripcion')}»"
-            from_quote[code] = dict(codigo=code, cantidad=quantity, realizado=closed, dudoso=origin != 'presupuesto', origen=origin)
+            # Los renglones repetidos del mismo artículo suman su cantidad en un solo artículo técnico.
+            current = from_quote.setdefault(code, dict(codigo=code, cantidad=0, realizado=closed, dudoso=False,
+                                                       origen=origin, items_presupuesto=[]))
+            current['cantidad'] += quantity
+            current['dudoso'] = current['dudoso'] or origin != 'presupuesto'
+            if item.get('id') is not None:
+                current['items_presupuesto'].append(item['id'])
         for code, part in from_quote.items():
             if code in parts:
                 part['realizado'] = part['realizado'] or parts[code]['realizado']
@@ -453,13 +507,22 @@ def interpret(order, by_code, by_id):
         proposal['repuestos'].append(part)
         if part['dudoso']:
             proposal['dudas'].append(f"Repuesto a confirmar: {code} {by_code[code]['nombre']} (por «{part['origen']}»).")
-    # En un presupuesto ya emitido no se agrega nada: lo que falta queda anotado.
-    proposal['solicitudes'] = [] if proposal['vinculo'] == 'emitido' else list(requests.values())
     proposal['trabajos'] = [dict(nombre=name, realizado=done) for name, done in works.items()]
+    # En un presupuesto ya emitido no se agrega nada: lo que el texto suma queda anotado en la carga.
+    notes = list(proposal['dudas'])
+    if proposal['vinculo'] == 'emitido':
+        extra = [f"{code} {by_code[code]['nombre']}" for code in proposal['fuera_del_presupuesto'] if code in by_code]
+        extra += [request['nombre'] for request in requests.values()]
+        if extra:
+            notes.append('El texto anterior también menciona, fuera del presupuesto emitido: ' + '; '.join(extra) + '.')
+        proposal['solicitudes'] = []
+    else:
+        proposal['solicitudes'] = list(requests.values())
+    if notes:
+        proposal['notas'] = ['Carga armada a partir del texto anterior de la orden. Revisá:'] + [f'- {note}' for note in notes]
     if not proposal['trabajos'] and not proposal['repuestos'] and not proposal['solicitudes']:
         proposal.update(accion='omitir', motivo='Sin trabajos ni repuestos para cargar.')
     return proposal
-
 
 REPORT_STYLE = """
 :root{--bg:#f6f7f9;--card:#fff;--text:#1d2430;--muted:#5d6878;--line:#dde2ea;--done:#1f7a46;--doneb:#e6f4ec;
@@ -529,11 +592,15 @@ def build_report(proposals, orders, by_code, generated):
            '<p>Cómo leerlo: cada artículo figura como <span class="tag done">Hecho</span> cuando el texto lo da por realizado '
            '(«cambio de filtros», «control ok») y como <span class="tag plan">Pendiente</span> cuando está después de «necesita:», '
            '«A realizar:» o escrito como «cambiar…». En las OS con presupuesto emitido o aprobado mandan los ítems del presupuesto; '
-           'lo que el texto agrega se anota aparte. Ninguna carga se envía sola: el técnico completa las horas y la envía.</p>',
+           'lo que el texto agrega se anota aparte. Esas OS quedan como ya enviadas, porque el presupuesto emitido es su versión, y su PDF '
+           'y el portal siguen mostrando el texto que recibió el cliente. Las demás no se envían solas: el técnico completa las horas y la envía. '
+           'Lo marcado para confirmar queda como aviso en la carga técnica de cada OS hasta que el técnico lo revisa o la envía. '
+           'Los textos originales de la orden no se modifican.</p>',
            '<input type="search" id="filtro" placeholder="Buscar por número de OS, equipo o texto" aria-label="Buscar en el informe">',
            '<h2>Artículos que faltan en el catálogo</h2>',
-           '<p class="muted">Se crean como solicitudes de alta en cada OS. Si se dan de alta en el catálogo de repuestos antes del pase, '
-           'se cargan directamente.</p><table><tr><th>Artículo</th><th>OS</th></tr>']
+           '<p class="muted">Se crean como solicitudes de alta en cada OS. Si antes del pase se dan de alta en el catálogo de repuestos '
+           'con un nombre reconocible, la migración los carga directamente: la batería, con «alarma» y «9 V» en el nombre; la banda, '
+           'con «banda elástica»; la base, con «base plástica»; la rueda, con «rueda».</p><table><tr><th>Artículo</th><th>OS</th></tr>']
     for name, ids in sorted(missing.items(), key=lambda kv: -len(kv[1])):
         out.append(f'<tr><td>{escape(name)}</td><td>{len(ids)}: {", ".join(f"{i:05d}" for i in ids)}</td></tr>')
     out.append('</table><h2>Trabajos del catálogo que se usan</h2><table><tr><th>Trabajo</th><th>OS</th></tr>')

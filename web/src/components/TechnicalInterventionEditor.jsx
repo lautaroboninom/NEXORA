@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { getTechnicalIntervention, saveTechnicalIntervention, submitTechnicalIntervention, getTechnicalParts, getTechnicalInterventionWorks, requestTechnicalCatalogItem } from "../lib/api";
 import { hoursTextFromMinutes, minutesFromHoursText } from "../lib/labor-hours";
+import { clearDraft, draftAction, loadDraft, mergeDraft, saveDraft } from "../lib/technical-draft";
 
 export const TECHNICAL_STATUS_LABELS = {
   en_preparacion: "En preparación", listo_revision: "Listo para revisar",
@@ -16,6 +17,10 @@ function prepareForm(value) {
 
 // Pausa de escritura tras la cual se guarda solo, como el diagnóstico anterior.
 const AUTOSAVE_DELAY_MS = 800;
+
+function draftStorage() {
+  try { return window.localStorage; } catch { return null; }
+}
 let newItemSequence = 0;
 
 function buildPayload(form) {
@@ -98,6 +103,7 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
   const [request, setRequest] = useState({ tipo: "repuesto", nombre: "", cantidad: 1, observaciones: "" });
   const [showRequest, setShowRequest] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [pendingDraft, setPendingDraft] = useState(null);
   const statusRef = useRef({ dirty, busy, ingresoId });
   const loadedIngresoRef = useRef(ingresoId);
   const loadSequence = useRef(0);
@@ -127,6 +133,7 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
       savedVersion.current = version;
       if (statusRef.current.ingresoId !== ingresoId) return value;
       if (editVersion.current === version) {
+        clearDraft(draftStorage(), ingresoId);
         setForm(prepareForm(value)); statusRef.current.dirty = false; setDirty(false);
       } else {
         // Se siguió escribiendo durante el guardado: se conservan esas ediciones y se toman
@@ -147,26 +154,33 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
   }
 
   // Guarda lo pendiente sin esperar la respuesta: al cambiar de pestaña u orden y al cerrar NEXORA.
+  // Lo pendiente queda además en la copia local, que solo se borra cuando el servidor confirma:
+  // si el guardado falla o la mano de obra no es válida, se recupera al volver a la orden.
   function flushPending() {
     const snapshot = formRef.current;
     if (!snapshot || !statusRef.current.dirty || editVersion.current === savedVersion.current) return true;
+    const id = statusRef.current.ingresoId;
+    saveDraft(draftStorage(), id, snapshot.revision, snapshot);
     const payload = buildPayload(snapshot);
     if (!payload) return false;
-    const id = statusRef.current.ingresoId;
     const version = editVersion.current;
-    savedVersion.current = version;
     const send = async () => {
       if (saveInFlight.current) {
         const previous = await saveInFlight.current.catch(() => null);
         if (previous) payload.revision = previous.revision;
       }
       const value = await saveTechnicalIntervention(id, payload, { keepalive: true });
+      if (editVersion.current === version || !mountedRef.current) clearDraft(draftStorage(), id);
       // Si la página siguió abierta, el formulario toma la revisión guardada.
-      if (!mountedRef.current || statusRef.current.ingresoId !== id) return;
+      if (!mountedRef.current || statusRef.current.ingresoId !== id) return value;
+      savedVersion.current = version;
       if (editVersion.current === version) { setForm(prepareForm(value)); statusRef.current.dirty = false; setDirty(false); }
       else setForm((old) => ({ ...old, revision: value.revision }));
+      return value;
     };
-    send().catch(() => null);
+    const request = send();
+    saveInFlight.current = request;
+    request.catch(() => null).finally(() => { if (saveInFlight.current === request) saveInFlight.current = null; });
     return true;
   }
 
@@ -177,7 +191,19 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
     if (sequence !== loadSequence.current || statusRef.current.ingresoId !== ingresoId ||
         statusRef.current.dirty || (statusRef.current.busy && !allowBusy)) return;
     savedVersion.current = editVersion.current;
-    setForm(prepareForm(value)); setWorks(catalog); setCatalogVersion((version) => version + 1); setDirty(false);
+    const prepared = prepareForm(value);
+    // Lo que no se llegó a guardar en una visita anterior se retoma; si otra persona guardó
+    // mientras tanto, se ofrece recuperarlo sin pisar lo de ella.
+    const draft = loadDraft(draftStorage(), ingresoId);
+    const action = draftAction(draft, prepared.revision);
+    if (action === "restore" && prepared.puede_editar) {
+      editVersion.current += 1; statusRef.current.dirty = true;
+      setForm(mergeDraft(prepared, draft.form)); setDirty(true); setNotice("Se recuperaron cambios que no se habían llegado a guardar.");
+    } else {
+      setForm(prepared); setDirty(false);
+    }
+    setPendingDraft(action === "conflict" && prepared.puede_editar ? draft : null);
+    setWorks(catalog); setCatalogVersion((version) => version + 1);
   }
 
   useEffect(() => {
@@ -197,6 +223,10 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
     return () => { alive = false; window.removeEventListener("focus", onFocus); };
   }, [ingresoId]);
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  // Cada cambio sin guardar queda en la copia local de esta orden.
+  useEffect(() => {
+    if (dirty && form && String(form.ingreso_id) === String(ingresoId)) saveDraft(draftStorage(), ingresoId, form.revision, form);
+  }, [form, dirty, ingresoId]);
   useEffect(() => {
     if (!dirty || busy || disabled || !form?.puede_editar) return undefined;
     const timer = setTimeout(() => {
@@ -286,6 +316,21 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
     </div>
     {readOnly && <p className="rounded bg-slate-50 p-3 text-sm text-slate-700">{form.orden_cerrada ? "La orden está cerrada: la intervención se muestra solo para consulta." : "Solo lectura: la intervención la modifican el técnico asignado y el jefe."}</p>}
     {!readOnly && <p className="text-xs text-slate-500">Los cambios se guardan solos mientras escribís.</p>}
+    {pendingDraft && <div role="alert" className="rounded bg-amber-50 p-3 text-sm text-amber-900">
+      Hay cambios de esta orden que no se llegaron a guardar, y después se guardó otra versión.
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button type="button" className="rounded border bg-white px-3 py-1" disabled={locked} onClick={() => { change(mergeDraft(formRef.current, pendingDraft.form)); setPendingDraft(null); }}>Recuperar mis cambios</button>
+        <button type="button" className="rounded border bg-white px-3 py-1" onClick={() => { clearDraft(draftStorage(), ingresoId); setPendingDraft(null); }}>Descartarlos</button>
+      </div>
+    </div>}
+    {form.notas_migracion && <div role="status" className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+      <p className="whitespace-pre-wrap">{form.notas_migracion}</p>
+      {!readOnly && <button type="button" disabled={locked} className="mt-2 rounded border bg-white px-3 py-1" onClick={() => run(async () => {
+        const saved = await persist();
+        const value = await saveTechnicalIntervention(ingresoId, { revision: saved.revision, notas_revisadas: true });
+        setForm(prepareForm(value)); setNotice("Revisión registrada.");
+      })}>Ya lo revisé</button>}
+    </div>}
     {error && <div role="alert" className="rounded bg-red-50 p-3 text-red-800">{error}</div>}
     {notice && <div role="status" className="rounded bg-green-50 p-3 text-green-800">{notice}</div>}
     {pendingRequests.length > 0 && <p role="status" className="rounded bg-amber-50 p-3 text-amber-900">Hay {pendingRequests.length === 1 ? "una solicitud de alta pendiente" : `${pendingRequests.length} solicitudes de alta pendientes`}. El jefe debe resolverlas antes de enviar a presupuestar.</p>}

@@ -470,7 +470,8 @@ def _budget_summary_payload(row):
         if stored and stored['technical_snapshot']:
             snapshot = technical.json_object(stored['technical_snapshot'])
             payload['diagnosis'] = snapshot.get('diagnostico','')
-            payload['workToDo'] = technical.work_text(snapshot)
+            # Una OS que pasó al método nuevo conserva primero el texto que tenía escrito.
+            payload['workToDo'] = '\n'.join(filter(None, [_clean(row.get('trabajos_realizados')), technical.work_text(snapshot)]))
     return payload
 
 
