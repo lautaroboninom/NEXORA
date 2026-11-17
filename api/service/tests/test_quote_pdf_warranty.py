@@ -143,3 +143,55 @@ class QuotePdfWarrantyTest(SimpleTestCase):
         text = self._render(_head(garantia=True, etiq_ok=False))
         self.assertIn("Garantía del equipo: En garantía de fábrica", text)
         self.assertIn("Fajas de garantía: Abiertas", text)
+
+
+class QuotePdfTechnicalWorkTest(SimpleTestCase):
+    def _render(self, snapshot):
+        head = _head(
+            quote_id=700,
+            descripcion_problema="Diagnóstico anterior.",
+            trabajos_realizados="Se realizó: trabajo anterior.\n• Trabajo posterior realizado",
+            _trabajos_historicos_presupuesto="Se realizó: trabajo anterior.",
+        )
+        stored = {"technical_snapshot": snapshot, "labor_snapshot": {}}
+
+        def technical_query(sql, _params, *, one=False):
+            if "technical_snapshot" in sql:
+                return stored
+            if "trabajos_realizados" in sql:
+                return {"texto": "Se realizó: trabajo anterior."}
+            raise AssertionError(f"Consulta técnica inesperada: {sql}")
+
+        with patch("service.pdf.LOGO_PATH", ""), \
+             patch("service.pdf._logo_path_for_company", return_value=""), \
+             patch("service.pdf._get_empresa_facturar", return_value=""), \
+             patch("service.pdf._q", return_value=[]), \
+             patch("service.pdf._get_data", return_value=(head, [])), \
+             patch("service.technical_interventions.available", return_value=True), \
+             patch("service.technical_interventions.q", side_effect=technical_query):
+            _filename, pdf = render_quote_pdf(head["ingreso_id"], quote_id=head["quote_id"])
+        with fitz.open(stream=pdf, filetype="pdf") as doc:
+            return "\n".join(page.get_text() for page in doc)
+
+    def test_structured_quote_prints_only_its_snapshot_work(self):
+        snapshot = {
+            "diagnostico": "Diagnóstico nuevo.",
+            "items": [{
+                "tipo": "trabajo",
+                "descripcion": "Revisión técnica nueva",
+                "cantidad_prevista": "1",
+                "cantidad_realizada": "0",
+                "observaciones": "",
+            }],
+        }
+        text = self._render(snapshot)
+        self.assertIn("Diagnóstico nuevo.", text)
+        self.assertIn("Revisión técnica nueva", text)
+        self.assertNotIn("Diagnóstico anterior.", text)
+        self.assertNotIn("trabajo anterior", text)
+
+    def test_quote_without_snapshot_keeps_legacy_work(self):
+        text = self._render(None)
+        self.assertIn("Diagnóstico anterior.", text)
+        self.assertIn("trabajo anterior", text)
+        self.assertNotIn("Trabajo posterior realizado", text)

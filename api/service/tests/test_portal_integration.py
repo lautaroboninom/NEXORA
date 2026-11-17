@@ -1,9 +1,10 @@
 import hashlib
 import json
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.db import connection
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -784,3 +785,43 @@ class PortalIntegrationAPITest(TestCase):
         self.assertEqual(item["bejermanArticleCode"], "11")
         self.assertTrue(item["releasedForDelivery"])
         self.assertIsNotNone(item["releasedAt"])
+
+
+class PortalBudgetSnapshotTest(SimpleTestCase):
+    def setUp(self):
+        from service.views import portal_integration_views as portal
+
+        self.portal = portal
+        self.row = {
+            "id": 104,
+            "quote_id": 1,
+            "descripcion_problema": "Falla anterior",
+            "trabajos_realizados": "Trabajo anterior",
+        }
+
+    def test_version_uses_only_technical_snapshot_for_customer_budget(self):
+        snapshot = {
+            "diagnostico": "Falla actual",
+            "observaciones": "",
+            "items": [{
+                "tipo": "trabajo",
+                "descripcion": "Cambio de filtro",
+                "cantidad_prevista": 1,
+                "cantidad_realizada": 0,
+                "observaciones": "",
+            }],
+        }
+        with patch.object(self.portal, "q", side_effect=[[], {"technical_snapshot": json.dumps(snapshot)}]), \
+             patch.object(self.portal.technical, "available", return_value=True):
+            payload = self.portal._budget_summary_payload(self.row)
+
+        self.assertEqual(payload["diagnosis"], "Falla actual")
+        self.assertEqual(payload["workToDo"], "\u2022 Cambio de filtro")
+
+    def test_budget_without_snapshot_keeps_legacy_work(self):
+        with patch.object(self.portal, "q", side_effect=[[], {"technical_snapshot": None}]), \
+             patch.object(self.portal.technical, "available", return_value=True):
+            payload = self.portal._budget_summary_payload(self.row)
+
+        self.assertEqual(payload["diagnosis"], "Falla anterior")
+        self.assertEqual(payload["workToDo"], "Trabajo anterior")

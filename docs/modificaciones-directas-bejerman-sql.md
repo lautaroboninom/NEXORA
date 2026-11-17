@@ -1,5 +1,7 @@
 # Modificaciones directas sobre las bases de Bejerman (SQL Server / SAMTRONIC)
 
+> **Registro histórico: este documento no es un procedimiento vigente.** Describe una corrección anterior y se conserva como evidencia. No autoriza escrituras directas en las bases de Bejerman. Para nuevas correcciones, investigar primero en modo de solo lectura y utilizar los mecanismos soportados.
+
 Procedimiento para diagnosticar y **corregir datos** directamente en las bases de
 Bejerman cuando el SDK no alcanza (por ejemplo, corregir un número de serie /
 partida mal tipeado que ya se propagó a stock e historial).
