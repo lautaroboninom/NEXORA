@@ -8,3 +8,11 @@
 4. Si no existe un `apply_*_schema` para el cambio requerido, crear el mecanismo equivalente (migración o comando de esquema) y ejecutarlo igualmente.
 5. Tenés que trabajar siempre en UTF-8, tenés prohibido introducir mojibakes de caracteres y no podés tener faltas de ortografía. Tiene que estar todo escrito correctamente en español.
 6. Regla obligatoria y sin excepción: cada cambio que afecte DB exige dos acciones en la misma tarea: (a) ejecutar su `apply` y (b) actualizar `sql/schema.sql`.
+
+## Novedades de cada actualización
+
+- Cada actualización con cambios visibles para los usuarios debe incluir su mensaje en `web/src/data/release-notes.js`, dentro del mismo trabajo.
+- Agregar la nueva entrada al principio de `RELEASE_NOTES`, con un `id` único y nuevo y la fecha de la actualización. Conservar las entradas anteriores y no reutilizar sus identificadores.
+- Redactar el título, la introducción y las secciones en español claro: explicar qué cambió, dónde encontrarlo y cómo afecta el trabajo cotidiano. Evitar nombres de archivos, funciones, endpoints y otros detalles de implementación.
+- Incluir solamente cambios que formen parte de esa actualización. No anunciar trabajo pendiente ni correcciones operativas particulares de clientes o equipos.
+- El aviso se publica con el frontend y aparece después de iniciar sesión o cargar la versión instalada. Su lectura se guarda por usuario y navegador; el botón «Novedades» permite volver a consultarlo.

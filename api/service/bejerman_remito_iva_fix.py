@@ -22,7 +22,7 @@ DEFAULT_PRODUCTION_DATABASES = {
     "SEPID": "SBDASEP",
     "MGBIO": "SBDAMGBI",
 }
-DELIVERY_TYPES = {"sale", "service_release"}
+DELIVERY_TYPES = {"sale", "swap", "service_release"}
 REPAIR_CORRECTION_MODE = "repair_21"
 SALE_CORRECTION_MODE = "sale_article"
 

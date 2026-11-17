@@ -68,6 +68,21 @@ class Command(BaseCommand):
                         "CREATE INDEX IF NOT EXISTS idx_ingresos_device_cambio "
                         "ON ingresos(device_cambio_id) WHERE device_cambio_id IS NOT NULL"
                     )
+                    # La venta de un equipo propio entregado en una orden de cambio de equipos
+                    # queda en el historial MG con su propio origen, 'orden_entrega'.
+                    cur.execute("SELECT to_regclass('device_mg_events') IS NOT NULL")
+                    if cur.fetchone()[0]:
+                        cur.execute(
+                            "ALTER TABLE device_mg_events "
+                            "DROP CONSTRAINT IF EXISTS device_mg_events_source_check"
+                        )
+                        cur.execute(
+                            """
+                            ALTER TABLE device_mg_events
+                              ADD CONSTRAINT device_mg_events_source_check
+                              CHECK (source IN ('equipos', 'service_sheet', 'orden_entrega'))
+                            """
+                        )
 
                 # Los cambios ya registrados quedan con destino 'pendiente': nadie decidió
                 # todavía qué pasa con el equipo que quedó acá.

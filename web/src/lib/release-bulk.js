@@ -69,9 +69,9 @@ export function classifyReleaseSelection(rows, { canManageResolution = false } =
       });
       continue;
     }
-    // Mismo corte que el modal de una sola OS: una resolución 'cambio' sin el equipo
-    // vinculado no se libera. Sin esto, el lote —que sale del mismo botón— era la vía
-    // para liberar un cambio a medio registrar.
+    // Mismo corte que el modal de una sola OS: una resolución 'cambio' sin un cambio de
+    // equipo registrado no se libera. Sin esto, el lote —que sale del mismo botón— era la
+    // vía para liberar un cambio a medio registrar.
     if (
       String(row?.resolucion || "").toLowerCase() === RESOLUCION.CAMBIO &&
       !getDeviceSwapState(row, { canSwap: true }).hasSwap
@@ -80,7 +80,8 @@ export function classifyReleaseSelection(rows, { canManageResolution = false } =
         id,
         row,
         flow,
-        reason: "Registrá el cambio de equipo: falta elegir el equipo que se entrega.",
+        reason:
+          "La resolución “cambio” no tiene un cambio de equipo registrado: armá la orden de cambio de equipos o registrá la parte de pago desde la OS.",
       });
       continue;
     }

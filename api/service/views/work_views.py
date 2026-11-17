@@ -574,6 +574,18 @@ COMMON_INGRESO_JOINS = """
 """
 
 
+def _common_ingreso_select():
+    """Columnas de las filas de ingreso del tablero, con el dueño real.
+
+    Sin `propietario_nombre` la columna Cliente de Prioridades decía "Particular" y no de
+    quién era el equipo; sin `cliente_original_nombre`, mostraba MG BIO en vez del cliente
+    con el que entró. Es el mismo helper de los listados de ingresos.
+    """
+    from .ingresos_views import _owner_list_select_sql
+
+    return f"{_owner_list_select_sql()}{COMMON_INGRESO_SELECT}"
+
+
 def _format_ingreso_item(row, alert_key=None, next_action=None):
     item = dict(row or {})
     ingreso_id = item.get("ingreso_id") or item.get("id")
@@ -634,7 +646,7 @@ def _alert_rows_sin_tecnico(request, rule):
     days = _rule_days(rule)
     return _safe_rows(
         f"""
-        SELECT {COMMON_INGRESO_SELECT}
+        SELECT {_common_ingreso_select()}
         {COMMON_INGRESO_JOINS}
          WHERE LOWER(COALESCE(loc.nombre,'')) = LOWER(%s)
            AND t.estado NOT IN ('liberado','entregado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
@@ -651,7 +663,7 @@ def _alert_rows_wip_critico(request, rule):
     days = _rule_days(rule)
     return _safe_rows(
         f"""
-        SELECT {COMMON_INGRESO_SELECT}
+        SELECT {_common_ingreso_select()}
         {COMMON_INGRESO_JOINS}
          WHERE LOWER(COALESCE(loc.nombre,'')) = LOWER(%s)
            AND t.estado NOT IN ('liberado','entregado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
@@ -675,7 +687,7 @@ def _alert_rows_presupuesto(request, rule):
     days = _rule_days(rule)
     return _safe_rows(
         f"""
-        SELECT {COMMON_INGRESO_SELECT},
+        SELECT {_common_ingreso_select()},
                q.fecha_emitido AS presupuesto_fecha_emision,
                COALESCE(q.total, 0) AS presupuesto_total,
                COALESCE(q.moneda, 'ARS') AS presupuesto_moneda,
@@ -708,7 +720,7 @@ def _alert_rows_liberado(request, rule):
     days = _rule_days(rule)
     return _safe_rows(
         f"""
-        SELECT {COMMON_INGRESO_SELECT},
+        SELECT {_common_ingreso_select()},
                ev.fecha_liberacion,
                GREATEST(0, (CURRENT_DATE - CAST(COALESCE(ev.fecha_liberacion, t.fecha_ingreso, t.fecha_creacion) AS DATE)))::int AS dias_liberado
         {COMMON_INGRESO_JOINS}
@@ -733,7 +745,7 @@ def _alert_rows_derivado(request, rule):
     days = _rule_days(rule)
     return _safe_rows(
         f"""
-        SELECT {COMMON_INGRESO_SELECT},
+        SELECT {_common_ingreso_select()},
                ed.id AS derivacion_id,
                pe.nombre AS proveedor,
                ed.fecha_deriv,

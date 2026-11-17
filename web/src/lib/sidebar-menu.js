@@ -43,9 +43,9 @@ const TECH_SECTIONS = [
   },
   {
     title: "Taller",
+    // Buscar N/S no va: el buscador está en el inicio.
     items: [
       { to: "/catalogo/repuestos", label: "Repuestos", permission: PERMISSION_CODES.PAGE_SPARE_PARTS },
-      { to: "/buscar-ns", label: "Buscar NS", permission: PERMISSION_CODES.PAGE_HOME_SEARCH },
     ],
   },
 ];

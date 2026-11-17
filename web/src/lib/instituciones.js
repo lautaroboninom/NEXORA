@@ -8,6 +8,12 @@ export function matchesInstitution(customer, query) {
   return normalizeInstitutionSearch(query).split(/\s+/).filter(Boolean).every((term) => fields.includes(term));
 }
 
+// Para encontrar el equipo que se tiene enfrente en una revisión larga: por nombre, N/S, interno o ubicación.
+export function matchesRevisionItem(item, query) {
+  const fields = [item.equipo_snapshot, item.serie_snapshot, item.interno_snapshot, item.ubicacion_detalle].map(normalizeInstitutionSearch).join(" ");
+  return normalizeInstitutionSearch(query).split(/\s+/).filter(Boolean).every((term) => fields.includes(term));
+}
+
 export function institutionHasPlan(customer) {
   return Boolean(customer?.preventivo_plan_id || customer?.plan?.id);
 }
@@ -33,6 +39,58 @@ export function institutionPeriod(plan) {
   const count = Number(plan?.periodicidad_valor || 0);
   const units = { dias: ["día", "días"], meses: ["mes", "meses"], anios: ["año", "años"] };
   return count ? `Cada ${count} ${(units[plan.periodicidad_unidad] || ["", ""])[count === 1 ? 0 : 1]}` : "Sin periodicidad";
+}
+
+// Espejo de `_add_period` de la API: sumar meses o años respeta el último día del mes.
+export function addInstitutionPeriod(value, count, unit) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value || ""));
+  const amount = Number(count);
+  if (!match || !Number.isInteger(amount) || amount < 1) return "";
+  let year = Number(match[1]);
+  let month = Number(match[2]);
+  const day = Number(match[3]);
+  if (unit === "dias") return new Date(Date.UTC(year, month - 1, day + amount)).toISOString().slice(0, 10);
+  if (unit === "meses") {
+    const month0 = month - 1 + amount;
+    year += Math.floor(month0 / 12);
+    month = (month0 % 12) + 1;
+  } else if (unit === "anios") year += amount;
+  else return "";
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${year}-${String(month).padStart(2, "0")}-${String(Math.min(day, lastDay)).padStart(2, "0")}`;
+}
+
+export function institutionDueText(days) {
+  if (days === null || days === undefined || days === "") return "";
+  const count = Number(days);
+  if (!Number.isInteger(count)) return "";
+  if (count < -1) return `Venció hace ${-count} días`;
+  if (count === -1) return "Venció ayer";
+  if (count === 0) return "Vence hoy";
+  return count === 1 ? "Vence mañana" : `Vence en ${count} días`;
+}
+
+// Cerrar una visita más vieja que la última registrada no mueve el vencimiento (igual que la API).
+export function nextRevisionPreview(plan, visitDate) {
+  if (!plan || !visitDate) return { date: "", moves: false };
+  const last = plan.ultima_revision_fecha || "";
+  if (last && visitDate < last) return { date: plan.proxima_revision_fecha || "", moves: false };
+  return { date: addInstitutionPeriod(visitDate, plan.periodicidad_valor, plan.periodicidad_unidad), moves: true };
+}
+
+export function revisionProgress(items) {
+  const counts = { pendiente: 0, ok: 0, no_controlado: 0, retirado: 0 };
+  for (const item of items) counts[item.estado_item] = (counts[item.estado_item] || 0) + 1;
+  return { total: items.length, done: items.length - counts.pendiente, counts };
+}
+
+// Sólo viaja lo que cambió: corregir el resumen no tiene que recalcular el vencimiento.
+export function revisionHeaderPayload(form, original) {
+  const payload = {};
+  if ((form.fecha_realizada || "") !== (original.fecha_realizada || "")) payload.fecha_realizada = form.fecha_realizada || null;
+  const resumen = String(form.resumen || "").trim();
+  if (resumen !== String(original.resumen || "").trim()) payload.resumen = resumen;
+  return payload;
 }
 
 export function institutionPlanPayload(form) {
@@ -69,15 +127,25 @@ export function changedRevisionItems(items, originalItems) {
 }
 
 // Cada respuesta confirmada actualiza la base local; un error conserva el resto del borrador.
-export async function saveRevisionDraft({ items, originalItems, saveItem, onSaved }) {
+// Va de a varios a la vez: con «Marcar todo OK» en una institución de 150+ equipos, uno por uno tardaba demasiado.
+export async function saveRevisionDraft({ items, originalItems, saveItem, onSaved, concurrency = 4 }) {
   const changed = changedRevisionItems(items, originalItems);
   for (const item of changed) {
     if (item.estado_item === "no_controlado" && !String(item.motivo_no_control || "").trim()) {
       throw new Error(`Indique el motivo de no control para ${item.equipo_snapshot || `el elemento #${item.id}`}.`);
     }
   }
-  for (const item of changed) {
-    const response = await saveItem(item.id, revisionItemPayload(item));
-    onSaved({ ...item, ...response?.item });
-  }
+  let next = 0;
+  let failure = null;
+  const worker = async () => {
+    while (!failure && next < changed.length) {
+      const item = changed[next++];
+      try {
+        const response = await saveItem(item.id, revisionItemPayload(item));
+        onSaved({ ...item, ...response?.item });
+      } catch (err) { failure ||= { err }; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, changed.length) }, worker));
+  if (failure) throw failure.err;
 }

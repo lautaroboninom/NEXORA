@@ -15,6 +15,9 @@ from .bejerman_companies import require_company
 from .bejerman_particular_customers import ensure_particular_customer_enabled
 from .bejerman_documents import parse_bejerman_remito_number
 from .bejerman_partida_observacion import observacion_partida
+from .bejerman_pdf_requests import _render_remito_pdf_bytes
+from .bejerman_remito_pdf_data import comprobante_from_emission
+from .remito_pdf_notifications import notify_bejerman_remito_pdf_issued
 from .bejerman_sdk import (
     BEJERMAN_OCCASIONAL_CUSTOMER_CODE,
     BejermanPdfReference,
@@ -786,6 +789,7 @@ def save_rental_remito(
                 """,
                 [document_number, document_number, alquiler_a, _clean_text(customer_text), ingreso_id],
             )
+    notify_ingreso_rental_remito_issued(ingreso_id, document_number, actor_user_id=actor_user_id)
     return state
 
 
@@ -830,6 +834,81 @@ def fetch_rental_remito_pdf(
             status_code=404,
         )
     return pdf, "application/pdf", f"remito-{document.remito_number}.pdf".replace("/", "-")
+
+
+def _load_rental_remito_pdf_attachment(
+    ingreso_id: int,
+    *,
+    actor_user_id: int | None = None,
+) -> tuple[bytes, str, str]:
+    row = _ingreso_context(int(ingreso_id))
+    remito = _clean_text(row.get("alquiler_remito"))
+    if not remito:
+        raise RentalRemitoError("RENTAL_REMITO_REQUIRED", "El equipo no tiene un RTA asociado.", status_code=409)
+    document = normalize_rental_remito_number(remito, fallback_company_key=_company_key_for_context(row))
+    filename = f"remito-{document.remito_number}.pdf".replace("/", "-")
+    job = _existing_trace_job(int(ingreso_id), SYNC_TYPE_RENTAL_REGISTER_RTA, document.remito_number)
+    if job:
+        comprobante = comprobante_from_emission(job.get("response_payload"), job.get("request_payload"))
+        if comprobante:
+            pdf_bytes = _render_remito_pdf_bytes(comprobante, document.company_key, allow_remote_pm_lookup=False)
+            if pdf_bytes:
+                return pdf_bytes, "application/pdf", filename
+    return fetch_rental_remito_pdf(ingreso_id, actor_user_id=actor_user_id)
+
+
+def notify_ingreso_rental_remito_issued(
+    ingreso_id: int,
+    remito_number: Any = None,
+    *,
+    actor_user_id: int | None = None,
+) -> None:
+    try:
+        row = _ingreso_context(int(ingreso_id))
+        raw_remito = _clean_text(remito_number) or _clean_text(row.get("alquiler_remito"))
+        if not raw_remito:
+            return
+        document = normalize_rental_remito_number(raw_remito, fallback_company_key=_company_key_for_context(row))
+        equipment_label = " | ".join(
+            part
+            for part in (
+                _clean_text(row.get("tipo_equipo")),
+                _clean_text(row.get("marca")),
+                _clean_text(row.get("modelo")),
+            )
+            if part
+        )
+        details = [
+            f"OS: {ingreso_id}",
+            f"Punto de venta: {document.point}",
+        ]
+        if equipment_label:
+            details.append(f"Equipo: {equipment_label}")
+        serial = _clean_text(row.get("numero_serie"))
+        internal_number = _clean_text(row.get("numero_interno"))
+        if serial:
+            details.append(f"N/S: {serial}")
+        if internal_number:
+            details.append(f"Número interno: {internal_number}")
+        customer_name = _clean_text(row.get("alquiler_a")) or _clean_text(row.get("razon_social"))
+        notify_bejerman_remito_pdf_issued(
+            remito_number=document.remito_number,
+            document_type=document.type,
+            company_key=document.company_key,
+            customer_name=customer_name,
+            source="Alquiler",
+            details=details,
+            actor_user_id=actor_user_id,
+            attachment_kind="rental_remito",
+            attachment_reference=str(ingreso_id),
+            attachment_optional=True,
+            pdf_loader=lambda target_id=int(ingreso_id), actor_id=actor_user_id: _load_rental_remito_pdf_attachment(
+                target_id,
+                actor_user_id=actor_id,
+            ),
+        )
+    except Exception:
+        pass
 
 
 def _delivery_request_for_rta(row: dict[str, Any], state: dict[str, Any], document: RentalRemitoDocument) -> dict[str, Any]:
@@ -957,6 +1036,7 @@ def _register_rta(
             "remitoNumber": document.remito_number,
             "stockBefore": state.get("stock"),
             "bridgeRequest": bridge_request,
+            "comprobante": comprobante,
         },
         response_payload={"sdk": response_summary},
         article_code=state["article"].get("code") or "",
@@ -975,6 +1055,7 @@ def _register_rta(
             """,
             [document.remito_number, document.remito_number, timezone.localdate().isoformat(), bridge_request["customerName"], ingreso_id],
         )
+    notify_ingreso_rental_remito_issued(ingreso_id, document.remito_number, actor_user_id=actor_user_id)
     return {"status": "succeeded", "idempotent": False, "response": response_summary}
 
 

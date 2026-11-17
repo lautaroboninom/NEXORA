@@ -35,6 +35,12 @@ services:
     restart: unless-stopped
     ports:
       - "18100:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=4).read()"]
+      interval: 5s
+      timeout: 5s
+      start_period: 120s
+      retries: 12
     volumes:
       - type: bind
         source: ${QUOTES_HOST_DIR:-./quotes}
@@ -48,13 +54,10 @@ services:
         target: ${BEJERMAN_PDF_WINDOWS_Z_CONTAINER_DIR:-/mnt/nexora-z}
     command: >
       bash -lc "
-      until python manage.py migrate --noinput; do
-        echo 'Waiting for database... retrying in 2s';
-        sleep 2;
-      done &&
-      python manage.py prepare_production_schema &&
+      python manage.py wait_for_database --timeout 180 &&
+      python manage.py prepare_production_schema --strict &&
       python manage.py seed_dev_minimo &&
-       gunicorn app.wsgi:application --bind 0.0.0.0:8000 --workers 2 --worker-class gthread --threads 4 --timeout 120
+       exec gunicorn app.wsgi:application --bind 0.0.0.0:8000 --workers 2 --worker-class gthread --threads 4 --timeout 120
        "
 
   billing-postponements:
@@ -69,11 +72,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      api:
+        condition: service_healthy
     command: >
       bash -lc "
-      python manage.py apply_delivery_orders_schema &&
-      python manage.py apply_notifications_schema &&
-      python manage.py run_billing_postponements --interval 60
+      exec python manage.py run_billing_postponements --interval 60
       "
     restart: unless-stopped
 
@@ -89,15 +92,15 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      api:
+        condition: service_healthy
     volumes:
       - type: bind
         source: "${BEJERMAN_PDF_WINDOWS_Z_HOST_DIR:-Z:/}"
         target: ${BEJERMAN_PDF_WINDOWS_Z_CONTAINER_DIR:-/mnt/nexora-z}
     command: >
       bash -lc "
-      python manage.py apply_bejerman_worker_heartbeat_schema &&
-      python manage.py apply_bejerman_pdf_requests_schema &&
-      python manage.py run_bejerman_pdf_requests --interval 2 --limit 1
+      exec python manage.py run_bejerman_pdf_requests --interval 2 --limit 1
       "
     restart: unless-stopped
 
@@ -113,12 +116,32 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      api:
+        condition: service_healthy
     command: >
       bash -lc "
       python manage.py wait_for_database --timeout 180 && \
       python manage.py check_bejerman_sdk --skip-live && \
-      python manage.py run_bejerman_sync_loop --interval 30 --limit 10
+      exec python manage.py run_bejerman_sync_loop --interval 30 --limit 10
       "
+    restart: unless-stopped
+
+  repuestos-sync:
+    image: nexora-dev-api:latest
+    env_file: ./.env
+    environment:
+      - DB_VENDOR=postgresql
+      - POSTGRES_HOST=postgres
+      - DJANGO_SETTINGS_MODULE=app.settings
+      - TZ=${TZ:-America/Argentina/Buenos_Aires}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    command: >
+      bash -lc "python manage.py wait_for_database --timeout 180 &&
+      exec python manage.py run_repuestos_bejerman_sync --interval 10"
     restart: unless-stopped
 
   web:
@@ -129,10 +152,10 @@ services:
       - VITE_API_URL=${DEV_VITE_API_URL:-}
       - VITE_DEV_API_PROXY=${VITE_DEV_API_PROXY:-http://api:8000}
       - VITE_SW=${VITE_SW:-0}
-    command: sh -c "npm install && npm run dev -- --host"
+    command: ["npm", "run", "dev", "--", "--host"]
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
 
   dev_https:
     build:

@@ -16,6 +16,7 @@ import {
   waitForRemitoJob,
 } from "../lib/delivery-remito-job";
 import {
+  DELIVERY_ORDER_COMMERCIAL_SELLERS,
   DELIVERY_ORDER_STOCK_LOTS_LIMIT,
   deliveryOrderBejermanCustomerLabel,
   deliveryOrderDefaultDeposit,
@@ -30,7 +31,11 @@ import {
   deliveryOrderItemLabel,
   deliveryOrderItemPartidaLabel,
   deliveryOrderItemRequiresPartida,
+  deliveryOrderRemitoSellerCode,
+  deliveryOrderRemitoSellerError,
   deliveryOrderSourceLabel,
+  isSwapOrder,
+  swapOrderState,
 } from "../lib/delivery-orders";
 import { openPrintablePdf, reservePdfWindow, waitForPdfBlob } from "../lib/pdf";
 import RisProgressModal, {
@@ -46,6 +51,7 @@ const SYNC_CHECK_DEFAULT_TITLE = "No se puede emitir todavía: falta sincronizar
 
 const REMITO_DOCUMENT_BY_TYPE = {
   sale: "RT",
+  swap: "RT",
   rental: "RTA",
   demo: "RTN",
   service_release: "RSS",
@@ -53,6 +59,7 @@ const REMITO_DOCUMENT_BY_TYPE = {
 
 const REMITO_PROGRESS_BY_TYPE = {
   sale: "RT",
+  swap: "RT",
   rental: "RTA",
   demo: "RTN",
   service_release: "RSS",
@@ -144,7 +151,7 @@ function itemNeedsPartidas(order, item) {
     if (partidas.length > 0) return assigned <= 0 || Math.abs(assigned - quantity) > 0.0001;
     return false;
   }
-  if (order?.deliveryType === "sale" && !explicitPartida && partidas.length === 0) return true;
+  if ((order?.deliveryType === "sale" || isSwapOrder(order)) && !explicitPartida && partidas.length === 0) return true;
   const equipmentSerialFallback =
     !explicitPartida &&
     partidas.length === 0 &&
@@ -233,6 +240,13 @@ function compatibilityIssues(orders) {
     if (missingCodeIssue) issues.push(missingCodeIssue);
   }
   if (types.size !== 1) issues.push("Todas las órdenes deben tener el mismo tipo de remito.");
+  // El cambio de equipos sale en su propio RT: lo vendido y lo recibido tienen que verse juntos.
+  if (orders.some((order) => isSwapOrder(order)) && orders.length > 1) {
+    issues.push("Un cambio de equipos se emite solo: su RT lleva lo vendido y lo recibido de esa orden.");
+  }
+  orders
+    .filter((order) => isSwapOrder(order) && swapOrderState(order).blockedReason)
+    .forEach((order) => issues.push(`${order.orderNumber}: ${swapOrderState(order).blockedReason}`));
   if (companyKeys.size !== 1) issues.push("Todas las órdenes deben pertenecer a la misma empresa Bejerman.");
   if (orders.some((order) => order.status === "pendiente_stock")) {
     issues.push("Las órdenes pendientes de stock deben pasar a pendiente de armado antes de emitir remito.");
@@ -890,6 +904,7 @@ function PartidasEditor({ order, item, onUpdated, disabled }) {
 export default function DeliveryOrderRemitoModal({ open, orders, canAssignArticles, onClose, onGenerated }) {
   const [localOrders, setLocalOrders] = useState([]);
   const [notes, setNotes] = useState("");
+  const [sellerCode, setSellerCode] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [progressOpen, setProgressOpen] = useState(false);
@@ -906,6 +921,7 @@ export default function DeliveryOrderRemitoModal({ open, orders, canAssignArticl
     if (!open) return;
     setLocalOrders(orders || []);
     setNotes("");
+    setSellerCode(deliveryOrderRemitoSellerCode(orders));
     setError("");
     setProgressOpen(false);
     setProgressTitle("Emitiendo remito");
@@ -952,8 +968,20 @@ export default function DeliveryOrderRemitoModal({ open, orders, canAssignArticl
   }, [open, onClose]);
 
   const issues = useMemo(() => compatibilityIssues(localOrders), [localOrders]);
+  const requiresCommercialSeller = localOrders.some((order) =>
+    ["sale", "swap"].includes(clean(order?.deliveryType).toLowerCase()),
+  );
+  const sellerError = deliveryOrderRemitoSellerError(localOrders, sellerCode);
+  const sellerOptions = useMemo(() => {
+    const options = [...DELIVERY_ORDER_COMMERCIAL_SELLERS];
+    if (sellerCode && !options.some((seller) => seller.code === sellerCode)) {
+      const sellerName = localOrders.find((order) => clean(order?.sellerCode).toUpperCase() === sellerCode)?.sellerName;
+      options.push({ code: sellerCode, label: clean(sellerName) || sellerCode });
+    }
+    return options;
+  }, [localOrders, sellerCode]);
   const canGenerate =
-    issues.length === 0 && !saving && !syncCheck.loading && !syncCheck.retrying && !syncCheck.blocked;
+    issues.length === 0 && !sellerError && !saving && !syncCheck.loading && !syncCheck.retrying && !syncCheck.blocked;
 
   if (!open) return null;
 
@@ -985,6 +1013,10 @@ export default function DeliveryOrderRemitoModal({ open, orders, canAssignArticl
   };
 
   const generate = async () => {
+    if (sellerError) {
+      setError(sellerError);
+      return;
+    }
     const startedAt = Date.now();
     const documentLabel = remitoDocumentFromOrders(localOrders);
     const progressLabel = remitoProgressFromOrders(localOrders);
@@ -1027,7 +1059,11 @@ export default function DeliveryOrderRemitoModal({ open, orders, canAssignArticl
       // corre en el servidor, así que si el navegador congela esta pestaña (pasa
       // apenas el operador mira la ventana de impresión) la emisión sigue igual y el
       // primer sondeo al volver trae el resultado.
-      const job = await postDeliveryOrderBejermanRemito({ orderIds, notes });
+      const job = await postDeliveryOrderBejermanRemito({
+        orderIds,
+        notes,
+        ...(requiresCommercialSeller ? { sellerCode } : {}),
+      });
       rememberRemitoJob(job?.jobId, orderIds);
       result = await waitForRemitoJob(job?.jobId, {
         fetchJob: getDeliveryOrderBejermanRemitoJob,
@@ -1374,6 +1410,29 @@ export default function DeliveryOrderRemitoModal({ open, orders, canAssignArticl
               );
             })}
           </div>
+
+          {requiresCommercialSeller && (
+            <label className="mt-4 block text-sm">
+              <span className="mb-1 block text-xs font-semibold uppercase text-gray-500">Vendedor comercial</span>
+              <select
+                value={sellerCode}
+                onChange={(event) => {
+                  setSellerCode(event.target.value);
+                  setError("");
+                }}
+                disabled={saving}
+                className="w-full rounded border px-3 py-2"
+              >
+                <option value="">Seleccione un vendedor</option>
+                {sellerOptions.map((seller) => (
+                  <option key={seller.code} value={seller.code}>{seller.label}</option>
+                ))}
+              </select>
+              <span className={"mt-1 block text-xs " + (sellerError ? "text-red-700" : "text-gray-500")}>
+                {sellerError || "El remito y la orden quedarán asignados a este comercial."}
+              </span>
+            </label>
+          )}
 
           <label className="mt-4 block text-sm">
             <span className="mb-1 block text-xs uppercase text-gray-500">Observaciones</span>

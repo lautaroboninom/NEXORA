@@ -55,7 +55,7 @@ class Command(BaseCommand):
                       observaciones TEXT,
                       usuario_id INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
                       ingreso_id INTEGER NULL REFERENCES ingresos(id) ON DELETE SET NULL,
-                      source TEXT NOT NULL DEFAULT 'equipos' CHECK (source IN ('equipos', 'service_sheet'))
+                      source TEXT NOT NULL DEFAULT 'equipos' CHECK (source IN ('equipos', 'service_sheet', 'orden_entrega'))
                     );
                     """
                 )

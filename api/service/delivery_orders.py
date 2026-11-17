@@ -15,7 +15,7 @@ from django.conf import settings
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 
-from .bejerman_sdk import bejerman_customer_code_for, is_occasional_customer_name
+from .bejerman_sdk import as_number, bejerman_customer_code_for, is_occasional_customer_name
 from .constants import is_rental_shelf_location_name
 from .bejerman_particular_customers import disable_particular_customer_if_idle
 from .notifications import active_users_for_notification, emit_notification, notification_email_recipients_for_users
@@ -34,7 +34,10 @@ DELIVERY_STATUSES = {
     "facturado",
     "cancelado",
 }
-DELIVERY_TYPES = {"sale", "service_release", "rental", "demo"}
+DELIVERY_TYPES = {"sale", "service_release", "rental", "demo", "swap"}
+# El cambio de equipos ('swap') es una venta con equipos recibidos en parte de pago: sus
+# renglones se validan y salen igual que los de una venta (RT desde VAL).
+SALE_LIKE_DELIVERY_TYPES = {"sale", "swap"}
 DELIVERY_COMPANY_KEYS = {"SEPID", "MGBIO"}
 DELIVERY_PRICE_CURRENCIES = {"ARS", "USD"}
 PRIORITIES = {"normal", "urgente"}
@@ -61,6 +64,7 @@ DELIVERY_TYPE_LABELS = {
     "service_release": "Servicio técnico",
     "rental": "Alquiler",
     "demo": "Demo",
+    "swap": "Cambio de equipos",
 }
 BILLABLE_REMITO_TYPES = {"RT"}
 BILLING_COMPANY_BY_POINT_OF_SALE = {
@@ -168,7 +172,7 @@ def _discount_percent(value: Any) -> Decimal:
         number = Decimal(str(value))
     except Exception as exc:
         raise DeliveryOrderError("INVALID_DISCOUNT_PERCENT", "El descuento debe ser numérico") from exc
-    if number < 0 or number > 100:
+    if not number.is_finite() or number < 0 or number > 100:
         raise DeliveryOrderError("INVALID_DISCOUNT_PERCENT", "El descuento debe estar entre 0 y 100")
     return number.quantize(Decimal("0.01"))
 
@@ -294,7 +298,7 @@ def _item_article_requires_partida(item: dict[str, Any]) -> bool | None:
 
 def _item_can_omit_catalog_partida(order: dict[str, Any], item: dict[str, Any]) -> bool:
     return (
-        normalize_delivery_type(order.get("deliveryType") or order.get("delivery_type")) in {"sale", "demo"}
+        normalize_delivery_type(order.get("deliveryType") or order.get("delivery_type")) in {*SALE_LIKE_DELIVERY_TYPES, "demo"}
         and _item_article_requires_partida(item) is False
     )
 
@@ -366,7 +370,7 @@ def _validate_order_partidas_ready(order: dict[str, Any], actor_user_id: int | N
                 _validate_order_article_stock_ready(order, item, index, quantity, actor_user_id, stock_cache)
                 continue
             if (
-                delivery_type in {"sale", "demo"}
+                delivery_type in {*SALE_LIKE_DELIVERY_TYPES, "demo"}
                 and _optional_text(item.get("articleCode") or item.get("article_code"))
                 and _item_article_requires_partida(item) is None
             ):
@@ -590,7 +594,7 @@ def _validate_delivery_partidas_stock(
 ) -> None:
     # Las reparaciones tambien se validan: el RSS sale de STC y una partida que no esta
     # ahi no falla al guardar, falla recien al emitir el remito con la orden ya cerrada.
-    if delivery_type not in {"sale", "demo", "service_release"}:
+    if delivery_type not in {*SALE_LIKE_DELIVERY_TYPES, "demo", "service_release"}:
         return
 
     default_deposit = remito_profile_for_type(delivery_type).deposit_code
@@ -988,7 +992,7 @@ def seller_fields_for_delivery_order(
         return seller_label_for_code(RENTAL_SELLER_CODE), RENTAL_SELLER_CODE
 
     seller_code = normalize_seller_code(payload_seller_code)
-    if not seller_code and use_actor_default and delivery_type in {"sale", "demo"}:
+    if not seller_code and use_actor_default and delivery_type in {*SALE_LIKE_DELIVERY_TYPES, "demo"}:
         seller_code = normalize_seller_code(get_user_seller_code(actor_user_id))
     seller_name = _clean_text(payload_seller_name) or seller_label_for_code(seller_code)
     return seller_name, seller_code
@@ -1632,6 +1636,7 @@ def serialize_order(row: dict[str, Any]) -> dict[str, Any]:
         "priceCurrency": _price_currency(row.get("price_currency")),
         "commercialCondition": row.get("commercial_condition") or "",
         "commercialDeadline": row.get("commercial_deadline") or "",
+        "lastCommercialCorrection": row.get("last_commercial_correction") or None,
         "remitoNumber": row.get("remito_number") or "",
         "remitoNumbers": remito_numbers,
         "remitos": remitos,
@@ -1676,7 +1681,29 @@ def serialize_order(row: dict[str, Any]) -> dict[str, Any]:
         ),
         "items": row.get("items") or [],
         "events": row.get("events") or [],
+        **_serialize_swap_fields(row),
     }
+
+
+def _serialize_swap_fields(row: dict[str, Any]) -> dict[str, Any]:
+    if normalize_delivery_type(row.get("delivery_type")) != "swap":
+        return {"receivedDevices": [], "swapSummary": None}
+    from .delivery_order_swaps import swap_summary
+
+    received = row.get("received_devices") or []
+    return {"receivedDevices": received, "swapSummary": swap_summary(received)}
+
+
+def _load_swap_received_devices(rows: list[dict[str, Any]]) -> None:
+    swap_ids = [row["id"] for row in rows if normalize_delivery_type(row.get("delivery_type")) == "swap"]
+    if not swap_ids:
+        return
+    from .delivery_order_swaps import load_received_devices_by_order
+
+    received_by_order = load_received_devices_by_order(swap_ids)
+    for row in rows:
+        if row["id"] in received_by_order:
+            row["received_devices"] = received_by_order[row["id"]]
 
 
 def delivery_order_item_amounts(item: dict[str, Any]) -> dict[str, Decimal] | None:
@@ -1748,7 +1775,7 @@ def _serialize_partida(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _item_needs_partida_policy_resolution(order: dict[str, Any], item: dict[str, Any]) -> bool:
-    if normalize_delivery_type(order.get("deliveryType") or order.get("delivery_type")) not in {"sale", "demo"}:
+    if normalize_delivery_type(order.get("deliveryType") or order.get("delivery_type")) not in {*SALE_LIKE_DELIVERY_TYPES, "demo"}:
         return False
     if not _optional_text(item.get("articleCode") or item.get("article_code")):
         return False
@@ -1819,7 +1846,7 @@ def refresh_delivery_order_article_partida_flags(
     `allow_remote_fetch=False` limita la resolución al catálogo ya cacheado: sirve
     para las lecturas de pantalla, donde conviene mostrar el dato si está a mano
     pero no hacer esperar al usuario una descarga completa del catálogo."""
-    if normalize_delivery_type(order.get("deliveryType") or order.get("delivery_type")) not in {"sale", "demo"}:
+    if normalize_delivery_type(order.get("deliveryType") or order.get("delivery_type")) not in {*SALE_LIKE_DELIVERY_TYPES, "demo"}:
         return order
 
     company_key = normalize_company_key(order.get("companyKey") or order.get("company_key") or "SEPID")
@@ -2079,6 +2106,7 @@ def load_delivery_order_remitos(order_ids: list[str]) -> dict[str, list[dict[str
     for link in link_rows:
         group = groups_by_id.get(link["remito_group_id"]) or {}
         response_summary = group.get("responseSummary") if isinstance(group.get("responseSummary"), dict) else {}
+        bridge_request = response_summary.get("bridgeRequest") if isinstance(response_summary.get("bridgeRequest"), dict) else {}
         document_mode = _clean_text(
             response_summary.get("documentMode")
             or response_summary.get("document_mode")
@@ -2099,6 +2127,8 @@ def load_delivery_order_remitos(order_ids: list[str]) -> dict[str, list[dict[str
                 "uncertain": bool(group.get("uncertain")),
                 "remitoNumber": group.get("remitoNumber") or "",
                 "companyKey": group.get("companyKey") or "",
+                "issueDate": response_summary.get("issueDate") or bridge_request.get("issueDate") or "",
+                "sellerCode": group.get("sellerCode") or response_summary.get("sellerCode") or "",
                 "pdfUrl": group.get("pdfUrl"),
                 "printUrl": group.get("printUrl"),
                 "allocations": allocations_by_link.get(link["link_id"], []),
@@ -2132,11 +2162,21 @@ def sync_delivery_order_remito_projection(
                 None,
             )
             complete = set_status == "complete"
+            registered_seller = next(
+                (
+                    normalize_seller_code(remito.get("sellerCode"))
+                    for remito in remitos
+                    if remito.get("generated") and remito.get("documentMode") == "register" and remito.get("sellerCode")
+                ),
+                None,
+            )
             cur.execute(
                 """
                 UPDATE delivery_orders
                    SET remito_number = %s,
                        bejerman_remito_group_id = %s,
+                       seller_code = COALESCE(%s, seller_code),
+                       seller_name = CASE WHEN %s IS NOT NULL THEN %s ELSE seller_name END,
                        status = CASE
                            WHEN %s AND status IN ('pendiente_armado', 'armado_pendiente_entrega')
                            THEN 'armado_pendiente_entrega'
@@ -2167,6 +2207,9 @@ def sync_delivery_order_remito_projection(
                 [
                     " / ".join(remito_numbers) or None,
                     first_group_id,
+                    registered_seller,
+                    registered_seller,
+                    seller_label_for_code(registered_seller),
                     complete,
                     complete,
                     complete,
@@ -2212,6 +2255,35 @@ def load_last_remito_failures_by_order(order_ids: list[str]) -> dict[str, dict[s
             "occurredAt": _iso(row.get("created_at")),
         }
     return out
+
+
+def load_last_commercial_corrections_by_order(order_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Última corrección comercial posterior al remito, por orden. Facturación la
+    muestra junto al plazo y el TC vigentes: esos dos datos no se corrigen en el
+    remito de Bejerman, así que Cobranzas tiene que verlos en NEXORA."""
+    clean_ids = sorted({_optional_text(order_id) for order_id in order_ids if _optional_text(order_id)})
+    if not clean_ids:
+        return {}
+
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT ON (e.order_id) e.order_id, e.created_at, u.nombre AS actor_name
+              FROM delivery_order_events e
+              LEFT JOIN users u ON u.id = e.actor_user_id
+             WHERE e.order_id = ANY(%s) AND e.event_type = 'delivery_order_commercial_correction'
+             ORDER BY e.order_id, e.created_at DESC, e.id DESC
+            """,
+            [clean_ids],
+        )
+        rows = _rows(cur)
+    return {
+        row["order_id"]: {
+            "correctedAt": _iso(row.get("created_at")),
+            "actorName": _clean_text(row.get("actor_name")),
+        }
+        for row in rows
+    }
 
 
 def _history_param(filters: Any, *names: str) -> str:
@@ -2490,6 +2562,10 @@ def _delivery_order_email_lines(order: dict[str, Any], *, max_items: int = 8) ->
                 lines.append(f"- {_order_item_email_label(item, item_currency)}")
         if len(items) > max_items:
             lines.append(f"- +{len(items) - max_items} ítem(s) más")
+    if normalize_delivery_type(order.get("deliveryType")) == "swap":
+        from .delivery_order_swaps import swap_email_lines
+
+        lines.extend(swap_email_lines(order))
     raw_pedido = _optional_text(order.get("rawPedido"))
     if raw_pedido:
         lines.extend(["", "Detalle completo de la entrega:", raw_pedido])
@@ -2534,17 +2610,27 @@ def _send_delivery_order_commercial_correction_email(
     if not recipients:
         return 0
     subject = f"Corrección comercial en {order.get('orderNumber') or order.get('id') or ''}".strip()
+    exchange_rate_lines = (
+        [
+            f"TC anterior: {correction.get('previousExchangeRate') or '-'}",
+            f"TC nuevo: {correction.get('newExchangeRate') or '-'}",
+        ]
+        if correction.get("previousExchangeRate") or correction.get("newExchangeRate")
+        else []
+    )
     body = _email_append_footer_text(
         "\n".join(
             [
-                "Se modificaron precio o plazo de una orden ya entregada con remito.",
-                "La corrección se registró únicamente en NEXORA; el RT emitido en Bejerman no fue modificado.",
+                "Se modificaron precio, plazo o TC de una orden ya entregada con remito.",
+                "Los precios y descuentos se registraron en NEXORA y se verificaron en el remito de Bejerman.",
+                "El plazo comercial y el TC se registran en NEXORA; no se modifican en el remito de Bejerman.",
                 "",
                 f"Orden: {order.get('orderNumber') or '-'}",
                 f"Remito: {order.get('remitoNumber') or '-'}",
                 f"Cliente: {order.get('customerName') or '-'}",
                 f"Plazo anterior: {correction.get('previousDeadline') or '-'}",
                 f"Plazo nuevo: {correction.get('newDeadline') or '-'}",
+                *exchange_rate_lines,
                 f"Total anterior: {correction.get('previousTotalLabel') or '-'}",
                 f"Total nuevo: {correction.get('newTotalLabel') or '-'}",
                 "",
@@ -2671,11 +2757,17 @@ def notify_delivery_order_commercial_correction(
     try:
         order = get_delivery_order(order_id, include_events=False)
         title = f"Corrección comercial en {order.get('orderNumber') or order_id}"
+        exchange_rate_text = (
+            f"TC: {correction.get('previousExchangeRate') or '-'} -> {correction.get('newExchangeRate') or '-'}. "
+            if correction.get("previousExchangeRate") or correction.get("newExchangeRate")
+            else ""
+        )
         body = (
             f"{order.get('customerName') or '-'} - remito {order.get('remitoNumber') or '-'}. "
             f"Plazo: {correction.get('previousDeadline') or '-'} -> {correction.get('newDeadline') or '-'}. "
+            f"{exchange_rate_text}"
             f"Total: {correction.get('previousTotalLabel') or '-'} -> {correction.get('newTotalLabel') or '-'}. "
-            "El RT de Bejerman no fue modificado. Revisar en NEXORA antes de facturar."
+            "Precios y descuentos verificados en Bejerman. Plazo y TC registrados en NEXORA."
         )
         recipient_users = active_users_for_notification(notification_key, roles=roles, channel="any")
         recipients = [int(row["id"]) for row in recipient_users]
@@ -2705,6 +2797,8 @@ def notify_delivery_order_commercial_correction(
                 "remitoNumber": order.get("remitoNumber"),
                 "previousDeadline": correction.get("previousDeadline"),
                 "newDeadline": correction.get("newDeadline"),
+                "previousExchangeRate": correction.get("previousExchangeRate"),
+                "newExchangeRate": correction.get("newExchangeRate"),
                 "previousTotalLabel": correction.get("previousTotalLabel"),
                 "newTotalLabel": correction.get("newTotalLabel"),
                 "correctionScope": correction.get("correctionScope"),
@@ -3198,13 +3292,18 @@ def list_delivery_orders(filters: dict[str, Any] | None = None) -> dict[str, Any
         if not _optional_text(row.get("remito_number")) and not row.get("bejerman_remito_group_id")
     ]
     last_failures_by_order = load_last_remito_failures_by_order(retryable_ids)
+    commercial_corrections_by_order = load_last_commercial_corrections_by_order(
+        [row["id"] for row in rows if _optional_text(row.get("remito_number"))]
+    )
     owner_by_ingreso = load_owner_fields_by_ingreso([row.get("ingreso_id") for row in rows])
+    _load_swap_received_devices(rows)
     out = []
     for row in rows:
         row["items"] = items_by_order.get(row["id"], [])
         row["remito_links"] = remitos_by_order.get(row["id"], [])
         row["bejerman_remito_group"] = remito_groups_by_id.get(row.get("bejerman_remito_group_id"))
         row["last_remito_failure"] = last_failures_by_order.get(row["id"])
+        row["last_commercial_correction"] = commercial_corrections_by_order.get(row["id"])
         _apply_owner_fields(row, owner_by_ingreso)
         out.append(serialize_order(row))
     return {"items": out, "total": total, "limit": limit, "offset": offset}
@@ -3328,10 +3427,13 @@ def get_delivery_order(
 
     items_by_order = load_items_by_order([order_id])
     row["items"] = items_by_order.get(order_id, [])
+    _load_swap_received_devices([row])
     row["remito_links"] = load_delivery_order_remitos([order_id]).get(order_id, [])
     row["bejerman_remito_group"] = load_remito_groups_by_id([row.get("bejerman_remito_group_id")]).get(row.get("bejerman_remito_group_id"))
     if not _optional_text(row.get("remito_number")) and not row.get("bejerman_remito_group_id"):
         row["last_remito_failure"] = load_last_remito_failures_by_order([order_id]).get(order_id)
+    if _optional_text(row.get("remito_number")):
+        row["last_commercial_correction"] = load_last_commercial_corrections_by_order([order_id]).get(order_id)
     if row.get("ingreso_id"):
         _apply_owner_fields(row, load_owner_fields_by_ingreso([row["ingreso_id"]]))
     if include_events:
@@ -3426,6 +3528,27 @@ def create_delivery_order(
         equipment_serial = rental_header.get("equipmentSerial")
     elif validate_partida_stock:
         _validate_delivery_partidas_stock(items, company_key, delivery_type, actor_user_id)
+    received_prepared: list[dict[str, Any]] = []
+    if delivery_type == "swap":
+        from .delivery_order_swaps import require_swap_order_permission, validate_swap_order_payload
+
+        require_swap_order_permission(actor_user_id)
+        if remito_number or invoice_number:
+            raise DeliveryOrderError(
+                "SWAP_CREATED_WITH_REMITO",
+                "Un cambio de equipos se crea sin remito: el RT se emite o se registra después, "
+                "con los destinos definidos.",
+                status_code=409,
+            )
+        received_prepared = validate_swap_order_payload(
+            order_id=order_id,
+            customer_id=customer_id,
+            company_key=company_key,
+            items=items,
+            general_legend=payload.get("remitoGeneralLegend") or payload.get("remito_general_legend"),
+            received_payload=payload.get("receivedDevices") or payload.get("received_devices"),
+            actor_user_id=actor_user_id,
+        )
     payload_has_seller_code = "sellerCode" in payload or "seller_code" in payload
     payload_seller_code = payload.get("sellerCode") if "sellerCode" in payload else payload.get("seller_code")
     seller_name, seller_code = seller_fields_for_delivery_order(
@@ -3546,6 +3669,11 @@ def create_delivery_order(
             )
             insert_item_partidas(cur, item_id, item["partidas"])
 
+    if delivery_type == "swap":
+        from .delivery_order_swaps import save_received_devices
+
+        save_received_devices(order_id, received_prepared, actor_user_id)
+
     if invoice_number:
         _sync_service_release_ingreso_invoice(
             {
@@ -3557,8 +3685,17 @@ def create_delivery_order(
             invoice_number,
         )
 
-    create_event(order_id, actor_user_id, "delivery_order_created", metadata={"status": status})
+    create_event(
+        order_id,
+        actor_user_id,
+        "delivery_order_created",
+        metadata={"status": status, **({"receivedDevices": len(received_prepared)} if delivery_type == "swap" else {})},
+    )
     notify_delivery_order_created(order_id, actor_user_id)
+    if delivery_type == "swap" and any(not row.get("destino") for row in received_prepared):
+        from .delivery_order_swaps import notify_swap_destinations_pending
+
+        notify_swap_destinations_pending(order_id, actor_user_id)
     if remito_number and status == "entregado_pendiente_facturacion":
         notify_delivery_order_remito_ready(order_id, actor_user_id)
     return get_delivery_order(order_id)
@@ -3640,6 +3777,22 @@ def _review_correction_snapshot(order: dict[str, Any]) -> dict[str, Any]:
             "deadline": _optional_text(order.get("commercialDeadline")),
         },
         "items": items,
+        # Los equipos recibidos de un cambio van al pie del RT: cambiarlos es corregirlo.
+        **(
+            {
+                "received": [
+                    {
+                        "ingreso": device.get("ingresoId"),
+                        "serial": _optional_text(device.get("equipmentSerial")),
+                        "destino": _optional_text(device.get("destino")),
+                    }
+                    for device in order.get("receivedDevices") or []
+                    if isinstance(device, dict) and device.get("status") != "descartado"
+                ]
+            }
+            if normalize_delivery_type(order.get("deliveryType")) == "swap"
+            else {}
+        ),
     }
 
 
@@ -3665,6 +3818,8 @@ def _review_correction_categories(before: dict[str, Any], after: dict[str, Any])
     stock_keys = ("partida", "deposit", "partidas")
     if [[item.get(key) for key in stock_keys] for item in before_items] != [[item.get(key) for key in stock_keys] for item in after_items]:
         categories.append("partidas_y_depósitos")
+    if (before.get("received") or []) != (after.get("received") or []):
+        categories.append("equipos_recibidos")
     return categories
 
 
@@ -3786,6 +3941,42 @@ def update_delivery_order(order_id: str, payload: dict[str, Any], actor_user_id:
         rental_header = rental_header_from_contexts(rental_contexts)
     else:
         _validate_delivery_partidas_stock(items, company_key, delivery_type, actor_user_id)
+    received_prepared: list[dict[str, Any]] = []
+    if delivery_type == "swap":
+        from .delivery_order_swaps import (
+            require_swap_order_permission,
+            validate_swap_order_payload,
+        )
+
+        require_swap_order_permission(actor_user_id)
+        if "receivedDevices" in payload or "received_devices" in payload:
+            received_payload = payload.get("receivedDevices") if "receivedDevices" in payload else payload.get("received_devices")
+        else:
+            # Sin la lista en el pedido se conservan los equipos ya cargados, con su destino.
+            received_payload = [
+                {
+                    "ingresoId": device.get("ingresoId"),
+                    "destino": device.get("destino") or None,
+                    "numeroInternoMg": device.get("numeroInternoMg") or "",
+                }
+                for device in (current.get("receivedDevices") or [])
+                if device.get("status") != "descartado"
+            ]
+        received_prepared = validate_swap_order_payload(
+            order_id=order_id,
+            customer_id=customer_id,
+            company_key=company_key,
+            items=items,
+            general_legend=(
+                payload.get("remitoGeneralLegend")
+                if "remitoGeneralLegend" in payload
+                else payload.get("remito_general_legend")
+                if "remito_general_legend" in payload
+                else current.get("remitoGeneralLegend")
+            ),
+            received_payload=received_payload,
+            actor_user_id=actor_user_id,
+        )
     payload_seller_code = payload.get("sellerCode") if "sellerCode" in payload else current.get("sellerCode")
     seller_name, seller_code = seller_fields_for_delivery_order(
         delivery_type,
@@ -3975,19 +4166,37 @@ def update_delivery_order(order_id: str, payload: dict[str, Any], actor_user_id:
             cur.execute("DELETE FROM delivery_order_item_partidas WHERE order_item_id = ANY(%s)", [delete_ids])
             cur.execute("DELETE FROM delivery_order_items WHERE order_id = %s AND id = ANY(%s)", [order_id, delete_ids])
 
+    if delivery_type == "swap":
+        from .delivery_order_swaps import save_received_devices
+
+        save_received_devices(order_id, received_prepared, actor_user_id)
+    elif normalize_delivery_type(current.get("deliveryType")) == "swap":
+        # Deja de ser un cambio: las OS que reservaba vuelven a estar libres.
+        from .delivery_order_swaps import delete_received_devices
+
+        delete_received_devices(order_id)
+
     updated = get_delivery_order(order_id, include_events=False)
     create_event(
         order_id,
         actor_user_id,
         "delivery_order_updated",
-        metadata={"itemCount": len(items), "previousStatus": current.get("status")},
+        metadata={
+            "itemCount": len(items),
+            "previousStatus": current.get("status"),
+            **({"receivedDevices": len(received_prepared)} if delivery_type == "swap" else {}),
+        },
     )
     if review_group:
         _record_review_order_correction(review_group, order_id, actor_user_id, current, updated)
+    if delivery_type == "swap" and any(not row.get("destino") for row in received_prepared):
+        from .delivery_order_swaps import notify_swap_destinations_pending
+
+        notify_swap_destinations_pending(order_id, actor_user_id)
     return get_delivery_order(order_id)
 
 
-COMMERCIAL_CORRECTION_TOP_LEVEL_KEYS = {"commercialDeadline", "items"}
+COMMERCIAL_CORRECTION_TOP_LEVEL_KEYS = {"commercialDeadline", "commercialExchangeRate", "items"}
 COMMERCIAL_CORRECTION_ITEM_KEYS = {"id", "unitPrice", "priceCurrency", "discountPercent"}
 
 
@@ -4024,7 +4233,7 @@ def _commercial_item_payload_by_id(payload: dict[str, Any], current_items: list[
     if invalid_keys:
         raise DeliveryOrderError(
             "INVALID_COMMERCIAL_CORRECTION_PAYLOAD",
-            "La corrección solo acepta plazo comercial e ítems de precio.",
+            "La corrección solo acepta plazo comercial, TC e ítems de precio.",
         )
     raw_items = payload.get("items")
     if not isinstance(raw_items, list) or not raw_items:
@@ -4063,7 +4272,7 @@ def _commercial_correction_next_items(order: dict[str, Any], payload: dict[str, 
     for item in current_items:
         item_payload = by_id[str(item.get("id"))]
         unit_price = _decimal_or_none(item_payload.get("unitPrice"))
-        if unit_price is None or unit_price < 0:
+        if unit_price is None or not unit_price.is_finite() or unit_price < 0:
             raise DeliveryOrderError("INVALID_DECIMAL", "Precio inválido")
         current_currency = delivery_order_item_price_currency(item, _price_currency(order.get("priceCurrency")))
         next_currency = _price_currency(item_payload.get("priceCurrency"), current_currency)
@@ -4083,6 +4292,28 @@ def _commercial_correction_next_items(order: dict[str, Any], payload: dict[str, 
             }
         )
     return next_items
+
+
+def _commercial_correction_exchange_rate(
+    order: dict[str, Any],
+    payload: dict[str, Any],
+    next_items: list[dict[str, Any]],
+) -> str | None:
+    """El TC no viaja al remito de Bejerman (se emite en 0): queda en NEXORA para
+    facturar. En pesos es un dato informativo; en dólares la emisión lo exige, así
+    que la corrección no puede dejarlo vacío ni en un valor que no sea número."""
+    exchange_rate = _optional_text(
+        payload.get("commercialExchangeRate") if "commercialExchangeRate" in payload else order.get("commercialExchangeRate")
+    )
+    default_currency = _price_currency(order.get("priceCurrency"))
+    if any(delivery_order_item_price_currency(item, default_currency) == "USD" for item in next_items):
+        parsed = as_number(exchange_rate)
+        if parsed is None or not 0 < parsed < float("inf"):
+            raise DeliveryOrderError(
+                "DELIVERY_ORDER_EXCHANGE_RATE_REQUIRED",
+                "Las órdenes en dólares necesitan un TC numérico mayor que cero.",
+            )
+    return exchange_rate
 
 
 def _commercial_correction_metadata(
@@ -4116,14 +4347,16 @@ def _commercial_correction_metadata(
     return {
         "previousDeadline": before.get("commercialDeadline") or "",
         "newDeadline": after.get("commercialDeadline") or "",
+        "previousExchangeRate": before.get("commercialExchangeRate") or "",
+        "newExchangeRate": after.get("commercialExchangeRate") or "",
         "previousTotal": str(before_totals.get("total")),
         "newTotal": str(after_totals.get("total")),
         "previousTotalLabel": _totals_money_label(before_totals, "total"),
         "newTotalLabel": _totals_money_label(after_totals, "total"),
         "items": item_changes,
         "remitoNumber": before.get("remitoNumber") or "",
-        "correctionScope": "nexora_only",
-        "bejermanRemitoModified": False,
+        "correctionScope": "nexora_and_bejerman",
+        "bejermanRemitoModified": True,
     }
 
 
@@ -4137,6 +4370,7 @@ def correct_delivery_order_commercial_terms(order_id: str, payload: dict[str, An
         payload.get("commercialDeadline") if "commercialDeadline" in payload else current.get("commercialDeadline")
     )
     next_items = _commercial_correction_next_items(current, payload)
+    next_exchange_rate = _commercial_correction_exchange_rate(current, payload, next_items)
 
     header_currency = delivery_order_item_price_currency(next_items[0], _price_currency(current.get("priceCurrency"))) if next_items else _price_currency(current.get("priceCurrency"))
     with connection.cursor() as cur:
@@ -4144,10 +4378,11 @@ def correct_delivery_order_commercial_terms(order_id: str, payload: dict[str, An
             """
             UPDATE delivery_orders
                SET commercial_deadline = %s,
+                   commercial_exchange_rate = %s,
                    price_currency = %s
              WHERE id = %s
             """,
-            [next_deadline, header_currency, order_id],
+            [next_deadline, next_exchange_rate, header_currency, order_id],
         )
         for item in next_items:
             cur.execute(
@@ -4168,7 +4403,15 @@ def correct_delivery_order_commercial_terms(order_id: str, payload: dict[str, An
             )
 
     updated = get_delivery_order(order_id, include_events=False)
+    from .bejerman_remito_commercial_correction import sync_delivery_order_commercial_correction
+    from .bejerman_remito_price_fix import BejermanRemitoPriceFixError
+
+    try:
+        bejerman_sync = sync_delivery_order_commercial_correction(current, updated)
+    except BejermanRemitoPriceFixError as exc:
+        raise DeliveryOrderError(exc.code, str(exc), status_code=409) from exc
     metadata = _commercial_correction_metadata(current, updated)
+    metadata.update(bejerman_sync)
     create_event(order_id, actor_user_id, "delivery_order_commercial_correction", metadata=metadata)
     notify_delivery_order_commercial_correction(order_id, actor_user_id, metadata)
     return get_delivery_order(order_id)
@@ -4208,7 +4451,14 @@ def insert_item_partidas(cur, item_id: str, partidas: list[dict[str, Any]]):
 
 
 @transaction.atomic
-def mark_prepared(order_id: str, actor_user_id: int | None, remito_number: str | None = None) -> dict[str, Any]:
+def mark_prepared(
+    order_id: str,
+    actor_user_id: int | None,
+    remito_number: str | None = None,
+    *,
+    issue_date: Any = None,
+    seller_code: Any = None,
+) -> dict[str, Any]:
     current = get_delivery_order(order_id, include_events=False, for_update=True)
     if current["status"] == "pendiente_stock":
         raise DeliveryOrderError(
@@ -4240,6 +4490,10 @@ def mark_prepared(order_id: str, actor_user_id: int | None, remito_number: str |
         from .bejerman_delivery import normalize_delivery_order_manual_remito_number
 
         manual_remito_document = normalize_delivery_order_manual_remito_number(current, effective_remito)
+        if issue_date is not None:
+            manual_remito_document["issueDate"] = issue_date
+        if seller_code is not None:
+            manual_remito_document["sellerCode"] = seller_code
         manual_remito_is_existing = manual_remito_document.get("documentMode") == "existing"
 
     if not manual_remito_is_existing:
@@ -4253,6 +4507,12 @@ def mark_prepared(order_id: str, actor_user_id: int | None, remito_number: str |
                 actor_user_id=actor_user_id,
             )
     manual_remito_metadata: dict[str, Any] = {}
+    if should_register_manual_remito and normalize_delivery_type(current.get("deliveryType")) == "swap":
+        # Se controla la disponibilidad de los equipos. Si falta definir un destino, el RT
+        # se registra y la toma queda pendiente hasta que jefatura lo complete.
+        from .delivery_order_swaps import assert_swap_ready_for_remito
+
+        assert_swap_ready_for_remito(current, actor_user_id=actor_user_id)
     if should_register_manual_remito:
         from .bejerman_delivery import register_delivery_order_manual_remito
 
@@ -4299,6 +4559,7 @@ def mark_prepared(order_id: str, actor_user_id: int | None, remito_number: str |
         # dentro de `mark_prepared`, asi que sin estos syncs el numero queda colgado de la
         # orden y el equipo nunca se marca ni como alquilado ni como entregado.
         from .bejerman_delivery import (
+            _apply_swap_after_remito,
             _sync_rental_devices_after_remito,
             _sync_rental_ingresos_after_remito,
             _sync_service_release_ingresos_after_remito,
@@ -4309,7 +4570,8 @@ def mark_prepared(order_id: str, actor_user_id: int | None, remito_number: str |
             manual_delivery_type = normalize_delivery_type(current.get("deliveryType"))
             if manual_delivery_type == "rental":
                 _sync_rental_ingresos_after_remito(
-                    [order_id], manual_group_id, actor_user_id, effective_remito, None
+                    [order_id], manual_group_id, actor_user_id, effective_remito,
+                    manual_remito_metadata.get("issueDate") or (manual_remito_document or {}).get("issueDate"),
                 )
                 _sync_rental_devices_after_remito(
                     [order_id], manual_group_id, actor_user_id, effective_remito
@@ -4318,6 +4580,8 @@ def mark_prepared(order_id: str, actor_user_id: int | None, remito_number: str |
                 _sync_service_release_ingresos_after_remito(
                     [order_id], manual_group_id, actor_user_id, effective_remito
                 )
+            elif manual_delivery_type == "swap":
+                _apply_swap_after_remito([order_id], manual_group_id, actor_user_id, effective_remito)
     create_event(
         order_id,
         actor_user_id,
@@ -4367,6 +4631,17 @@ def mark_delivered(order_id: str, actor_user_id: int | None, remito_number: str 
     )
     if not effective_remito:
         raise DeliveryOrderError("REMITO_REQUIRED", "Para entregar la orden se necesita un remito")
+    if normalize_delivery_type(current.get("deliveryType")) == "swap":
+        from .delivery_order_swaps import count_pending_swap_application
+
+        pendientes = count_pending_swap_application(order_id)
+        if pendientes:
+            raise DeliveryOrderError(
+                "SWAP_APPLY_PENDING",
+                f"Falta aplicar la toma de {pendientes} equipo(s) recibido(s) en parte de pago. "
+                "Revisá el motivo en la orden y reintentá la aplicación antes de entregar.",
+                status_code=409,
+            )
     if _optional_text(current.get("invoiceNumber")):
         next_status = "facturado"
     elif _billing_suppressed(order_id):
@@ -4878,7 +5153,19 @@ def cancel_order(order_id: str, actor_user_id: int | None, note: str | None = No
                     "UPDATE delivery_orders SET bejerman_remito_group_id = NULL WHERE id = %s",
                     [order_id],
                 )
-    create_event(order_id, actor_user_id, "delivery_order_cancelled", note=note)
+    released = 0
+    if normalize_delivery_type(current.get("deliveryType")) == "swap":
+        # Sin RT no se tomó nada: las OS reservadas vuelven a estar libres.
+        from .delivery_order_swaps import discard_received_devices
+
+        released = discard_received_devices(order_id)
+    create_event(
+        order_id,
+        actor_user_id,
+        "delivery_order_cancelled",
+        note=note,
+        metadata={"receivedDevicesReleased": released} if released else None,
+    )
     return get_delivery_order(order_id)
 
 

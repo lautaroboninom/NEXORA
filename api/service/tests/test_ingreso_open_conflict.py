@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, override_settings
+from django.utils import timezone
 
 from service.bejerman_remito_legends import format_os_badge
 from service.bejerman_ris import _build_batch_payload, _validate_no_open_ingreso
@@ -158,32 +159,114 @@ class OsSuppressionTests(SimpleTestCase):
 
 
 class OpenIngresoIssueTests(SimpleTestCase):
-    def test_avisa_sin_bloquear_y_nombra_el_equipo_con_serie_y_tipo(self):
-        issues = []
-        abierto = {
-            "id": 29488,
-            "fecha_ingreso": "2026-05-04",
-            "estado": "ingresado",
-            "cliente": "GRIFFO DAMIAN EZEQUIEL",
-        }
+    ABIERTO_VIEJO = {
+        "id": 29488,
+        "fecha_ingreso": "2026-05-04",
+        "estado": "ingresado",
+        "cliente": "GRIFFO DAMIAN EZEQUIEL",
+    }
 
-        with patch("service.bejerman_ris._open_ingreso_for_equipment", return_value=abierto):
+    def test_una_os_vieja_sin_confirmar_frena_y_pide_confirmacion(self):
+        """Hasta el 19/10/2026 era un warning y el remito salía igual, sin que nadie mirara."""
+
+        issues = []
+
+        with patch("service.bejerman_ris._open_ingreso_for_equipment", return_value=self.ABIERTO_VIEJO):
             _validate_no_open_ingreso([_context("preflight-1"), _context("preflight-2")], issues)
 
         self.assertEqual(len(issues), 2)
         issue = issues[0]
-        # Warning, no error: `can_emit` no se toca y el remito sale igual.
-        self.assertEqual(issue["severity"], "warning")
+        self.assertEqual(issue["severity"], "error")
         self.assertEqual(issue["code"], "INGRESO_OPEN_CONFLICT")
         # El cartel tiene que decir qué equipo es, no "Equipo #2".
         self.assertIn("SN-1", issue["message"])
         self.assertIn("CPAP", issue["message"])
         self.assertIn("29488", issue["message"])
+        self.assertIn("04/05/2026", issue["message"])
         self.assertEqual(issue["item_index"], 0)
         self.assertEqual(issue["fix"]["type"], "open_ingreso_conflict")
         self.assertEqual(issue["fix"]["conflicting_ingreso_id"], 29488)
         self.assertEqual(issue["fix"]["numero_serie"], "SN-1")
         self.assertEqual(issue["fix"]["tipo_equipo"], "CPAP")
+        self.assertTrue(issue["fix"]["needs_confirmation"])
+        self.assertFalse(issue["fix"]["blocking"])
+        self.assertFalse(issue["fix"]["confirmed"])
+
+    def test_confirmado_el_reingreso_vuelve_a_ser_un_aviso(self):
+        issues = []
+        contexto = {**_context("preflight-1"), "reingreso_os_abierta_confirmada": 29488}
+
+        with patch("service.bejerman_ris._open_ingreso_for_equipment", return_value=self.ABIERTO_VIEJO):
+            _validate_no_open_ingreso([contexto], issues)
+
+        self.assertEqual(issues[0]["severity"], "warning")
+        self.assertTrue(issues[0]["fix"]["confirmed"])
+        self.assertFalse(issues[0]["fix"]["needs_confirmation"])
+        self.assertNotIn("item_index", issues[0])
+
+    def test_la_confirmacion_de_otra_os_no_sirve(self):
+        issues = []
+        contexto = {**_context("preflight-1"), "reingreso_os_abierta_confirmada": 11111}
+
+        with patch("service.bejerman_ris._open_ingreso_for_equipment", return_value=self.ABIERTO_VIEJO):
+            _validate_no_open_ingreso([contexto], issues)
+
+        self.assertEqual(issues[0]["severity"], "error")
+        self.assertTrue(issues[0]["fix"]["needs_confirmation"])
+
+    def test_la_misma_entrada_se_frena_aunque_venga_confirmada(self):
+        """El caso del 19/10/2026: el remito de papel con la fecha de la OS abierta."""
+
+        issues = []
+        abierto = {
+            "id": 29880,
+            "fecha_ingreso": "2026-10-15",
+            "estado": "reparado",
+            "cliente": "ETICA S.A.",
+        }
+        contexto = {
+            **_context("preflight-1", serial="Y662125180022", tipo="Auto CPAP"),
+            "fecha_ingreso": "2026-10-15",
+            "reingreso_os_abierta_confirmada": 29880,
+        }
+
+        with patch("service.bejerman_ris._open_ingreso_for_equipment", return_value=abierto):
+            _validate_no_open_ingreso([contexto], issues)
+
+        self.assertEqual(issues[0]["code"], "INGRESO_DUPLICADO")
+        self.assertEqual(issues[0]["severity"], "error")
+        self.assertTrue(issues[0]["fix"]["blocking"])
+        self.assertEqual(issues[0]["fix"]["blocking_reason"], "misma_llegada")
+        self.assertFalse(issues[0]["fix"]["needs_confirmation"])
+        self.assertIn("29880", issues[0]["message"])
+        self.assertIn("15/10/2026", issues[0]["message"])
+
+    def test_la_os_que_se_movio_hace_poco_sigue_en_el_taller(self):
+        issues = []
+        abierto = {
+            **self.ABIERTO_VIEJO,
+            "ultimo_movimiento": timezone.now() - timedelta(days=1),
+        }
+
+        with patch("service.bejerman_ris._open_ingreso_for_equipment", return_value=abierto):
+            _validate_no_open_ingreso([_context("preflight-1")], issues)
+
+        self.assertEqual(issues[0]["code"], "INGRESO_DUPLICADO")
+        self.assertEqual(issues[0]["fix"]["blocking_reason"], "en_taller")
+        self.assertIn("sigue en el taller", issues[0]["message"])
+
+    def test_sin_serie_busca_por_numero_interno(self):
+        issues = []
+        contexto = {**_context("preflight-1", serial=""), "numero_interno": "MG 2279"}
+
+        with patch(
+            "service.bejerman_ris._open_ingreso_for_equipment", return_value=self.ABIERTO_VIEJO
+        ) as lookup:
+            _validate_no_open_ingreso([contexto], issues)
+
+        lookup.assert_called_once_with("", "CPAP", numero_interno="MG 2279")
+        self.assertIn("MG 2279", issues[0]["message"])
+        self.assertEqual(issues[0]["fix"]["numero_interno"], "MG 2279")
 
     def test_el_humidificador_no_choca_contra_el_cpap_con_el_que_vino(self):
         """El chequeo pregunta por serie **y** tipo, así que cada uno mira su propia orden."""

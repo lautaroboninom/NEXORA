@@ -27,9 +27,9 @@ class Command(BaseCommand):
                 WITH norm AS (
                   SELECT id,
                          UPPER(REGEXP_REPLACE(numero_interno,
-                               '^(MG|NM|NV|CE)\s*(\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS num_norm
+                               '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS num_norm
                     FROM devices
-                   WHERE numero_interno ~* '^(MG|NM|NV|CE)\s*\d{1,4}$'
+                   WHERE numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$'
                 )
                 SELECT num_norm, COUNT(*) AS cnt
                   FROM norm
@@ -179,7 +179,7 @@ class Command(BaseCommand):
                 SELECT id, numero_interno
                 FROM devices d
                 WHERE numero_interno ~* '^(MG|NM|NV|CE)'
-                  AND NOT (numero_interno ~* '^(MG|NM|NV|CE)\s*\d{1,4}$')
+                  AND NOT (numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$')
                 ORDER BY id DESC
                 LIMIT 20
                 """

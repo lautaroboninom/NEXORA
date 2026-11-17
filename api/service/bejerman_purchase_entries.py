@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import re
 import unicodedata
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -41,6 +42,7 @@ COMPANY_KEY = "SEPID"
 COMPROBANTE_TIPO = "RT"
 OPERATION_CODE = "MC"
 DEFAULT_DEPOSIT = "VAL"
+ALLOWED_DEPOSITS = frozenset({"VAL", "SAR"})
 DEFAULT_LETTER = "R"
 MUTABLE_STATUSES = {"draft", "validated", "failed"}
 FINAL_STATUSES = {"running", "verifying", "generated", "failed_review", "cancelled"}
@@ -51,6 +53,7 @@ DOCUMENT_NUMBER_WIDTH = 8
 ACTIVE_DOCUMENT_STATUSES = {"running", "verifying", "generated", "failed_review"}
 DEFAULT_RUNNING_GRACE_SECONDS = 120
 DEFAULT_MAX_BULK_SCANS = 5000
+logger = logging.getLogger(__name__)
 
 
 class BejermanPurchaseError(RuntimeError):
@@ -120,7 +123,7 @@ def _resolve_purchase_company(params: dict[str, Any]):
 
 
 def _purchase_emission_supported_companies() -> set[str]:
-    # El depósito de compras (DEFAULT_DEPOSIT) sólo está confirmado para SEPID.
+    # Los depósitos de compras sólo están confirmados para SEPID.
     # Buscar/citar/autocompletar OC funciona para cualquier empresa; emitir el
     # RT queda bloqueado acá hasta confirmar el depósito real de cada una.
     configured = {
@@ -137,6 +140,19 @@ def _purchase_emission_enabled() -> bool:
     return as_nullable_bool(
         getattr(settings, "BEJERMAN_PURCHASE_EMISSION_ENABLED", False)
     ) is True
+
+
+def _request_repuestos_refresh(company_key: str) -> None:
+    """La confirmación solicita una lectura inmediata; no publica stock supuesto."""
+    if company_key != COMPANY_KEY:
+        return
+    try:
+        # El savepoint conserva el RT confirmado aunque el módulo de repuestos
+        # todavía no esté aplicado en una instalación anterior.
+        with transaction.atomic():
+            _execute("UPDATE repuestos_sync_estado SET requested=TRUE,updated_at=NOW() WHERE company_key='SEPID'")
+    except Exception:
+        logger.warning("purchase_repuestos_refresh_unavailable", exc_info=True)
 
 
 def _purchase_quantity_mismatch_threshold() -> Decimal:
@@ -186,13 +202,13 @@ def _purchase_order_quantity_mismatches(entry: dict[str, Any]) -> list[dict[str,
 
 def _purchase_deposit_code(value: Any = None) -> str:
     deposit_code = _text(value or DEFAULT_DEPOSIT).upper()
-    if deposit_code != DEFAULT_DEPOSIT:
+    if deposit_code not in ALLOWED_DEPOSITS:
         raise BejermanPurchaseError(
             "PURCHASE_DEPOSIT_NOT_ALLOWED",
-            f"Este circuito sólo admite el depósito {DEFAULT_DEPOSIT}",
+            "Este circuito sólo admite los depósitos VAL y SAR",
             status_code=409,
         )
-    return DEFAULT_DEPOSIT
+    return deposit_code
 
 
 def _catalog_cache_key(kind: str, actor_user_id: int | None) -> str:
@@ -958,6 +974,8 @@ def list_purchase_entries(params: dict[str, Any] | None = None) -> dict[str, Any
     company = _resolve_purchase_company(params)
     where = ["company_key = %s"]
     sql_params: list[Any] = [company.key]
+    if _text(params.get("origin")) == "repuestos":
+        where.append("EXISTS (SELECT 1 FROM bejerman_purchase_entry_events origin_event WHERE origin_event.entry_id=bejerman_purchase_entries.id AND origin_event.event_type='created' AND origin_event.metadata->>'origin'='repuestos')")
     status = _text(params.get("status"))
     if status:
         where.append("status = %s")
@@ -1027,10 +1045,32 @@ def _purchase_origin_fields(payload: dict[str, Any]) -> tuple[str, str, str, str
 def create_purchase_entry(payload: dict[str, Any], actor_user_id: int | None) -> dict[str, Any]:
     payload = payload or {}
     company = _resolve_purchase_company(payload)
+    origin = "repuestos" if _text(payload.get("origin")) == "repuestos" else "mercaderia"
+    if origin == "repuestos" and company.key != COMPANY_KEY:
+        raise BejermanPurchaseError("PURCHASE_COMPANY_NOT_ALLOWED", "Las compras de repuestos utilizan SEPID")
     supplier = _supplier_from_payload(payload)
     issue_date = normalize_date(_get(payload, "issueDate", "fecha")) or _today()
     origin_tipo, origin_letra, origin_pto_venta, origin_numero = _purchase_origin_fields(payload)
+    client_request_id = _text(payload.get("clientRequestId"))
+    if len(client_request_id) > 128:
+        raise BejermanPurchaseError("PURCHASE_REQUEST_ID_INVALID", "El identificador del ingreso es demasiado largo")
+    request_fingerprint = _request_fingerprint(payload)
     entry_id = _uuid("bpe")
+    if client_request_id:
+        # El bloqueo serializa reintentos concurrentes antes de insertar la PK.
+        request_key = f"{company.key}:{actor_user_id or 0}:{client_request_id}"
+        entry_id = "bpe_" + hashlib.sha256(request_key.encode("utf-8")).hexdigest()[:32]
+        _execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"purchase-create:{entry_id}"])
+        previous = _fetchone("SELECT id FROM bejerman_purchase_entries WHERE id = %s", [entry_id])
+        if previous:
+            created = _fetchone(
+                "SELECT metadata FROM bejerman_purchase_entry_events WHERE entry_id = %s AND event_type = 'created' ORDER BY created_at LIMIT 1",
+                [entry_id],
+            )
+            metadata = _json_value((created or {}).get("metadata"), {})
+            if metadata.get("creationFingerprint") != request_fingerprint:
+                raise BejermanPurchaseError("PURCHASE_REQUEST_CHANGED", "Este identificador ya se usó para otra compra; recuperá el borrador original", status_code=409)
+            return get_purchase_entry(entry_id)
     _execute(
         """
         INSERT INTO bejerman_purchase_entries (
@@ -1091,12 +1131,48 @@ def create_purchase_entry(payload: dict[str, Any], actor_user_id: int | None) ->
             actor_user_id,
         ],
     )
-    _event(entry_id, actor_user_id, "created", metadata={"source": "nexora"})
+    _event(entry_id, actor_user_id, "created", metadata={"source": "nexora", "origin": origin, "creationFingerprint": request_fingerprint})
+    # La carga simple de repuestos guarda todo el ingreso en una transacción.
+    # Las líneas detalladas y los escaneos conservan sus endpoints habituales.
+    if "lines" in payload:
+        _replace_inline_purchase_lines(entry_id, payload["lines"], actor_user_id)
     return get_purchase_entry(entry_id)
+
+
+def _replace_inline_purchase_lines(entry_id: str, lines: Any, actor_user_id: int | None) -> None:
+    if not isinstance(lines, list) or not 1 <= len(lines) <= 500:
+        raise BejermanPurchaseError("PURCHASE_LINES_INVALID", "La compra debe contener entre 1 y 500 artículos")
+    _execute("DELETE FROM bejerman_purchase_entry_scans WHERE entry_id = %s", [entry_id])
+    _execute("DELETE FROM bejerman_purchase_entry_lines WHERE entry_id = %s", [entry_id])
+    for inline in lines:
+        if not isinstance(inline, dict):
+            raise BejermanPurchaseError("PURCHASE_LINE_INVALID", "Cada artículo debe ser un objeto válido")
+        quantity = _positive_decimal(_get(inline, "quantity", "cantidad"))
+        unit_value = _positive_money(_get(inline, "unitValue", "valorUnitario"))
+        if is_repuestos_purchase_entry(entry_id):
+            code = _text(_get(inline, "articleCode", "article_code"))
+            if not _fetchone("SELECT id FROM catalogo_repuestos WHERE UPPER(TRIM(bejerman_codigo))=UPPER(%s)", [code]):
+                raise BejermanPurchaseError("PURCHASE_REPUESTO_NOT_FOUND", "Cada artículo debe estar vinculado con su código oficial de Bejerman", status_code=409)
+        loaded = add_purchase_line(entry_id, inline, actor_user_id)
+        line_id = loaded["lines"][-1]["id"]
+        add_purchase_scan(
+            entry_id, line_id,
+            {"barcode": _text(_get(inline, "partida", "barcode")), "quantity": quantity,
+             "conversionFactor": quantity, "unitValue": unit_value},
+            actor_user_id,
+        )
+
+
+def is_repuestos_purchase_entry(entry_id: str) -> bool:
+    return bool(_fetchone(
+        "SELECT entry_id FROM bejerman_purchase_entry_events WHERE entry_id=%s AND event_type='created' AND metadata->>'origin'='repuestos' LIMIT 1",
+        [entry_id],
+    ))
 
 
 @transaction.atomic
 def update_purchase_entry(entry_id: str, payload: dict[str, Any], actor_user_id: int | None) -> dict[str, Any]:
+    _require_entry(entry_id, for_update=True)
     _require_mutable(entry_id)
     payload = payload or {}
     current = _require_entry(entry_id)
@@ -1197,6 +1273,13 @@ def update_purchase_entry(entry_id: str, payload: dict[str, Any], actor_user_id:
             entry_id,
         ],
     )
+    if "depositCode" in payload:
+        _execute(
+            "UPDATE bejerman_purchase_entry_lines SET deposit_code = %s WHERE entry_id = %s",
+            [_purchase_deposit_code(payload["depositCode"]), entry_id],
+        )
+    if "lines" in payload:
+        _replace_inline_purchase_lines(entry_id, payload["lines"], actor_user_id)
     _mark_draft_after_change(entry_id, actor_user_id)
     _event(entry_id, actor_user_id, "updated")
     return get_purchase_entry(entry_id)
@@ -1266,6 +1349,9 @@ def _insert_purchase_entry_line(
 def add_purchase_line(entry_id: str, payload: dict[str, Any], actor_user_id: int | None) -> dict[str, Any]:
     entry = _require_mutable(entry_id)
     payload = payload or {}
+    deposit_code = _purchase_deposit_code(_get(payload, "depositCode") or entry.get("deposit_code"))
+    if deposit_code != _purchase_deposit_code(entry.get("deposit_code")):
+        raise BejermanPurchaseError("PURCHASE_MIXED_DEPOSITS", "Todos los artículos deben ingresar al depósito de la compra")
     article_code = _text(_get(payload, "articleCode", "article_code"))
     article_description = _text(_get(payload, "articleDescription", "article_description", "description"))
     if not article_code:
@@ -1282,7 +1368,7 @@ def add_purchase_line(entry_id: str, payload: dict[str, Any], actor_user_id: int
         article_description=article_description,
         conversion_factor=default_factor,
         unit_value=default_unit_value,
-        deposit_code=_purchase_deposit_code(_get(payload, "depositCode") or entry.get("deposit_code")),
+        deposit_code=deposit_code,
         expected_quantity=None,
         sort_order=int(row.get("next_order") or 1),
     )
@@ -1293,7 +1379,7 @@ def add_purchase_line(entry_id: str, payload: dict[str, Any], actor_user_id: int
 
 @transaction.atomic
 def update_purchase_line(entry_id: str, line_id: str, payload: dict[str, Any], actor_user_id: int | None) -> dict[str, Any]:
-    _require_mutable(entry_id)
+    entry = _require_mutable(entry_id)
     line = _fetchone("SELECT * FROM bejerman_purchase_entry_lines WHERE id = %s AND entry_id = %s", [line_id, entry_id])
     if not line:
         raise BejermanPurchaseError("PURCHASE_LINE_NOT_FOUND", "Línea no encontrada", status_code=404)
@@ -1319,6 +1405,8 @@ def update_purchase_line(entry_id: str, line_id: str, payload: dict[str, Any], a
         if "depositCode" in payload
         else line.get("deposit_code")
     )
+    if deposit_code != _purchase_deposit_code(entry.get("deposit_code")):
+        raise BejermanPurchaseError("PURCHASE_MIXED_DEPOSITS", "Todos los artículos deben ingresar al depósito de la compra")
     _execute(
         """
         UPDATE bejerman_purchase_entry_lines
@@ -1867,6 +1955,9 @@ def _non_partida_article_keys(
 def _active_non_partida_article_conflicts(
     entry_id: str,
     article_keys: set[str],
+    *,
+    deposit_code: str = DEFAULT_DEPOSIT,
+    company_key: str = COMPANY_KEY,
 ) -> list[dict[str, Any]]:
     if not article_keys:
         return []
@@ -1876,6 +1967,7 @@ def _active_non_partida_article_conflicts(
           FROM bejerman_purchase_entries e
           JOIN bejerman_purchase_entry_lines l ON l.entry_id = e.id
          WHERE e.id <> %s
+           AND e.company_key = %s
            AND e.status IN ('running', 'verifying', 'failed_review')
            AND UPPER(l.deposit_code) = %s
            AND UPPER(
@@ -1883,7 +1975,7 @@ def _active_non_partida_article_conflicts(
                ) = ANY(%s)
          ORDER BY e.created_at ASC, e.id ASC, l.sort_order ASC
         """,
-        [entry_id, DEFAULT_DEPOSIT, sorted(article_keys)],
+        [entry_id, company_key, _purchase_deposit_code(deposit_code), sorted(article_keys)],
     )
     return [
         row
@@ -2197,10 +2289,11 @@ def _purchase_verification_baseline(
     article_by_code: dict[str, dict[str, Any]],
     stock_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    stock_totals = _stock_totals_by_article(stock_rows, DEFAULT_DEPOSIT)
+    deposit_code = _purchase_deposit_code(entry.get("depositCode"))
+    stock_totals = _stock_totals_by_article(stock_rows, deposit_code)
     stock_by_partida = _stock_totals_by_article_partida(
         stock_rows,
-        DEFAULT_DEPOSIT,
+        deposit_code,
     )
     articles: dict[str, dict[str, Any]] = {}
     for line in entry.get("lines") or []:
@@ -2284,7 +2377,7 @@ def _purchase_verification_baseline(
         )
     return {
         "version": 2,
-        "depositCode": DEFAULT_DEPOSIT,
+        "depositCode": deposit_code,
         "articles": [
             articles[key]
             for key in sorted(articles)
@@ -2422,7 +2515,7 @@ def _resolve_purchase_reference_data(
     verification_baseline: dict[str, Any] = {}
     if capture_stock_baseline:
         # La línea base debe pertenecer a esta prevalidación concreta.
-        stock_response = client.obtener_stock_deposito(DEFAULT_DEPOSIT)
+        stock_response = client.obtener_stock_deposito(_purchase_deposit_code(entry.get("depositCode")))
         verification_baseline = _purchase_verification_baseline(
             entry,
             article_by_code,
@@ -2494,10 +2587,10 @@ def validate_purchase_entry(
         add_error("INVALID_COMPROBANTE_TYPE", "Solo se permite RT en esta versión", "comprobanteTipo")
     if entry["operationCode"] != OPERATION_CODE:
         add_error("INVALID_OPERATION", "Solo se permite operación MC en esta versión", "operationCode")
-    if _text(entry.get("depositCode")).upper() != DEFAULT_DEPOSIT:
+    if _text(entry.get("depositCode")).upper() not in ALLOWED_DEPOSITS:
         add_error(
             "PURCHASE_DEPOSIT_NOT_ALLOWED",
-            f"Este circuito sólo admite el depósito {DEFAULT_DEPOSIT}",
+            "Este circuito sólo admite los depósitos VAL y SAR",
             "depositCode",
         )
     if not entry["supplierCode"]:
@@ -2518,10 +2611,10 @@ def validate_purchase_entry(
     for line in entry["lines"]:
         if not line["articleCode"]:
             add_error("ARTICLE_REQUIRED", "Cada línea debe tener artículo Bejerman", "articleCode")
-        if _text(line.get("depositCode")).upper() != DEFAULT_DEPOSIT:
+        if _text(line.get("depositCode")).upper() != _text(entry.get("depositCode")).upper():
             add_error(
                 "PURCHASE_DEPOSIT_NOT_ALLOWED",
-                f"Cada línea debe ingresar al depósito {DEFAULT_DEPOSIT}",
+                "Cada artículo debe ingresar al depósito de la compra",
                 "depositCode",
             )
         for scan in line["scans"]:
@@ -3056,6 +3149,8 @@ def _claim_purchase_entry(
     article_conflicts = _active_non_partida_article_conflicts(
         entry_id,
         non_partida_keys,
+        deposit_code=current.get("depositCode") or DEFAULT_DEPOSIT,
+        company_key=current.get("companyKey") or COMPANY_KEY,
     )
     if article_conflicts:
         conflict = article_conflicts[0]
@@ -3070,15 +3165,16 @@ def _claim_purchase_entry(
             status_code=409,
         )
 
-    # Se vuelve a leer VAL dentro del lock de claim. Así, si otro RT terminó
+    # Se vuelve a leer el depósito dentro del lock de claim. Si otro RT terminó
     # entre la prevalidación y el clic de emisión, cambia el fingerprint y se
     # obliga a prevalidar nuevamente en vez de atribuirle stock ajeno.
     try:
-        stock_response = client.obtener_stock_deposito(DEFAULT_DEPOSIT)
+        deposit_code = _purchase_deposit_code(current.get("depositCode"))
+        stock_response = client.obtener_stock_deposito(deposit_code)
     except Exception as exc:
         raise BejermanPurchaseError(
             "PURCHASE_STOCK_BASELINE_FAILED",
-            f"No se pudo obtener la línea base fresca de stock en {DEFAULT_DEPOSIT}: {exc}",
+            f"No se pudo obtener la línea base fresca de stock del depósito de la compra: {exc}",
             status_code=502,
         ) from exc
     reference_data = {
@@ -3261,7 +3357,7 @@ def _finalize_purchase_emission(
             "stock": {
                 "status": "pending",
                 "confirmed": False,
-                "depositCode": DEFAULT_DEPOSIT,
+                "depositCode": _purchase_deposit_code(entry.get("depositCode")),
             },
             "partidas": {
                 "status": "pending",
@@ -4465,6 +4561,7 @@ def _store_purchase_postcondition_verification(
                 entry_id,
             ],
         )
+        _request_repuestos_refresh(row.get("company_key") or COMPANY_KEY)
     else:
         if row.get("status") == "generated":
             next_status = "generated"

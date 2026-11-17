@@ -22,11 +22,12 @@ from service.bejerman_ris import (
     _remote_duplicate_already_registered,
     _validate_equipment_remito_not_duplicated,
 )
-from service.ingreso_duplicados import ingreso_es_de_hoy
+from service.ingreso_duplicados import BLOQUEO_EN_TALLER, BLOQUEO_MISMA_LLEGADA, ingreso_es_de_hoy
 from service.views.ingresos_views import (
     NuevoIngresoLoteError,
     NuevoIngresoLoteView,
-    _ingreso_duplicado_hoy_response,
+    _ingreso_duplicado_response,
+    _reingreso_sin_confirmar_response,
 )
 
 
@@ -66,12 +67,13 @@ class IngresoEsDeHoyTests(SimpleTestCase):
         self.assertFalse(ingreso_es_de_hoy({"fecha_creacion": None, "fecha_ingreso": ""}))
 
 
-class DuplicadoHoyResponseTests(SimpleTestCase):
+class DuplicadoResponseTests(SimpleTestCase):
     def test_nombra_la_os_que_ya_existe_en_vez_de_crear_otra(self):
-        dup = {"id": 29712, "fecha_ingreso": datetime(2026, 9, 7, 10, 30)}
+        dup = {"id": 29712, "fecha_ingreso": datetime(2026, 9, 7, 10, 30), "estado": "ingresado"}
 
-        response = _ingreso_duplicado_hoy_response(
+        response = _ingreso_duplicado_response(
             dup,
+            BLOQUEO_MISMA_LLEGADA,
             numero_serie="S12BEA05013",
             numero_interno="",
             tipo_equipo="Concentrador de oxígeno",
@@ -79,16 +81,33 @@ class DuplicadoHoyResponseTests(SimpleTestCase):
 
         # 409 y no 200: no se reutiliza la OS ni se crea una nueva, se frena.
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.data["conflict_type"], "INGRESO_DUPLICADO_HOY")
+        self.assertEqual(response.data["conflict_type"], "INGRESO_DUPLICADO")
+        self.assertEqual(response.data["motivo"], BLOQUEO_MISMA_LLEGADA)
         self.assertIn("S12BEA05013", response.data["detail"])
         self.assertIn("29712", response.data["detail"])
+        self.assertIn("07/09/2026", response.data["detail"])
         self.assertEqual(response.data["payload"]["ingreso_id"], 29712)
         self.assertEqual(response.data["payload"]["os"], "29712")
         self.assertEqual(response.data["payload"]["numero_serie"], "S12BEA05013")
+        self.assertEqual(response.data["payload"]["estado"], "ingresado")
+
+    def test_el_motivo_en_taller_dice_que_el_equipo_sigue_ahi(self):
+        response = _ingreso_duplicado_response(
+            {"id": 29880, "fecha_ingreso": datetime(2026, 10, 15)},
+            BLOQUEO_EN_TALLER,
+            numero_serie="Y662125180022",
+            numero_interno="",
+            tipo_equipo="Auto CPAP",
+        )
+
+        self.assertEqual(response.data["motivo"], BLOQUEO_EN_TALLER)
+        self.assertIn("sigue en el taller", response.data["detail"])
+        self.assertIn("29880", response.data["detail"])
 
     def test_un_equipo_sin_serie_se_nombra_por_su_numero_interno(self):
-        response = _ingreso_duplicado_hoy_response(
+        response = _ingreso_duplicado_response(
             {"id": 29719, "fecha_creacion": datetime(2026, 9, 7, 9, 0)},
+            BLOQUEO_MISMA_LLEGADA,
             numero_serie="",
             numero_interno="MG 7144",
             tipo_equipo="Concentrador de oxígeno",
@@ -96,6 +115,25 @@ class DuplicadoHoyResponseTests(SimpleTestCase):
 
         self.assertIn("MG 7144", response.data["detail"])
         self.assertEqual(response.data["payload"]["numero_interno"], "MG 7144")
+
+
+class ReingresoSinConfirmarResponseTests(SimpleTestCase):
+    def test_pide_confirmar_y_nombra_la_os_vieja(self):
+        """Hasta el 19/10/2026 el lote creaba este ingreso en silencio."""
+
+        response = _reingreso_sin_confirmar_response(
+            {"id": 27479, "fecha_ingreso": datetime(2025, 4, 4), "estado": "ingresado"},
+            numero_serie="N5158116",
+            numero_interno="MG 2279",
+            tipo_equipo="Concentrador de oxígeno",
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["conflict_type"], "INGRESO_OS_ABIERTA_SIN_CONFIRMAR")
+        self.assertIn("27479", response.data["detail"])
+        self.assertIn("04/04/2025", response.data["detail"])
+        self.assertIn("N5158116", response.data["detail"])
+        self.assertEqual(response.data["payload"]["ingreso_id"], 27479)
 
 
 def _lote_request(items):
@@ -115,8 +153,8 @@ class LoteDuplicadoHoyTests(SimpleTestCase):
             SimpleNamespace(data={"ok": True, "ingreso_id": 101}, status_code=201),
             SimpleNamespace(
                 data={
-                    "detail": "El equipo S12BEA05013 ya se ingresó hoy en la OS 29712.",
-                    "conflict_type": "INGRESO_DUPLICADO_HOY",
+                    "detail": "El equipo S12BEA05013 ya está ingresado en la OS 29712.",
+                    "conflict_type": "INGRESO_DUPLICADO",
                     "payload": {"ingreso_id": 29712, "os": "29712"},
                 },
                 status_code=409,
@@ -136,7 +174,7 @@ class LoteDuplicadoHoyTests(SimpleTestCase):
             response = NuevoIngresoLoteView().post(_lote_request([{}, {}]))
 
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.data["conflict_type"], "INGRESO_DUPLICADO_HOY")
+        self.assertEqual(response.data["conflict_type"], "INGRESO_DUPLICADO")
         # El operador tiene seis equipos sobre la mesa: hay que decirle cuál es.
         self.assertEqual(response.data["item_index"], 1)
         self.assertIn("29712", response.data["detail"])
@@ -145,14 +183,14 @@ class LoteDuplicadoHoyTests(SimpleTestCase):
 
     def test_el_error_del_hijo_viaja_entero_hasta_la_pantalla(self):
         error = NuevoIngresoLoteError(
-            {"detail": "ya se ingresó hoy", "conflict_type": "INGRESO_DUPLICADO_HOY"},
+            {"detail": "ya está ingresado", "conflict_type": "INGRESO_DUPLICADO"},
             409,
             2,
         )
 
         self.assertEqual(error.status_code, 409)
         self.assertEqual(error.item_index, 2)
-        self.assertEqual(error.payload["conflict_type"], "INGRESO_DUPLICADO_HOY")
+        self.assertEqual(error.payload["conflict_type"], "INGRESO_DUPLICADO")
 
 
 def _rda_payload(serial="MZJ5S121193"):

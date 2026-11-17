@@ -4,6 +4,9 @@ import {
   altaMasivaPayloadRows,
   altaMasivaRowsFromCells,
   altaMasivaTextFromCells,
+  altaPropiaUnaFila,
+  equipoDelAlta,
+  equipoTexto,
   looksLikeScientificNotation,
   parseAltaMasivaText,
   removeAltaMasivaLines,
@@ -70,6 +73,54 @@ test("una fila sin serie no corre el MG a la columna de la serie", () => {
     ["", "MG 2"],
   ]);
   assert.deepEqual(rows[1], { linea: 2, numero_serie: "", numero_interno: "MG 2" });
+});
+
+const G3 = { model_id: 70, marca_id: 7, marca: "BMC", modelo: "G3 B30VT", tipo_equipo: "BPAP", variante: "" };
+const G3_HUMI = { ...G3, model_id: 71, variante: "Con humidificador" };
+
+test("sin artículo elegido falta el artículo", () => {
+  assert.deepEqual(equipoDelAlta({}), { modo: "", equipo: null, faltan: ["el artículo de Bejerman"] });
+});
+
+test("con un solo equipo asociado, el alta usa ése sin preguntar", () => {
+  const { modo, equipo, faltan } = equipoDelAlta({ articulo: { modelos: [G3] }, tipo: "CPAP", modeloId: "99" });
+  assert.equal(modo, "asociado");
+  assert.deepEqual(equipo, { tipo_equipo: "BPAP", marca_id: 7, model_id: 70, variante: "" });
+  assert.deepEqual(faltan, []);
+});
+
+test("con varios equipos asociados hay que elegir uno", () => {
+  const articulo = { modelos: [G3, G3_HUMI] };
+  assert.deepEqual(equipoDelAlta({ articulo }).faltan, ["el equipo de NEXORA"]);
+  assert.equal(equipoDelAlta({ articulo, asociadoIndex: 1 }).equipo.variante, "Con humidificador");
+});
+
+test("sin asociación, o a mano, valen tipo, marca y modelo", () => {
+  assert.deepEqual(equipoDelAlta({ articulo: { modelos: [] }, tipo: "BPAP" }).faltan, ["la marca", "el modelo"]);
+  const aMano = equipoDelAlta({
+    articulo: { modelos: [G3] },
+    manual: true,
+    tipo: " BPAP ",
+    marcaId: 7,
+    modeloId: "71",
+    variante: " Con humidificador ",
+  });
+  assert.equal(aMano.modo, "manual");
+  assert.deepEqual(aMano.equipo, { tipo_equipo: "BPAP", marca_id: 7, model_id: 71, variante: "Con humidificador" });
+});
+
+test("el equipo se nombra con tipo, marca, modelo y variante", () => {
+  assert.equal(equipoTexto(G3_HUMI), "BPAP · BMC G3 B30VT · Con humidificador");
+  assert.equal(equipoTexto(null), "");
+});
+
+test("el alta de un solo equipo es una lista de una fila", () => {
+  assert.deepEqual(altaPropiaUnaFila("  E21BE708153 ", "mg 9525"), [
+    { linea: 1, numero_serie: "E21BE708153", numero_interno: "mg 9525" },
+  ]);
+  // Con un solo campo cargado la fila igual viaja: el backend dice qué falta.
+  assert.deepEqual(altaPropiaUnaFila("", "MG 9525"), [{ linea: 1, numero_serie: "", numero_interno: "MG 9525" }]);
+  assert.deepEqual(altaPropiaUnaFila(" ", ""), []);
 });
 
 test("el payload manda el renglón como número de fila", () => {

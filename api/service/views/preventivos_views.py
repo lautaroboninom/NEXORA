@@ -8,6 +8,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from ..mg_codes import sql_is_mg_code
 from .helpers import _set_audit_user, exec_returning, exec_void, q, require_roles
 
 _PERIOD_UNITS = {"dias", "meses", "anios"}
@@ -669,6 +670,7 @@ def _fetch_revision(revision_id):
           r.fecha_programada,
           r.fecha_realizada,
           r.realizada_por,
+          COALESCE(ur.nombre,'') AS realizada_por_nombre,
           COALESCE(r.resumen,'') AS resumen,
           r.created_by,
           r.updated_by,
@@ -699,6 +701,7 @@ def _fetch_revision(revision_id):
         LEFT JOIN customers cplan ON cplan.id = p.customer_id
         LEFT JOIN marcas b ON b.id = d.marca_id
         LEFT JOIN models m ON m.id = d.model_id
+        LEFT JOIN users ur ON ur.id = r.realizada_por
         WHERE r.id = %s
         """,
         [revision_id],
@@ -706,32 +709,106 @@ def _fetch_revision(revision_id):
     )
 
 
+def _revision_items_sql():
+    return f"""
+    WITH holders AS ({_DEVICE_HOLDERS_SQL})
+    SELECT
+      i.id,
+      i.revision_id,
+      i.orden,
+      i.device_id,
+      COALESCE(i.equipo_snapshot,'') AS equipo_snapshot,
+      COALESCE(i.serie_snapshot,'') AS serie_snapshot,
+      COALESCE(i.interno_snapshot,'') AS interno_snapshot,
+      i.estado_item::text AS estado_item,
+      COALESCE(i.motivo_no_control,'') AS motivo_no_control,
+      COALESCE(i.ubicacion_detalle,'') AS ubicacion_detalle,
+      COALESCE(i.accesorios_cambiados,false) AS accesorios_cambiados,
+      COALESCE(i.accesorios_detalle,'') AS accesorios_detalle,
+      COALESCE(i.notas,'') AS notas,
+      COALESCE(i.arrastrar_proxima,true) AS arrastrar_proxima,
+      i.created_at,
+      i.updated_at,
+      d.id AS dev_id,
+      COALESCE(d.numero_serie,'') AS dev_numero_serie,
+      COALESCE(d.numero_interno,'') AS dev_numero_interno,
+      COALESCE(d.tipo_equipo,'') AS dev_tipo_equipo,
+      COALESCE(d.variante,'') AS dev_variante,
+      COALESCE(b.nombre,'') AS dev_marca,
+      COALESCE(m.nombre,'') AS dev_modelo,
+      CASE WHEN COALESCE(d.alquilado,false) THEN COALESCE(BTRIM(d.alquiler_a),'') ELSE '' END AS alquilado_a,
+      CASE
+        WHEN d.id IS NULL OR p.scope_type::text <> 'customer' THEN NULL
+        ELSE EXISTS (
+          SELECT 1 FROM holders h WHERE h.device_id = d.id AND h.customer_id = p.customer_id
+        )
+      END AS en_institucion
+    FROM preventivo_revision_items i
+    JOIN preventivo_revisiones r ON r.id = i.revision_id
+    JOIN preventivo_planes p ON p.id = r.plan_id
+    LEFT JOIN devices d ON d.id = i.device_id
+    LEFT JOIN marcas b ON b.id = d.marca_id
+    LEFT JOIN models m ON m.id = d.model_id
+"""
+
+
+def _present_revision_item(row):
+    """El equipo se muestra con sus datos de hoy, no con los del momento en que se sumó.
+
+    El snapshot queda como respaldo para los elementos cargados a mano o un equipo que ya no
+    existe: si a la ficha le corrigen o le cargan el N/S, la planilla lo muestra enseguida.
+    """
+    out = dict(row)
+    dev = {
+        key[4:]: out.pop(key)
+        for key in list(out.keys())
+        if key.startswith("dev_")
+    }
+    if dev.get("id"):
+        out["equipo_snapshot"] = _device_label(dev)
+        out["serie_snapshot"] = dev.get("numero_serie") or ""
+        out["interno_snapshot"] = dev.get("numero_interno") or ""
+    return out
+
+
 def _fetch_revision_items(revision_id):
-    return q(
-        """
-        SELECT
-          i.id,
-          i.revision_id,
-          i.orden,
-          i.device_id,
-          COALESCE(i.equipo_snapshot,'') AS equipo_snapshot,
-          COALESCE(i.serie_snapshot,'') AS serie_snapshot,
-          COALESCE(i.interno_snapshot,'') AS interno_snapshot,
-          i.estado_item::text AS estado_item,
-          COALESCE(i.motivo_no_control,'') AS motivo_no_control,
-          COALESCE(i.ubicacion_detalle,'') AS ubicacion_detalle,
-          COALESCE(i.accesorios_cambiados,false) AS accesorios_cambiados,
-          COALESCE(i.accesorios_detalle,'') AS accesorios_detalle,
-          COALESCE(i.notas,'') AS notas,
-          COALESCE(i.arrastrar_proxima,true) AS arrastrar_proxima,
-          i.created_at,
-          i.updated_at
-        FROM preventivo_revision_items i
-        WHERE i.revision_id = %s
-        ORDER BY i.orden ASC, i.id ASC
+    # En revisiones de instituciones en borrador, depuramos automáticamente cualquier ítem
+    # que haya quedado de equipos propiedad del cliente o que ya no estén alquilados allí.
+    exec_void(
+        f"""
+        WITH holders AS ({_DEVICE_HOLDERS_SQL})
+        DELETE FROM preventivo_revision_items
+         WHERE revision_id = %s
+           AND device_id IS NOT NULL
+           AND EXISTS (
+             SELECT 1
+               FROM preventivo_revisiones r
+               JOIN preventivo_planes p ON p.id = r.plan_id
+              WHERE r.id = %s
+                AND r.estado = 'borrador'
+                AND p.scope_type = 'customer'
+           )
+           AND NOT EXISTS (
+             SELECT 1
+               FROM holders h
+               JOIN preventivo_planes p ON p.customer_id = h.customer_id
+               JOIN preventivo_revisiones r ON r.plan_id = p.id
+              WHERE r.id = %s
+                AND h.device_id = preventivo_revision_items.device_id
+           )
         """,
+        [revision_id, revision_id, revision_id],
+    )
+    rows = q(
+        _revision_items_sql() + " WHERE i.revision_id = %s ORDER BY i.orden ASC, i.id ASC",
         [revision_id],
     ) or []
+    return [_present_revision_item(row) for row in rows]
+
+
+def _fetch_revision_item(item_id):
+    row = q(_revision_items_sql() + " WHERE i.id = %s", [item_id], one=True)
+    return _present_revision_item(row) if row else None
 
 def _serialize_revision(rev):
     if not rev:
@@ -757,6 +834,7 @@ def _serialize_revision(rev):
         "fecha_programada": rev.get("fecha_programada"),
         "fecha_realizada": rev.get("fecha_realizada"),
         "realizada_por": rev.get("realizada_por"),
+        "realizada_por_nombre": rev.get("realizada_por_nombre") or "",
         "resumen": rev.get("resumen") or "",
         "created_by": rev.get("created_by"),
         "updated_by": rev.get("updated_by"),
@@ -775,6 +853,163 @@ def _serialize_revision(rev):
         "variante": rev.get("variante") or "",
         "plan": plan,
     }
+
+
+_REVISION_NOT_EDITABLE = "Solo se pueden corregir las revisiones de instituciones; las de un equipo quedan como se registraron."
+
+
+def _revision_editable(rev):
+    # La revisión de una institución es la planilla de una visita: un error de carga se tiene
+    # que poder corregir aunque ya esté cerrada. Las de un equipo individual reinician los
+    # recuentos de repuestos al registrarse, así que siguen fijas.
+    estado = (rev.get("estado") or "").strip().lower()
+    if estado == "borrador":
+        return True
+    return estado == "cerrada" and (rev.get("scope_type") or "").strip().lower() == "customer"
+
+
+def _latest_closed_revision(plan_id):
+    return q(
+        """
+        SELECT id, fecha_realizada
+          FROM preventivo_revisiones
+         WHERE plan_id=%s
+           AND estado='cerrada'
+         ORDER BY COALESCE(fecha_realizada, fecha_programada, created_at::date) DESC, id DESC
+         LIMIT 1
+        """,
+        [plan_id],
+        one=True,
+    )
+
+
+def _set_plan_last_revision(rev, fecha_realizada, uid):
+    proxima = _add_period(
+        fecha_realizada,
+        int(rev.get("periodicidad_valor") or 0),
+        rev.get("periodicidad_unidad"),
+    )
+    exec_void(
+        """
+        UPDATE preventivo_planes
+           SET ultima_revision_fecha=%s,
+               proxima_revision_fecha=%s,
+               updated_by=%s
+         WHERE id=%s
+        """,
+        [fecha_realizada, proxima, uid, rev.get("plan_id")],
+    )
+
+
+def _sql_name_key(expr):
+    """Clave para comparar razones sociales: sin espacios de más y sin distinguir mayúsculas."""
+    return f"LOWER(REGEXP_REPLACE(BTRIM(COALESCE({expr}, '')), '\\s+', ' ', 'g'))"
+
+
+def _device_holders_sql():
+    """Quién tiene hoy cada equipo propio de Medgrup alquilado a una institución.
+
+    Para las revisiones en instituciones interesan únicamente los equipos propios
+    alquilados allí:
+    - Alquilado a alguien (`alquilado` + `alquiler_a`): está en ese cliente (resuelto por
+      razón social o alias interno), sin importar quién lo tuvo antes o a nombre de quién quedó la ficha.
+    - Si el destinatario no coincide con ningún cliente conocido, se conserva el cliente de la ficha si no
+      apunta a otra institución.
+    - Los equipos que son propiedad del cliente NO se incluyen en estas revisiones.
+    - Los equipos propios que están en pañol o taller (no alquilados) tampoco se incluyen.
+    """
+    rented = "COALESCE(d.alquilado, false) = true"
+    has_holder = "NULLIF(BTRIM(COALESCE(d.alquiler_a, '')), '') IS NOT NULL"
+    active_mg = "COALESCE(d.mg_estado, 'activo') <> 'inactivo_venta'"
+    return f"""
+        SELECT d.id AS device_id,
+               COALESCE(holder.id, d.customer_id) AS customer_id
+          FROM devices d
+          LEFT JOIN LATERAL (
+            SELECT h.id
+              FROM customers h
+             WHERE {rented}
+               AND {has_holder}
+               AND (
+                 {_sql_name_key('h.razon_social')} = {_sql_name_key('d.alquiler_a')}
+                 OR (
+                   NULLIF(BTRIM(COALESCE(h.alias_interno, '')), '') IS NOT NULL
+                   AND {_sql_name_key('h.alias_interno')} = {_sql_name_key('d.alquiler_a')}
+                 )
+               )
+             ORDER BY
+               CASE WHEN {_sql_name_key('h.razon_social')} = {_sql_name_key('d.alquiler_a')} THEN 0 ELSE 1 END,
+               h.id ASC
+             LIMIT 1
+          ) holder ON TRUE
+         WHERE ({rented})
+           AND ({active_mg})
+           AND (
+             holder.id IS NOT NULL
+             OR NOT EXISTS (
+               SELECT 1 FROM customers other
+                WHERE {has_holder}
+                  AND (
+                    {_sql_name_key('other.razon_social')} = {_sql_name_key('d.alquiler_a')}
+                    OR (
+                      NULLIF(BTRIM(COALESCE(other.alias_interno, '')), '') IS NOT NULL
+                      AND {_sql_name_key('other.alias_interno')} = {_sql_name_key('d.alquiler_a')}
+                    )
+                  )
+             )
+           )
+    """
+
+
+_DEVICE_HOLDERS_SQL = _device_holders_sql()
+
+
+def _institution_devices(customer_id):
+    """Equipos que hoy están en la institución (ver `_device_holders_sql`)."""
+    return q(
+        f"""
+        WITH holders AS ({_DEVICE_HOLDERS_SQL})
+        SELECT d.id,
+               COALESCE(d.numero_serie,'') AS numero_serie,
+               COALESCE(d.numero_interno,'') AS numero_interno,
+               COALESCE(d.tipo_equipo,'') AS tipo_equipo,
+               COALESCE(d.variante,'') AS variante,
+               COALESCE(b.nombre,'') AS marca,
+               COALESCE(m.nombre,'') AS modelo
+          FROM holders h
+          JOIN devices d ON d.id = h.device_id
+          LEFT JOIN marcas b ON b.id = d.marca_id
+          LEFT JOIN models m ON m.id = d.model_id
+         WHERE h.customer_id = %s
+         ORDER BY d.id ASC
+        """,
+        [customer_id],
+    ) or []
+
+
+def _revision_detail_payload(rev):
+    revision = _serialize_revision(rev)
+    items = _fetch_revision_items(rev.get("id"))
+    payload = {"revision": revision, "items": items}
+    if (rev.get("scope_type") or "").strip().lower() != "customer":
+        return payload
+    # Corregir la fecha de la última revisión cerrada mueve el vencimiento del plan; la
+    # pantalla lo avisa antes de guardar.
+    latest = _latest_closed_revision(rev.get("plan_id")) if rev.get("estado") == "cerrada" else None
+    revision["es_ultima_cerrada"] = bool(latest) and latest.get("id") == rev.get("id")
+    # Equipos de la institución que no están en la planilla, para poder sumarlos a mano.
+    en_revision = {int(item["device_id"]) for item in items if item.get("device_id")}
+    payload["equipos_disponibles"] = [
+        {
+            "device_id": int(dev["id"]),
+            "equipo": _device_label(dev),
+            "numero_serie": dev.get("numero_serie") or "",
+            "numero_interno": dev.get("numero_interno") or "",
+        }
+        for dev in _institution_devices(rev.get("plan_customer_id"))
+        if int(dev["id"]) not in en_revision
+    ]
+    return payload
 
 
 def _agenda_plan_rows(scope=None, customer_id=None, q_text=""):
@@ -1225,12 +1460,11 @@ def _normalize_item_payload(data, device_id=None):
     serie_snapshot = (data.get("serie_snapshot") or "").strip()
     interno_snapshot = (data.get("interno_snapshot") or "").strip()
     if snapshot:
-        if not equipo_snapshot:
-            equipo_snapshot = _device_label(snapshot)
-        if not serie_snapshot:
-            serie_snapshot = snapshot.get("numero_serie") or ""
-        if not interno_snapshot:
-            interno_snapshot = snapshot.get("numero_interno") or ""
+        # Si el item está vinculado a un equipo del sistema, los identificadores oficiales
+        # del equipo siempre mandan sobre el texto enviado por el cliente web.
+        equipo_snapshot = _device_label(snapshot)
+        serie_snapshot = snapshot.get("numero_serie") or ""
+        interno_snapshot = snapshot.get("numero_interno") or ""
 
     if not device_id and not equipo_snapshot:
         raise ValidationError({"equipo_snapshot": "requerido para item libre"})
@@ -1250,10 +1484,15 @@ def _normalize_item_payload(data, device_id=None):
     }
 
 
-def _seed_customer_revision_items(revision_id, customer_id, last_closed_revision_id=None):
+def _seed_customer_revision_items(revision_id, customer_id, plan_id=None, last_closed_revision_id=None):
     existing_device_ids = set()
     order = 1
+    current_devices = _institution_devices(customer_id)
+    current_device_ids = {int(dev.get("id")) for dev in current_devices}
 
+    # Cada revisión es una visita nueva: de la anterior se heredan los equipos y dónde están,
+    # no el resultado. Copiar el "OK" de la visita pasada dejaba la planilla aparentemente
+    # terminada antes de empezar.
     if last_closed_revision_id:
         previous_items = q(
             """
@@ -1262,13 +1501,7 @@ def _seed_customer_revision_items(revision_id, customer_id, last_closed_revision
               COALESCE(equipo_snapshot,'') AS equipo_snapshot,
               COALESCE(serie_snapshot,'') AS serie_snapshot,
               COALESCE(interno_snapshot,'') AS interno_snapshot,
-              estado_item::text AS estado_item,
-              COALESCE(motivo_no_control,'') AS motivo_no_control,
-              COALESCE(ubicacion_detalle,'') AS ubicacion_detalle,
-              COALESCE(accesorios_cambiados,false) AS accesorios_cambiados,
-              COALESCE(accesorios_detalle,'') AS accesorios_detalle,
-              COALESCE(notas,'') AS notas,
-              COALESCE(arrastrar_proxima,true) AS arrastrar_proxima
+              COALESCE(ubicacion_detalle,'') AS ubicacion_detalle
             FROM preventivo_revision_items
             WHERE revision_id = %s
               AND COALESCE(arrastrar_proxima,true) = true
@@ -1279,6 +1512,10 @@ def _seed_customer_revision_items(revision_id, customer_id, last_closed_revision
         for prev in previous_items:
             did = prev.get("device_id")
             if did:
+                # Un equipo que hoy está en otro lado (alquilado a otro cliente, devuelto a
+                # nuestra estantería) no se hereda: la planilla es de lo que hay hoy.
+                if int(did) not in current_device_ids:
+                    continue
                 existing_device_ids.add(int(did))
             exec_void(
                 """
@@ -1286,7 +1523,7 @@ def _seed_customer_revision_items(revision_id, customer_id, last_closed_revision
                   revision_id, orden, device_id, equipo_snapshot, serie_snapshot, interno_snapshot,
                   estado_item, motivo_no_control, ubicacion_detalle,
                   accesorios_cambiados, accesorios_detalle, notas, arrastrar_proxima
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, 'pendiente', NULL, %s, false, NULL, NULL, true)
                 """,
                 [
                     revision_id,
@@ -1295,38 +1532,40 @@ def _seed_customer_revision_items(revision_id, customer_id, last_closed_revision
                     prev.get("equipo_snapshot") or None,
                     prev.get("serie_snapshot") or None,
                     prev.get("interno_snapshot") or None,
-                    prev.get("estado_item") or "pendiente",
-                    (prev.get("motivo_no_control") or "").strip() or None,
                     (prev.get("ubicacion_detalle") or "").strip() or None,
-                    bool(prev.get("accesorios_cambiados")),
-                    (prev.get("accesorios_detalle") or "").strip() or None,
-                    (prev.get("notas") or "").strip() or None,
-                    bool(prev.get("arrastrar_proxima")),
                 ],
             )
             order += 1
 
-    customer_devices = q(
-        """
-        SELECT d.id,
-               COALESCE(d.numero_serie,'') AS numero_serie,
-               COALESCE(d.numero_interno,'') AS numero_interno,
-               COALESCE(d.tipo_equipo,'') AS tipo_equipo,
-               COALESCE(d.variante,'') AS variante,
-               COALESCE(b.nombre,'') AS marca,
-               COALESCE(m.nombre,'') AS modelo
-          FROM devices d
-          LEFT JOIN marcas b ON b.id = d.marca_id
-          LEFT JOIN models m ON m.id = d.model_id
-         WHERE d.customer_id = %s
-         ORDER BY d.id ASC
-        """,
-        [customer_id],
-    ) or []
+    # Un equipo que en su última revisión quedó marcado para no incluirse (por ejemplo, porque
+    # ya no está en la institución) no vuelve solo aunque siga a nombre del cliente. Se mira su
+    # última aparición y no sólo la última revisión: si no, reaparecería a la visita siguiente.
+    excluded_device_ids = set()
+    if plan_id:
+        excluded_rows = q(
+            """
+            SELECT ultima.device_id
+              FROM (
+                SELECT DISTINCT ON (i.device_id) i.device_id, i.arrastrar_proxima
+                  FROM preventivo_revision_items i
+                  JOIN preventivo_revisiones r ON r.id = i.revision_id
+                 WHERE r.plan_id = %s
+                   AND r.estado = 'cerrada'
+                   AND i.device_id IS NOT NULL
+                 ORDER BY i.device_id,
+                          COALESCE(r.fecha_realizada, r.fecha_programada, r.created_at::date) DESC,
+                          r.id DESC,
+                          i.id DESC
+              ) ultima
+             WHERE ultima.arrastrar_proxima = false
+            """,
+            [plan_id],
+        ) or []
+        excluded_device_ids = {int(row.get("device_id")) for row in excluded_rows}
 
-    for dev in customer_devices:
+    for dev in current_devices:
         did = int(dev.get("id"))
-        if did in existing_device_ids:
+        if did in existing_device_ids or did in excluded_device_ids:
             continue
         exec_void(
             """
@@ -1948,6 +2187,12 @@ class PreventivoClientesListView(APIView):
         where_sql = " WHERE " + " AND ".join(wh)
         rows = q(
             f"""
+            WITH holders AS ({_DEVICE_HOLDERS_SQL}),
+            device_counts AS (
+              SELECT customer_id, COUNT(*) AS total_equipos
+                FROM holders
+               GROUP BY customer_id
+            )
             SELECT
               c.id AS customer_id,
               COALESCE(c.razon_social,'') AS razon_social,
@@ -1979,11 +2224,7 @@ class PreventivoClientesListView(APIView):
                ORDER BY p.id DESC
                LIMIT 1
             ) p ON TRUE
-            LEFT JOIN LATERAL (
-              SELECT COUNT(*) AS total_equipos
-                FROM devices d
-               WHERE d.customer_id=c.id
-            ) dc ON TRUE
+            LEFT JOIN device_counts dc ON dc.customer_id = c.id
             LEFT JOIN LATERAL (
               SELECT
                 COUNT(*) AS total_revisiones,
@@ -2177,20 +2418,30 @@ class CustomerPreventivoRevisionesView(APIView):
               r.fecha_programada,
               r.fecha_realizada,
               r.realizada_por,
+              COALESCE(u.nombre,'') AS realizada_por_nombre,
               COALESCE(r.resumen,'') AS resumen,
               r.created_at,
               r.updated_at,
-              COALESCE(cnt.total_items,0) AS total_items
+              COALESCE(cnt.total_items,0) AS total_items,
+              COALESCE(cnt.items_ok,0) AS items_ok,
+              COALESCE(cnt.items_pendientes,0) AS items_pendientes,
+              COALESCE(cnt.items_no_controlados,0) AS items_no_controlados,
+              COALESCE(cnt.items_retirados,0) AS items_retirados
             FROM preventivo_revisiones r
+            LEFT JOIN users u ON u.id = r.realizada_por
             LEFT JOIN LATERAL (
-              SELECT COUNT(*) AS total_items
+              SELECT COUNT(*) AS total_items,
+                     COUNT(*) FILTER (WHERE i.estado_item = 'ok') AS items_ok,
+                     COUNT(*) FILTER (WHERE i.estado_item = 'pendiente') AS items_pendientes,
+                     COUNT(*) FILTER (WHERE i.estado_item = 'no_controlado') AS items_no_controlados,
+                     COUNT(*) FILTER (WHERE i.estado_item = 'retirado') AS items_retirados
               FROM preventivo_revision_items i
               WHERE i.revision_id = r.id
             ) cnt ON TRUE
             WHERE r.plan_id = %s
             ORDER BY
               CASE WHEN r.estado='borrador' THEN 0 ELSE 1 END,
-              COALESCE(r.fecha_programada, r.fecha_realizada, r.created_at::date) DESC,
+              COALESCE(r.fecha_realizada, r.fecha_programada, r.created_at::date) DESC,
               r.id DESC
             """,
             [plan.get("id")],
@@ -2252,21 +2503,11 @@ class CustomerPreventivoRevisionesView(APIView):
             ],
         )
 
-        last_closed = q(
-            """
-            SELECT id
-              FROM preventivo_revisiones
-             WHERE plan_id=%s
-               AND estado='cerrada'
-             ORDER BY COALESCE(fecha_realizada, fecha_programada, created_at::date) DESC, id DESC
-             LIMIT 1
-            """,
-            [plan.get("id")],
-            one=True,
-        )
+        last_closed = _latest_closed_revision(plan.get("id"))
         _seed_customer_revision_items(
             revision_id=revision_id,
             customer_id=customer_id,
+            plan_id=plan.get("id"),
             last_closed_revision_id=(last_closed.get("id") if last_closed else None),
         )
         rev = _fetch_revision(revision_id)
@@ -2289,7 +2530,58 @@ class PreventivoRevisionDetailView(APIView):
         rev = _fetch_revision(revision_id)
         if not rev:
             return Response({"detail": "Revisión inexistente"}, status=404)
-        return Response({"revision": _serialize_revision(rev), "items": _fetch_revision_items(revision_id)})
+        return Response(_revision_detail_payload(rev))
+
+    @transaction.atomic
+    def patch(self, request, revision_id: int):
+        require_roles(request, _REVISION_ROLES)
+        _set_audit_user(request)
+        rev = _fetch_revision(revision_id)
+        if not rev:
+            return Response({"detail": "Revisión inexistente"}, status=404)
+        if not _revision_editable(rev):
+            return Response({"detail": _REVISION_NOT_EDITABLE}, status=409)
+
+        d = request.data or {}
+        cerrada = rev.get("estado") == "cerrada"
+        fecha_anterior = rev.get("fecha_realizada")
+        fecha = fecha_anterior
+        if "fecha_realizada" in d:
+            # En una revisión en curso es la fecha de la visita y puede quedar vacía; una
+            # cerrada siempre tiene que tenerla (chk_preventivo_revisiones_cerrada_fecha).
+            fecha = _parse_date(d.get("fecha_realizada"), "fecha_realizada", required=cerrada)
+        resumen = (rev.get("resumen") or "").strip() or None
+        if "resumen" in d:
+            resumen = (d.get("resumen") or "").strip() or None
+
+        uid = _uid(request)
+        latest_before = _latest_closed_revision(rev.get("plan_id")) if cerrada else None
+        exec_void(
+            """
+            UPDATE preventivo_revisiones
+               SET fecha_realizada=%s,
+                   resumen=%s,
+                   updated_by=%s
+             WHERE id=%s
+            """,
+            [fecha, resumen, uid, revision_id],
+        )
+        # El vencimiento del plan sale de la última revisión cerrada: si la corregida era la
+        # última, o pasa a serlo con la fecha nueva, se recalcula desde la que quedó última.
+        # No se pisa una "última revisión" cargada a mano en el plan que sea más reciente y que
+        # no venga de esta revisión.
+        if cerrada and fecha != fecha_anterior:
+            latest = _latest_closed_revision(rev.get("plan_id"))
+            involucrada = latest and int(revision_id) in (latest.get("id"), (latest_before or {}).get("id"))
+            plan_ultima = rev.get("ultima_revision_fecha")
+            if involucrada and (
+                plan_ultima is None
+                or plan_ultima == fecha_anterior
+                or latest.get("fecha_realizada") >= plan_ultima
+            ):
+                _set_plan_last_revision(rev, latest.get("fecha_realizada"), uid)
+
+        return Response({"ok": True, **_revision_detail_payload(_fetch_revision(revision_id))})
 
 
 class PreventivoRevisionItemsView(APIView):
@@ -2302,13 +2594,36 @@ class PreventivoRevisionItemsView(APIView):
         rev = _fetch_revision(revision_id)
         if not rev:
             return Response({"detail": "Revisión inexistente"}, status=404)
-        if rev.get("estado") != "borrador":
-            return Response({"detail": "Solo se pueden editar items en borrador"}, status=409)
+        if not _revision_editable(rev):
+            return Response({"detail": _REVISION_NOT_EDITABLE}, status=409)
 
         d = request.data or {}
         device_id = d.get("device_id")
         if device_id not in (None, ""):
             device_id = _parse_int(device_id, "device_id", required=True, min_value=1)
+            if q(
+                "SELECT 1 FROM preventivo_revision_items WHERE revision_id=%s AND device_id=%s LIMIT 1",
+                [revision_id, device_id],
+                one=True,
+            ):
+                return Response({"detail": "Ese equipo ya está en esta revisión."}, status=409)
+            if rev.get("scope_type") == "customer":
+                dev_check = q(
+                    """
+                    SELECT d.id,
+                           COALESCE(d.alquilado, false) AS alquilado,
+                           COALESCE(d.mg_estado, 'activo') AS mg_estado
+                      FROM devices d
+                     WHERE d.id = %s
+                    """,
+                    [device_id],
+                    one=True,
+                )
+                if not dev_check or not dev_check.get("alquilado") or dev_check.get("mg_estado") == "inactivo_venta":
+                    return Response(
+                        {"detail": "En las revisiones de instituciones solo se pueden agregar equipos propios alquilados allí, no equipos que son propiedad del cliente."},
+                        status=400,
+                    )
         else:
             device_id = None
         normalized = _normalize_item_payload(d, device_id=device_id)
@@ -2339,27 +2654,7 @@ class PreventivoRevisionItemsView(APIView):
                 normalized.get("arrastrar_proxima"),
             ],
         )
-        item = q(
-            """
-            SELECT
-              id, revision_id, orden, device_id,
-              COALESCE(equipo_snapshot,'') AS equipo_snapshot,
-              COALESCE(serie_snapshot,'') AS serie_snapshot,
-              COALESCE(interno_snapshot,'') AS interno_snapshot,
-              estado_item::text AS estado_item,
-              COALESCE(motivo_no_control,'') AS motivo_no_control,
-              COALESCE(ubicacion_detalle,'') AS ubicacion_detalle,
-              COALESCE(accesorios_cambiados,false) AS accesorios_cambiados,
-              COALESCE(accesorios_detalle,'') AS accesorios_detalle,
-              COALESCE(notas,'') AS notas,
-              COALESCE(arrastrar_proxima,true) AS arrastrar_proxima,
-              created_at, updated_at
-            FROM preventivo_revision_items
-            WHERE id=%s
-            """,
-            [item_id],
-            one=True,
-        )
+        item = _fetch_revision_item(item_id)
         return Response({"ok": True, "item": item}, status=201)
 
 
@@ -2387,9 +2682,11 @@ class PreventivoRevisionItemDetailView(APIView):
               COALESCE(i.accesorios_detalle,'') AS accesorios_detalle,
               COALESCE(i.notas,'') AS notas,
               COALESCE(i.arrastrar_proxima,true) AS arrastrar_proxima,
-              r.estado::text AS revision_estado
+              r.estado::text AS revision_estado,
+              p.scope_type::text AS scope_type
             FROM preventivo_revision_items i
             JOIN preventivo_revisiones r ON r.id = i.revision_id
+            JOIN preventivo_planes p ON p.id = r.plan_id
             WHERE i.revision_id=%s AND i.id=%s
             """,
             [revision_id, item_id],
@@ -2397,8 +2694,8 @@ class PreventivoRevisionItemDetailView(APIView):
         )
         if not row:
             return Response({"detail": "Item inexistente"}, status=404)
-        if row.get("revision_estado") != "borrador":
-            return Response({"detail": "Solo se pueden editar items en borrador"}, status=409)
+        if not _revision_editable({"estado": row.get("revision_estado"), "scope_type": row.get("scope_type")}):
+            return Response({"detail": _REVISION_NOT_EDITABLE}, status=409)
 
         d = request.data or {}
         merged = dict(row)
@@ -2480,27 +2777,7 @@ class PreventivoRevisionItemDetailView(APIView):
                 item_id,
             ],
         )
-        item = q(
-            """
-            SELECT
-              id, revision_id, orden, device_id,
-              COALESCE(equipo_snapshot,'') AS equipo_snapshot,
-              COALESCE(serie_snapshot,'') AS serie_snapshot,
-              COALESCE(interno_snapshot,'') AS interno_snapshot,
-              estado_item::text AS estado_item,
-              COALESCE(motivo_no_control,'') AS motivo_no_control,
-              COALESCE(ubicacion_detalle,'') AS ubicacion_detalle,
-              COALESCE(accesorios_cambiados,false) AS accesorios_cambiados,
-              COALESCE(accesorios_detalle,'') AS accesorios_detalle,
-              COALESCE(notas,'') AS notas,
-              COALESCE(arrastrar_proxima,true) AS arrastrar_proxima,
-              created_at, updated_at
-            FROM preventivo_revision_items
-            WHERE id=%s
-            """,
-            [item_id],
-            one=True,
-        )
+        item = _fetch_revision_item(item_id)
         return Response({"ok": True, "item": item})
 
 
@@ -2515,7 +2792,7 @@ class PreventivoRevisionCerrarView(APIView):
         if not rev:
             return Response({"detail": "Revisión inexistente"}, status=404)
         if rev.get("estado") != "borrador":
-            return Response({"detail": "La revisión no esta en borrador"}, status=409)
+            return Response({"detail": "La revisión ya está cerrada."}, status=409)
 
         d = request.data or {}
         fecha_realizada = _parse_date(d.get("fecha_realizada"), "fecha_realizada") or dt.date.today()
@@ -2533,22 +2810,12 @@ class PreventivoRevisionCerrarView(APIView):
             """,
             [fecha_realizada, uid, resumen, uid, revision_id],
         )
-
-        proxima = _add_period(
-            fecha_realizada,
-            int(rev.get("periodicidad_valor") or 0),
-            rev.get("periodicidad_unidad"),
-        )
-        exec_void(
-            """
-            UPDATE preventivo_planes
-               SET ultima_revision_fecha=%s,
-                   proxima_revision_fecha=%s,
-                   updated_by=%s
-             WHERE id=%s
-            """,
-            [fecha_realizada, proxima, uid, rev.get("plan_id")],
-        )
+        # Cargar tarde una visita más vieja que la última cerrada (o que la "última revisión"
+        # cargada a mano al crear el plan) no tiene que hacer retroceder el vencimiento.
+        latest = _latest_closed_revision(rev.get("plan_id"))
+        plan_ultima = rev.get("ultima_revision_fecha")
+        if (not latest or latest.get("id") == int(revision_id)) and (plan_ultima is None or fecha_realizada >= plan_ultima):
+            _set_plan_last_revision(rev, fecha_realizada, uid)
 
         out_rev = _fetch_revision(revision_id)
         return Response(

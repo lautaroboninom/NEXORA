@@ -181,10 +181,7 @@ class Command(BaseCommand):
                         """
                         INSERT INTO repuestos_subrubros (codigo, nombre, activo, updated_at)
                         VALUES (%s,%s,TRUE,NOW())
-                        ON CONFLICT (codigo) DO UPDATE SET
-                          nombre=EXCLUDED.nombre,
-                          activo=TRUE,
-                          updated_at=NOW()
+                        ON CONFLICT (codigo) DO NOTHING
                         """,
                         [codigo, nombre],
                     )

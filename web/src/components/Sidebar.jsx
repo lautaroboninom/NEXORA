@@ -87,7 +87,6 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
   if (!user) return null;
 
   const techLike = canActAsTech(user);
-  const canHome = can(user, PERMISSION_CODES.PAGE_HOME_SEARCH);
   const canGeneralCliente = canAny(user, [
     PERMISSION_CODES.PAGE_GENERAL_CLIENTE,
     PERMISSION_CODES.PAGE_INGRESOS_HISTORY,
@@ -102,6 +101,7 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
   const canUsers = can(user, PERMISSION_CODES.PAGE_USERS);
   const canCatalogs = can(user, PERMISSION_CODES.PAGE_CATALOGS);
   const canSpareParts = can(user, PERMISSION_CODES.PAGE_SPARE_PARTS);
+  const canProduction = can(user, PERMISSION_CODES.PAGE_PRODUCTION);
   const canWarranty = can(user, PERMISSION_CODES.PAGE_WARRANTY);
   const canBejerman = can(user, PERMISSION_CODES.PAGE_BEJERMAN_SYNC);
   const canBejermanPurchases = can(user, PERMISSION_CODES.PAGE_BEJERMAN_PURCHASE_ENTRIES);
@@ -126,7 +126,7 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
   const showDeliveryOrdersInAdministracion = canDeliveryOrders && !showDeliveryOrdersInRecepcion;
   const showServicioTecnico = canWorkQueues || canBudgetQueues || canLogistics || canLiberados;
   const showAdministracion =
-    canGeneralCliente || canHistory || canDevices || showDeliveryOrdersInAdministracion || canHome;
+    canGeneralCliente || canHistory || canDevices || showDeliveryOrdersInAdministracion;
   const showCobranzas = canBilling;
   const showSistema =
     canMetrics ||
@@ -134,6 +134,7 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
     canCustomerCatalog ||
     canCatalogs ||
     canSpareParts ||
+    canProduction ||
     canWarranty ||
     canBejerman ||
     canManageTestProtocols;
@@ -302,16 +303,7 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
                         Equipos
                       </LinkItem>
                     )}
-                    {canHome && (
-                      <>
-                        <LinkItem to="/buscar-ns" {...linkProps}>
-                          Buscar NS
-                        </LinkItem>
-                        <LinkItem to="/buscar-accesorio" {...linkProps}>
-                          Buscar accesorio
-                        </LinkItem>
-                      </>
-                    )}
+                    {/* Buscar N/S y accesorio no van acá: están en el inicio. */}
                   </Section>
                 )}
 
@@ -364,6 +356,11 @@ export default function Sidebar({ mobileOpen = false, onClose }) {
                     {canSpareParts && (
                       <LinkItem to="/catalogo/repuestos" {...linkProps}>
                         Repuestos
+                      </LinkItem>
+                    )}
+                    {canProduction && (
+                      <LinkItem to="/produccion/ordenes" {...linkProps}>
+                        Producción
                       </LinkItem>
                     )}
                     {canWarranty && (

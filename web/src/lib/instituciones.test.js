@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { matchesInstitution, institutionRows, institutionPeriod, institutionPlanPayload, changedRevisionItems, saveRevisionDraft } from "./instituciones.js";
+import {
+  matchesInstitution, institutionRows, institutionPeriod, institutionPlanPayload, changedRevisionItems, saveRevisionDraft,
+  addInstitutionPeriod, institutionDueText, nextRevisionPreview, revisionProgress, revisionHeaderPayload,
+  matchesRevisionItem,
+} from "./instituciones.js";
 
 const customer = { customer_id: 1, razon_social: "Clínica ALCLA", alias_interno: "Rehabilitación", cod_empresa: "ALC01", cuit: "30-12345678-9" };
 const item = { id: 1, equipo_snapshot: "Respirador", estado_item: "pendiente", arrastrar_proxima: true };
@@ -71,6 +75,71 @@ test("un fallo parcial conserva las confirmaciones y permite reintentar solo lo 
   const retry = [];
   await saveRevisionDraft({ items, originalItems: [confirmed[0], originals[1]], saveItem: async (id) => { retry.push(id); return { item: items[1] }; }, onSaved: () => {} });
   assert.deepEqual(retry, [2]);
+});
+
+test("calcula la próxima revisión igual que la API, sin pasarse de fin de mes", () => {
+  assert.equal(addInstitutionPeriod("2026-05-01", 6, "meses"), "2026-11-01");
+  assert.equal(addInstitutionPeriod("2026-08-31", 6, "meses"), "2027-02-28");
+  assert.equal(addInstitutionPeriod("2027-11-30", 3, "meses"), "2028-02-29");
+  assert.equal(addInstitutionPeriod("2028-02-29", 1, "anios"), "2029-02-28");
+  assert.equal(addInstitutionPeriod("2026-12-20", 15, "dias"), "2027-01-04");
+  for (const [value, count, unit] of [["", 6, "meses"], ["2026-05-01", 0, "meses"], ["2026-05-01", 1.5, "meses"], ["2026-05-01", 6, "semanas"]]) {
+    assert.equal(addInstitutionPeriod(value, count, unit), "", `${value} ${count} ${unit}`);
+  }
+});
+
+test("explica el vencimiento en días, en singular y en plural", () => {
+  assert.equal(institutionDueText(-12), "Venció hace 12 días");
+  assert.equal(institutionDueText(-1), "Venció ayer");
+  assert.equal(institutionDueText(0), "Vence hoy");
+  assert.equal(institutionDueText(1), "Vence mañana");
+  assert.equal(institutionDueText(43), "Vence en 43 días");
+  assert.equal(institutionDueText(null), "");
+});
+
+test("una visita más vieja que la última registrada no mueve la próxima revisión", () => {
+  const plan = { periodicidad_valor: 6, periodicidad_unidad: "meses", ultima_revision_fecha: "2026-10-15", proxima_revision_fecha: "2027-04-15" };
+  assert.deepEqual(nextRevisionPreview(plan, "2026-11-02"), { date: "2027-05-02", moves: true });
+  assert.deepEqual(nextRevisionPreview(plan, "2026-10-15"), { date: "2027-04-15", moves: true });
+  assert.deepEqual(nextRevisionPreview(plan, "2026-09-01"), { date: "2027-04-15", moves: false });
+  assert.deepEqual(nextRevisionPreview({ ...plan, ultima_revision_fecha: null }, "2026-09-01"), { date: "2027-03-01", moves: true });
+});
+
+test("cuenta el avance de la revisión por resultado", () => {
+  const progress = revisionProgress([{ estado_item: "ok" }, { estado_item: "pendiente" }, { estado_item: "retirado" }, { estado_item: "no_controlado" }, { estado_item: "ok" }]);
+  assert.deepEqual(progress, { total: 5, done: 4, counts: { pendiente: 1, ok: 2, no_controlado: 1, retirado: 1 } });
+});
+
+test("la corrección de la cabecera sólo manda lo que cambió", () => {
+  const original = { fecha_realizada: "2026-10-15", resumen: "Todo bien" };
+  assert.deepEqual(revisionHeaderPayload({ fecha_realizada: "2026-10-15", resumen: " Todo bien " }, original), {});
+  assert.deepEqual(revisionHeaderPayload({ fecha_realizada: "2026-10-16", resumen: "Todo bien" }, original), { fecha_realizada: "2026-10-16" });
+  assert.deepEqual(revisionHeaderPayload({ fecha_realizada: "2026-10-15", resumen: "" }, original), { resumen: "" });
+});
+
+test("encuentra el equipo de la revisión por nombre, N/S, interno o ubicación", () => {
+  const monitor = { equipo_snapshot: "Monitor multiparamétrico | Meditech | G3G", serie_snapshot: "G3GL70095", interno_snapshot: "MG 3012", ubicacion_detalle: "Guardia" };
+  for (const query of ["", "3012", "mg 3012", "g3gl70095", "multiparametrico meditech", "GUARDIA"]) assert.equal(matchesRevisionItem(monitor, query), true, query);
+  assert.equal(matchesRevisionItem(monitor, "3013"), false);
+  assert.equal(matchesRevisionItem({ equipo_snapshot: "Lámpara" }, "lampara"), true);
+});
+
+test("guarda de a varios a la vez y, si uno falla, no arranca los que faltan", async () => {
+  const originals = Array.from({ length: 10 }, (_, index) => ({ ...item, id: index + 1 }));
+  const items = originals.map((row) => ({ ...row, estado_item: "ok" }));
+  let running = 0;
+  let peak = 0;
+  const saved = [];
+  await saveRevisionDraft({ items, originalItems: originals, onSaved: (row) => saved.push(row.id),
+    saveItem: async (id) => { running++; peak = Math.max(peak, running); await new Promise((resolve) => setTimeout(resolve, 5)); running--; return { item: { id } }; },
+  });
+  assert.equal(peak, 4);
+  assert.deepEqual(saved.sort((a, b) => a - b), originals.map((row) => row.id));
+  const attempts = [];
+  await assert.rejects(saveRevisionDraft({ items, originalItems: originals, onSaved: () => {},
+    saveItem: async (id) => { attempts.push(id); if (id === 1) throw new Error("Sin conexión"); await new Promise((resolve) => setTimeout(resolve, 5)); },
+  }), /Sin conexión/);
+  assert.deepEqual(attempts, [1, 2, 3, 4]);
 });
 
 test("valida todos los motivos antes de empezar a guardar", async () => {

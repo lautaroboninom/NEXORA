@@ -213,6 +213,17 @@ class ClientesBejermanAPITest(TestCase):
                 """
             )
             cur.execute("ALTER TABLE preventivo_planes ADD COLUMN IF NOT EXISTS customer_id INTEGER")
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS route_locations (
+                    id {auto_inc},
+                    name TEXT NOT NULL DEFAULT '',
+                    customer_id BIGINT NULL
+                )
+                """
+            )
+            cur.execute("ALTER TABLE route_locations ADD COLUMN IF NOT EXISTS customer_id BIGINT")
+            cur.execute("ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cliente_original_id INTEGER")
         call_command("apply_customer_bejerman_schema", verbosity=0)
         call_command("apply_customer_alias_schema", verbosity=0)
 
@@ -223,6 +234,8 @@ class ClientesBejermanAPITest(TestCase):
                 "delivery_orders",
                 "device_mg_events",
                 "preventivo_planes",
+                "route_locations",
+                "customer_bejerman_absorbed_codes",
                 "ingresos",
                 "devices",
                 "customers",
@@ -1053,7 +1066,11 @@ class ClientesBejermanAPITest(TestCase):
             delivery_order = cur.fetchone()
             cur.execute("SELECT COUNT(*) FROM preventivo_planes WHERE customer_id=%s", [target_id])
             target_plans = cur.fetchone()[0]
+            cur.execute("SELECT cod_empresa, customer_id FROM customer_bejerman_absorbed_codes")
+            absorbed = cur.fetchall()
 
+        # El destino se quedó con el código de Bejerman: el suyo viejo queda absorbido.
+        self.assertEqual(absorbed, [("OLD", target_id)])
         self.assertEqual(target[0], "BEJ")
         self.assertEqual(target[1], "CLIENTE BEJERMAN S.A.")
         self.assertEqual(target[2], "30700000001")
@@ -1105,3 +1122,147 @@ class ClientesBejermanAPITest(TestCase):
             cur.execute("SELECT COUNT(*) FROM customers WHERE id IN (%s, %s)", [target_id, source_id])
             remaining = cur.fetchone()[0]
         self.assertEqual(remaining, 2)
+
+    def _insert_alcla_pair(self):
+        # Caso real de producción: Bejerman tiene dos fichas de ALCLA, `ALCLA` con CUIT y
+        # `ALC` sin CUIT, y la sincronización creaba `ALC` cada vez que se lo unificaba.
+        target_id = self._insert_merge_customer(
+            cod_empresa="ALCLA",
+            razon_social="ALCLA S.A.C.I.F.I.A.",
+            cuit="30519511351",
+            synced=True,
+            bejerman_cod_empresa="ALCLA",
+            bejerman_company_key="SEPID",
+        )
+        source_id = self._insert_merge_customer(
+            cod_empresa="ALC",
+            razon_social="ALCLA",
+            synced=True,
+            bejerman_cod_empresa="ALC",
+            bejerman_company_key="SEPID",
+        )
+        return target_id, source_id
+
+    @patch("service.customer_bejerman_sync.BejermanSDKClient")
+    def test_unificar_mueve_todas_las_referencias_y_la_sync_no_recrea_el_codigo_absorbido(self, client_cls):
+        client_cls.side_effect = _fake_bejerman_factory(
+            records=[
+                {
+                    "Cliente_Codigo": "ALCLA",
+                    "Cliente_RazonSocial": "ALCLA S.A.C.I.F.I.A.",
+                    "Cliente_NroDocumento": "30519511351",
+                },
+                {"Cliente_Codigo": "ALC", "Cliente_RazonSocial": "ALCLA", "Cliente_NroDocumento": " "},
+            ]
+        )
+        target_id, source_id = self._insert_alcla_pair()
+        with connection.cursor() as cur:
+            cur.execute("INSERT INTO devices (customer_id) VALUES (%s) RETURNING id", [source_id])
+            device_id = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO delivery_orders (id, order_number, customer_id, customer_name) VALUES (%s, %s, %s, %s)",
+                ["do-alc", "OE-ALC", source_id, "ALCLA"],
+            )
+            cur.execute(
+                "INSERT INTO preventivo_planes (scope_type, customer_id) VALUES (%s, %s)",
+                ["customer", source_id],
+            )
+            cur.execute("INSERT INTO route_locations (name, customer_id) VALUES (%s, %s)", ["ALCLA", source_id])
+            cur.execute(
+                "INSERT INTO ingresos (device_id, cliente_original_id, motivo) VALUES (%s, %s, 'reparación')",
+                [device_id, source_id],
+            )
+
+        response = self.client.post(
+            "/api/catalogos/clientes/merge/",
+            {"source_id": source_id, "target_id": target_id},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["absorbed_codes"], ["ALC"])
+        with connection.cursor() as cur:
+            for table, column in (
+                ("devices", "customer_id"),
+                ("delivery_orders", "customer_id"),
+                ("preventivo_planes", "customer_id"),
+                ("route_locations", "customer_id"),
+                ("ingresos", "cliente_original_id"),
+            ):
+                cur.execute(f"SELECT COUNT(*) FROM {table} WHERE {column}=%s", [target_id])
+                self.assertEqual(cur.fetchone()[0], 1, f"{table}.{column} no pasó al cliente conservado")
+
+        response = self.client.post("/api/catalogos/clientes/sincronizar-bejerman/", {})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["created"], 0)
+        self.assertEqual(response.data["absorbed"], 1)
+        with connection.cursor() as cur:
+            cur.execute("SELECT id, cod_empresa, razon_social FROM customers ORDER BY id")
+            rows = cur.fetchall()
+        self.assertEqual(rows, [(target_id, "ALCLA", "ALCLA S.A.C.I.F.I.A.")])
+
+    def test_venta_de_bejerman_con_codigo_absorbido_resuelve_al_cliente_conservado(self):
+        from service.bejerman_sales import resolve_customer_for_sale
+
+        target_id, source_id = self._insert_alcla_pair()
+        response = self.client.post(
+            "/api/catalogos/clientes/merge/",
+            {"source_id": source_id, "target_id": target_id},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+
+        result = resolve_customer_for_sale(
+            {"customerCode": "ALC", "customerName": "ALCLA", "customerCuit": "", "companyKey": "SEPID"}
+        )
+
+        self.assertEqual(result["status"], "matched")
+        self.assertEqual(result["reason"], "absorbed_code")
+        self.assertEqual(result["local_customer"]["id"], target_id)
+        self.assertEqual(result["local_customer"]["cod_empresa"], "ALCLA")
+        with connection.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM customers")
+            self.assertEqual(cur.fetchone()[0], 1)
+
+    def test_unificar_clientes_que_ya_absorbieron_codigos_los_conserva(self):
+        target_id, source_id = self._insert_alcla_pair()
+        response = self.client.post(
+            "/api/catalogos/clientes/merge/",
+            {"source_id": source_id, "target_id": target_id},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        final_id = self._insert_merge_customer(cod_empresa="ALCLA2", razon_social="ALCLA NUEVO")
+
+        response = self.client.post(
+            "/api/catalogos/clientes/merge/",
+            {"source_id": target_id, "target_id": final_id},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        with connection.cursor() as cur:
+            cur.execute("SELECT cod_empresa, customer_id FROM customer_bejerman_absorbed_codes ORDER BY cod_empresa")
+            absorbed = cur.fetchall()
+        self.assertEqual(absorbed, [("ALC", final_id), ("ALCLA", final_id)])
+
+    def test_unificar_frena_si_los_dos_tienen_plan_de_preventivos_activo(self):
+        target_id, source_id = self._insert_alcla_pair()
+        with connection.cursor() as cur:
+            cur.execute(
+                "INSERT INTO preventivo_planes (scope_type, customer_id) VALUES (%s, %s), (%s, %s)",
+                ["customer", source_id, "customer", target_id],
+            )
+
+        response = self.client.post(
+            "/api/catalogos/clientes/merge/",
+            {"source_id": source_id, "target_id": target_id},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("plan de preventivos activo", response.data["detail"])
+        with connection.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM customers")
+            self.assertEqual(cur.fetchone()[0], 2)

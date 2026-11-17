@@ -111,7 +111,6 @@ def _durable_attachment_reference(
                   FROM bejerman_ingreso_remitos
                  WHERE UPPER(TRIM(COALESCE(remito_number, ''))) = UPPER(TRIM(%s))
                    AND (%s = '' OR UPPER(TRIM(COALESCE(company_key, ''))) = %s)
-                   AND COALESCE(document_mode, 'emit') <> 'register'
                  ORDER BY COALESCE(generated_at, updated_at, created_at) DESC, id DESC
                  LIMIT 1
                 """,
@@ -134,12 +133,10 @@ def _send_email_with_fallback(
     subject: str,
     body: str,
     recipients: list[str],
-    attachment: tuple[bytes, str, str],
+    attachment: tuple[bytes, str, str] | None,
 ) -> bool:
     if not recipients:
         return False
-
-    pdf_bytes, content_type, filename = attachment
 
     def _send(connection_obj=None) -> bool:
         message = EmailMessage(
@@ -149,7 +146,9 @@ def _send_email_with_fallback(
             recipients,
             connection=connection_obj,
         )
-        message.attach(filename or "remito-bejerman.pdf", pdf_bytes, content_type or "application/pdf")
+        if attachment:
+            pdf_bytes, content_type, filename = attachment
+            message.attach(filename or "remito-bejerman.pdf", pdf_bytes, content_type or "application/pdf")
         sent = message.send(fail_silently=False)
         return bool(sent and sent > 0)
 
@@ -222,9 +221,10 @@ def notify_bejerman_remito_pdf_issued(
     pdf_loader: PdfLoader | None = None,
     attachment_kind: str = "",
     attachment_reference: str = "",
+    attachment_optional: bool = False,
 ) -> dict[str, Any]:
     remito = _clean(remito_number)
-    if not remito or (pdf_loader is None and not attachment_kind):
+    if not remito or (pdf_loader is None and not attachment_kind and not attachment_optional):
         return {"emails": 0, "recipients": []}
 
     notification_key = remito_pdf_notification_key(document_type, remito)
@@ -258,6 +258,9 @@ def notify_bejerman_remito_pdf_issued(
         )
 
     if resolved_attachment_kind:
+        context_payload: dict[str, Any] = {"actor_user_id": actor_user_id}
+        if attachment_optional:
+            context_payload["optional"] = True
         queued = queue_notification_email(
             notification_key=notification_key,
             dedupe_key=f"{notification_key}:{_clean(company_key).upper() or '-'}:{remito.upper()}",
@@ -266,7 +269,7 @@ def notify_bejerman_remito_pdf_issued(
             body=body,
             attachment_kind=resolved_attachment_kind,
             attachment_reference=resolved_attachment_reference,
-            attachment_context={"actor_user_id": actor_user_id},
+            attachment_context=context_payload,
         )
         accepted = int(queued["queued"] + queued["reactivated"])
         logger.info(
@@ -285,11 +288,15 @@ def notify_bejerman_remito_pdf_issued(
         }
 
     def _send_notice() -> None:
-        try:
-            attachment = _normalize_pdf_attachment(pdf_loader())
-        except Exception:
-            logger.exception("remito_pdf_email_pdf_load_failed", extra={"remito_number": remito})
-            return
+        attachment: tuple[bytes, str, str] | None = None
+        if pdf_loader is not None:
+            try:
+                attachment = _normalize_pdf_attachment(pdf_loader())
+            except Exception:
+                if not attachment_optional:
+                    logger.exception("remito_pdf_email_pdf_load_failed", extra={"remito_number": remito})
+                    return
+                logger.warning("remito_pdf_email_optional_pdf_skipped", extra={"remito_number": remito}, exc_info=True)
         ok = _send_email_with_fallback(subject, body, recipients, attachment)
         logger.info(
             "remito_pdf_email sent=%s remito=%s recipients=%s backend=%s",

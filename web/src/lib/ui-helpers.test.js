@@ -70,8 +70,23 @@ test("si el MG histórico es el único identificador, se muestra igual", () => {
   assert.equal(deviceIdentifierPartsOf(sinSerie, "-").primary, "MG 4988");
 });
 
-test("la propiedad sigue avisando que el equipo fue un MG", () => {
-  assert.equal(propiedadEquipoLabelOf(MG_HISTORICO), "Cliente (MG histórico)");
+test("un número alternativo de relleno no se muestra como identificador", () => {
+  // Las ventas de MG con el número alternativo cargado como "-" mostraban un chip
+  // con el guion debajo del N/S en «General por cliente».
+  assert.deepEqual(valores({ ...MG_HISTORICO, mg_venta_numero_alternativo: "-" }), ["MZJ5S121621"]);
+  assert.deepEqual(valores({ ...MG_HISTORICO, mg_venta_numero_alternativo: " — " }), ["MZJ5S121621"]);
+  assert.deepEqual(
+    valores({ ...MG_HISTORICO, mg_venta_numero_alternativo: "NOV-123" }),
+    ["MZJ5S121621", "NOV-123"]
+  );
+  const soloRelleno = { numero_serie: "----------", numero_interno: "", mg_estado: "activo" };
+  assert.deepEqual(valores(soloRelleno), []);
+  assert.equal(deviceIdentifierPartsOf(soloRelleno, "-").primary, "-");
+});
+
+test("un MG vendido tiene la misma propiedad que un equipo del cliente", () => {
+  assert.equal(propiedadEquipoLabelOf(MG_HISTORICO), "Cliente");
+  assert.equal(propiedadEquipoLabelOf({ ...MG_HISTORICO, es_propietario_mg: true }), "Cliente");
   assert.equal(propiedadEquipoLabelOf(MG_PROPIO), "MG BIO");
 });
 
@@ -117,6 +132,24 @@ test("un cliente real sigue mandando aunque el equipo tenga dueño cargado", () 
   // En los listados no se anota el dueño de un cliente real: sería ruido fila por fila.
   assert.equal(ingresoCustomerBaseName(row), "");
   assert.equal(deviceCustomerSubtitle(row), "Dueño: Juan Pérez");
+});
+
+test("la OS muestra el cliente con el que entró el equipo", () => {
+  // Tomado en parte de pago: hoy es de MG BIO, pero la OS es de PAN AS.
+  const tomado = { razon_social: "MGBIO", cliente_original_nombre: "PAN AS S.R.L." };
+  assert.equal(ingresoCustomerName(tomado), "PAN AS S.R.L.");
+  assert.equal(ingresoCustomerBaseName(tomado), "");
+  assert.equal(deviceCustomerSubtitle(tomado), "");
+  // Vendido después a NOVAMED: la OS sigue siendo de quien lo trajo.
+  const vendido = { razon_social: "NOVAMED S.A.", cliente_original_nombre: "PAN AS S.R.L." };
+  assert.equal(ingresoCustomerName(vendido), "PAN AS S.R.L.");
+  // Un cliente empresa no tiene "propietario": lo cargado en el equipo no lo reemplaza.
+  assert.equal(ingresoCustomerName({ ...tomado, propietario_nombre: "Juan Pérez" }), "PAN AS S.R.L.");
+  // Si entró como particular, manda el propietario.
+  assert.equal(
+    ingresoCustomerName({ razon_social: "MGBIO", cliente_original_nombre: "Particular", propietario_nombre: "Juan Pérez" }),
+    "Juan Pérez"
+  );
 });
 
 test("sin dueño cargado el particular se sigue viendo como antes", () => {

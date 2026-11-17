@@ -64,6 +64,43 @@ class Command(BaseCommand):
                     if "bejerman_raw" not in existing:
                         cur.execute("ALTER TABLE customers ADD COLUMN bejerman_raw TEXT NOT NULL DEFAULT '{}'")
 
+                # Códigos de Bejerman de clientes que se unificaron en otro. Bejerman puede
+                # tener dos fichas del mismo cliente (p. ej. `ALC` y `ALCLA`): al unificar,
+                # el código del cliente borrado queda acá apuntando al que se conservó, y la
+                # sincronización lo reconoce en vez de volver a crear el duplicado.
+                id_sql = (
+                    "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
+                    if connection.vendor == "postgresql"
+                    else "INTEGER PRIMARY KEY AUTOINCREMENT"
+                )
+                ts_sql = "TIMESTAMPTZ" if connection.vendor == "postgresql" else "TIMESTAMP"
+                cur.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS customer_bejerman_absorbed_codes (
+                      id                  {id_sql},
+                      customer_id         INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+                      company_key         TEXT NOT NULL DEFAULT '',
+                      cod_empresa         TEXT NOT NULL,
+                      source_customer_id  INTEGER NULL,
+                      source_razon_social TEXT NULL,
+                      created_by          INTEGER NULL,
+                      created_at          {ts_sql} NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_customer_bejerman_absorbed_codes
+                      ON customer_bejerman_absorbed_codes(company_key, cod_empresa)
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS ix_customer_bejerman_absorbed_codes_customer
+                      ON customer_bejerman_absorbed_codes(customer_id)
+                    """
+                )
+
                 required_columns = {*TEXT_COLUMNS, "bejerman_synced_at", "bejerman_raw"}
                 existing_after = {
                     column.name
@@ -72,5 +109,7 @@ class Command(BaseCommand):
                 missing = sorted(required_columns - existing_after)
                 if missing:
                     raise RuntimeError("No se aplicaron columnas en customers: " + ", ".join(missing))
+                if "customer_bejerman_absorbed_codes" not in connection.introspection.table_names(cur):
+                    raise RuntimeError("No se creó la tabla customer_bejerman_absorbed_codes")
 
         self.stdout.write("APLICADO OK: esquema de clientes Bejerman")

@@ -129,6 +129,293 @@ from service.bejerman_sdk import (
 )
 
 
+class ManualDeliveryCommercialMetadataTests(SimpleTestCase):
+    def test_emision_de_venta_rechaza_administracion_como_vendedor(self):
+        order = {"id": "do-sale", "deliveryType": "sale", "sellerCode": "ADM"}
+        with (
+            patch(
+                "service.bejerman_delivery._validate_remito_orders",
+                return_value={"deliveryType": "sale", "companyKey": "SEPID"},
+            ),
+            patch("service.bejerman_delivery._profile_for_order"),
+            patch(
+                "service.bejerman_delivery._align_service_release_items_with_stock_article",
+                return_value=[order],
+            ),
+            self.assertRaises(DeliveryOrderError) as raised,
+        ):
+            bejerman_delivery._prepare_delivery_remito_batch([order], None, {})
+
+        self.assertEqual(raised.exception.code, "DELIVERY_REMITO_COMMERCIAL_SELLER_REQUIRED")
+
+    def test_emision_de_venta_acepta_el_comercial_elegido_en_el_modal(self):
+        order = {"id": "do-sale", "deliveryType": "sale", "sellerCode": "ADM"}
+        with (
+            patch(
+                "service.bejerman_delivery._validate_remito_orders",
+                return_value={"deliveryType": "sale", "companyKey": "SEPID"},
+            ),
+            patch("service.bejerman_delivery._profile_for_order", return_value=Mock()),
+            patch(
+                "service.bejerman_delivery._align_service_release_items_with_stock_article",
+                return_value=[order],
+            ),
+            patch("service.bejerman_delivery._assert_rental_orders_ready_for_remito"),
+        ):
+            _, _, seller_code, _ = bejerman_delivery._prepare_delivery_remito_batch(
+                [order], None, {"sellerCode": "tom"}
+            )
+
+        self.assertEqual(seller_code, "TOM")
+
+    def test_carga_manual_conserva_fecha_y_comercial_en_cada_documento(self):
+        entries = bejerman_delivery._manual_remito_entries(
+            {
+                "sellerCode": "tom",
+                "remitos": [
+                    {"remitoNumber": "RT R 00001-00024109", "issueDate": "2026-10-20"},
+                    {"remitoNumber": "RT R 00001-00024110", "issueDate": "2026-10-21"},
+                ],
+            }
+        )
+
+        self.assertEqual([entry["issueDate"] for entry in entries], ["2026-10-20", "2026-10-21"])
+        self.assertEqual([entry["sellerCode"] for entry in entries], ["TOM", "TOM"])
+
+    def test_fecha_manual_rechaza_formato_y_dias_inexistentes(self):
+        for value in ("20/10/2026", "2026-02-30", "2026-13-01", "2026-10-20T12:00:00"):
+            with self.subTest(value=value), self.assertRaises(DeliveryOrderError) as raised:
+                bejerman_delivery._manual_remito_issue_date(value)
+            self.assertEqual(raised.exception.code, "MANUAL_REMITO_ISSUE_DATE_INVALID")
+
+    def test_registro_manual_exige_fecha_real_y_comercial_para_ventas(self):
+        order = {"deliveryType": "sale", "sellerCode": "ADM"}
+        for document, error_code in (
+            ({"sellerCode": "TOM"}, "MANUAL_REMITO_ISSUE_DATE_REQUIRED"),
+            ({"issueDate": "2026-10-20"}, "MANUAL_REMITO_COMMERCIAL_SELLER_REQUIRED"),
+        ):
+            with self.subTest(document=document), self.assertRaises(DeliveryOrderError) as raised:
+                bejerman_delivery._manual_delivery_registration_fields(order, None, document)
+            self.assertEqual(raised.exception.code, error_code)
+
+    def test_alquiler_manual_conserva_vendedor_administracion(self):
+        self.assertEqual(
+            bejerman_delivery._manual_delivery_registration_fields(
+                {"deliveryType": "rental", "sellerCode": "ADM"},
+                None,
+                {"issueDate": "2026-10-20", "sellerCode": "TOM"},
+            ),
+            ("2026-10-20", "ADM"),
+        )
+
+    def test_remito_manual_envia_fecha_original_y_comercial_al_sdk(self):
+        order = {
+            "id": "do-manual-metadata",
+            "orderNumber": "OE-00735",
+            "deliveryType": "sale",
+            "companyKey": "SEPID",
+            "status": "pendiente_armado",
+            "bejermanCustomerCode": "CPAP",
+            "customerName": "Cliente de prueba",
+            "sellerCode": "ADM",
+            "items": [
+                {
+                    "id": "doi-manual-metadata",
+                    "articleCode": "1202037",
+                    "articleName": "Máscara buconasal",
+                    "articleRequiresPartida": False,
+                    "quantity": 2,
+                    "unitPrice": 5000,
+                }
+            ],
+        }
+        document = {
+            **bejerman_delivery.normalize_delivery_order_manual_remito_number(order, "RT R 00001-00024109"),
+            "issueDate": "2026-10-20",
+            "sellerCode": "TOM",
+        }
+        client = Mock()
+        client.ingresar_comprobante_ventas_json.return_value = {
+            "Resultado": "OK",
+            "DatosJSON": json.dumps(
+                {
+                    "Comprobante_Tipo": "RT",
+                    "Comprobante_Letra": "R",
+                    "Comprobante_PtoVenta": "00001",
+                    "Comprobante_Numero": "00024109",
+                }
+            ),
+        }
+        with (
+            patch("service.bejerman_delivery.BejermanSDKClient", return_value=client),
+            patch("service.bejerman_delivery._resolve_or_build_delivery_customer_fields", return_value={}),
+            patch("service.bejerman_delivery._delivery_article_sales_vat_map", return_value={}),
+            patch("service.bejerman_delivery._delivery_article_descriptions", return_value={}),
+            patch("service.bejerman_delivery._insert_manual_delivery_remito_group", return_value="brg-manual") as insert,
+            patch("service.bejerman_delivery.create_event"),
+            patch("service.bejerman_delivery._notify_manual_delivery_remito_pdf_email"),
+        ):
+            result = bejerman_delivery._register_manual_delivery_order_stock_movement(order, None, document)
+
+        comprobante = client.ingresar_comprobante_ventas_json.call_args.args[0]
+        self.assertEqual(bejerman_delivery.normalize_date(comprobante["Comprobante_FechaEmision"]), "2026-10-20")
+        self.assertEqual(comprobante["Vendedor_Codigo"], "TOM")
+        self.assertEqual(comprobante["Comprobante_PtoVenta"], "00001")
+        summary = insert.call_args.kwargs["response_summary"]
+        self.assertEqual(summary["issueDate"], "2026-10-20")
+        self.assertEqual(summary["sellerCode"], "TOM")
+        self.assertEqual(summary["bridgeRequest"]["issueDate"], "2026-10-20")
+        self.assertEqual(summary["comprobante"], comprobante)
+        self.assertEqual(result["issueDate"], "2026-10-20")
+        self.assertEqual(result["sellerCode"], "TOM")
+
+    def test_listado_local_usa_fecha_original_guardada_en_vez_de_fecha_de_carga(self):
+        self.assertEqual(
+            bejerman_delivery._local_remito_issue_date(
+                {
+                    "generated_at": "2026-11-03T10:00:00-03:00",
+                    "response_summary": {"issueDate": "2026-10-20"},
+                },
+                {},
+            ),
+            "2026-10-20",
+        )
+
+    def test_conjunto_manual_valida_todas_las_fechas_antes_de_emitir(self):
+        order = {"id": "do-manual-metadata", "status": "pendiente_armado", "deliveryType": "sale"}
+        with (
+            patch("service.bejerman_delivery.get_delivery_order", return_value=order),
+            patch("service.bejerman_delivery._manual_registered_virtual_orders", return_value=[order, order]),
+            patch("service.bejerman_delivery.register_delivery_order_manual_remito") as register,
+            self.assertRaises(DeliveryOrderError) as raised,
+        ):
+            bejerman_delivery.register_delivery_order_remitos(
+                order["id"],
+                None,
+                {
+                    "sellerCode": "TOM",
+                    "remitos": [
+                        {"remitoNumber": "RT R 00001-00024109", "issueDate": "2026-10-20"},
+                        {"remitoNumber": "RT R 00001-00024110"},
+                    ],
+                },
+            )
+        self.assertEqual(raised.exception.code, "MANUAL_REMITO_ISSUE_DATE_REQUIRED")
+        register.assert_not_called()
+
+    def test_registro_por_conjunto_entrega_fecha_y_comercial_al_emisor(self):
+        order = {"id": "do-manual-metadata", "status": "pendiente_armado", "deliveryType": "sale"}
+        with (
+            patch("service.bejerman_delivery.get_delivery_order", return_value=order),
+            patch("service.bejerman_delivery.sync_delivery_order_remito_projection"),
+            patch(
+                "service.bejerman_delivery.register_delivery_order_manual_remito",
+                return_value={"groupId": "brg-manual"},
+            ) as register,
+        ):
+            bejerman_delivery.register_delivery_order_remitos(
+                order["id"],
+                None,
+                {
+                    "sellerCode": "TOM",
+                    "remitos": [{"remitoNumber": "RT R 00001-00024109", "issueDate": "2026-10-20"}],
+                },
+            )
+        document = register.call_args.kwargs["document"]
+        self.assertEqual(document["issueDate"], "2026-10-20")
+        self.assertEqual(document["sellerCode"], "TOM")
+
+    def test_reintento_rechaza_cambiar_fecha_o_comercial_de_remito_completado(self):
+        previous = {"issueDate": "2026-10-20", "sellerCode": "TOM"}
+        for document, error_code in (
+            (
+                {"issueDate": "2026-10-21", "sellerCode": "TOM"},
+                "DELIVERY_REMITO_ISSUE_DATE_RETRY_MISMATCH",
+            ),
+            (
+                {"issueDate": "2026-10-20", "sellerCode": "EZE"},
+                "DELIVERY_REMITO_SELLER_RETRY_MISMATCH",
+            ),
+        ):
+            with self.subTest(document=document), self.assertRaises(DeliveryOrderError) as raised:
+                bejerman_delivery._assert_manual_remito_retry_metadata(document, previous)
+            self.assertEqual(raised.exception.code, error_code)
+
+    def test_reintento_no_emite_resto_con_comercial_distinto_del_completado(self):
+        order = {
+            "id": "do-manual-metadata",
+            "status": "pendiente_armado",
+            "deliveryType": "sale",
+            "sellerCode": "EZE",
+            "remitos": [
+                {
+                    "remitoNumber": "RT R 00001-00024109",
+                    "documentMode": "register",
+                    "status": "generated",
+                    "sellerCode": "TOM",
+                    "issueDate": "2026-10-20",
+                }
+            ],
+        }
+        with (
+            patch("service.bejerman_delivery.get_delivery_order", return_value=order),
+            patch("service.bejerman_delivery._manual_registered_virtual_orders", return_value=[order, order]),
+            patch("service.bejerman_delivery.register_delivery_order_manual_remito") as register,
+            self.assertRaises(DeliveryOrderError) as raised,
+        ):
+            bejerman_delivery.register_delivery_order_remitos(
+                order["id"],
+                None,
+                {
+                    "remitos": [
+                        {"remitoNumber": "RT R 00001-00024109"},
+                        {"remitoNumber": "RT R 00001-00024110", "issueDate": "2026-10-21"},
+                    ]
+                },
+            )
+        self.assertEqual(raised.exception.code, "DELIVERY_REMITO_SELLER_RETRY_MISMATCH")
+        register.assert_not_called()
+
+    def test_reintento_acepta_completado_legado_sin_fecha_y_no_lo_reemite(self):
+        order = {
+            "id": "do-manual-metadata",
+            "status": "pendiente_armado",
+            "deliveryType": "sale",
+            "remitos": [
+                {
+                    "remitoNumber": "RT R 00001-00024109",
+                    "documentMode": "register",
+                    "status": "generated",
+                    "sellerCode": "ADM",
+                    "sequence": 1,
+                    "expectedCount": 2,
+                }
+            ],
+        }
+        with (
+            patch("service.bejerman_delivery.get_delivery_order", return_value=order),
+            patch("service.bejerman_delivery._manual_registered_virtual_orders", return_value=[order, order]),
+            patch("service.bejerman_delivery.sync_delivery_order_remito_projection"),
+            patch(
+                "service.bejerman_delivery.register_delivery_order_manual_remito",
+                return_value={"groupId": "brg-new-manual"},
+            ) as register,
+        ):
+            bejerman_delivery.register_delivery_order_remitos(
+                order["id"],
+                None,
+                {
+                    "sellerCode": "TOM",
+                    "remitos": [
+                        {"remitoNumber": "RT R 00001-00024109"},
+                        {"remitoNumber": "RT R 00001-00024110", "issueDate": "2026-10-21"},
+                    ],
+                },
+            )
+        register.assert_called_once()
+        self.assertEqual(register.call_args.args[2], "RT R 00001-00024110")
+
+
 class BejermanDocumentHelpersTests(SimpleTestCase):
     def test_registered_no_pdf_message_is_shared_across_remito_flows(self):
         detail = registered_remito_no_pdf_detail("RSS R 00004-00004715")
@@ -227,7 +514,14 @@ class BejermanDocumentHelpersTests(SimpleTestCase):
         self.assertIn("_SegTotV", sql)
         self.assertIn("UPDATE d", sql)
         self.assertIn("sdv_PrecioUn = lm.unit_price", sql)
-        self.assertIn("sdv_ImpTot = lm.line_net", sql)
+        self.assertIn(
+            "sdv_ImpTot = ROUND(lm.line_net, 2) + CASE WHEN lm.sit_iva IN ('5', '6') "
+            "THEN ROUND(ROUND(lm.line_net, 2) * lm.vat_rate / 100.0, 2) ELSE 0 END",
+            sql,
+        )
+        self.assertIn("sdvbda_Cod = CASE WHEN lm.discount_percent > 0 THEN N'D' ELSE NULL END", sql)
+        self.assertIn("sdv_TasaBon = -lm.discount_percent", sql)
+        self.assertIn("sdv_ImpBon = -ROUND(lm.quantity * lm.unit_price * lm.discount_percent / 100.0, 2)", sql)
         self.assertIn("DELETE tv", sql)
         self.assertIn("INSERT INTO SegTotV", sql)
         self.assertIn("line_matches <> 1", sql)
@@ -2182,7 +2476,7 @@ class BejermanDeliveryBillingTests(SimpleTestCase):
         sales_calls = [call for call in client.calls if call[0] == "list_comprobantes_ventas"]
         self.assertEqual(sales_calls[0][1][0]["Valor"], "RD")
 
-    def test_remitos_general_consulta_tipos_soportados_y_filtra_busqueda(self):
+    def test_remitos_general_busca_numero_en_una_sola_consulta_y_descarta_otros(self):
         client = FakeSDKClient(
             sales_records=[
                 {
@@ -2214,8 +2508,11 @@ class BejermanDeliveryBillingTests(SimpleTestCase):
             )
 
         sales_calls = [call for call in client.calls if call[0] == "list_comprobantes_ventas"]
-        self.assertEqual(len(sales_calls), 8)
-        self.assertFalse(any(item["Campo"] == "Cliente_Codigo" for item in sales_calls[0][1]))
+        self.assertEqual(len(sales_calls), 1)
+        campos = {item["Campo"]: item["Valor"] for item in sales_calls[0][1]}
+        self.assertNotIn("Cliente_Codigo", campos)
+        self.assertNotIn("Comprobante_Tipo", campos)
+        self.assertEqual(campos["Comprobante_Numero"], "00000002")
         self.assertEqual(result["scope"], "company")
         self.assertEqual(result["companyKey"], "SEPID")
         self.assertEqual(result["pagination"]["total"], 1)
@@ -6065,6 +6362,10 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
         self.assertEqual(article_lines[0]["Item_CantidadUM2"], 0)
         self.assertEqual(article_lines[0]["Item_Deposito"], "VAL")
         self.assertEqual(article_lines[0]["Item_Partida"], "24G0424FAX")
+        # Sin descuento el renglón no lleva bonificación: ni código ni tasa.
+        self.assertIsNone(article_lines[0]["Item_CodigoDescPorLinea"])
+        self.assertEqual(article_lines[0]["Item_TasaDescPorItem"], 0)
+        self.assertEqual(article_lines[0]["Item_ImporteDescPorLinea"], 0)
 
     def test_delivery_comprobante_envia_descuento_por_item(self):
         built = build_delivery_remito_comprobante(
@@ -6106,8 +6407,11 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
         self.assertEqual(comprobante["Comprobante_TipoCambio"], "")
         self.assertEqual(comprobante["Comprobante_CotizacionCambio"], 0)
         self.assertEqual([item["Item_PrecioUnitario"] for item in article_lines], [100, 100])
-        self.assertEqual([item["Item_TasaDescPorItem"] for item in article_lines], [10, 10])
-        self.assertEqual([item["Item_ImporteDescPorLinea"] for item in article_lines], [10, 10])
+        # Como lo carga Bejerman: código «D» y en negativo. Sin código y en positivo, la
+        # factura armada desde el remito suma el porcentaje (RT 00004-00005662).
+        self.assertEqual([item["Item_CodigoDescPorLinea"] for item in article_lines], ["D", "D"])
+        self.assertEqual([item["Item_TasaDescPorItem"] for item in article_lines], [-10, -10])
+        self.assertEqual([item["Item_ImporteDescPorLinea"] for item in article_lines], [-10, -10])
         self.assertEqual([item["Item_Importe"] for item in article_lines], [90, 90])
         self.assertEqual([item["Item_ImporteTotal"] for item in article_lines], [90, 90])
         self.assertEqual(items[article_indexes[0] + 1]["Item_Tipo"], "L")
@@ -6164,8 +6468,9 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
         self.assertEqual(comprobante["Comprobante_TipoCambio"], "")
         self.assertEqual(comprobante["Comprobante_CotizacionCambio"], 0)
         self.assertEqual([item["Item_PrecioUnitario"] for item in article_lines], [100, 100])
-        self.assertEqual([item["Item_TasaDescPorItem"] for item in article_lines], [10, 10])
-        self.assertEqual([item["Item_ImporteDescPorLinea"] for item in article_lines], [10, 10])
+        self.assertEqual([item["Item_CodigoDescPorLinea"] for item in article_lines], ["D", "D"])
+        self.assertEqual([item["Item_TasaDescPorItem"] for item in article_lines], [-10, -10])
+        self.assertEqual([item["Item_ImporteDescPorLinea"] for item in article_lines], [-10, -10])
         self.assertEqual([item["Item_ImporteTotal"] for item in article_lines], [90, 90])
         self.assertEqual(
             items[article_indexes[0] + 1]["Item_DescripArticulo"],

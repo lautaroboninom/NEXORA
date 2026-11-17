@@ -5,7 +5,7 @@ from unittest.mock import patch
 import fitz
 from django.test import SimpleTestCase
 
-from service.pdf import _customer_display_name, os_version_title, quote_document_filename, quote_pdf_filename, render_quote_pdf
+from service.pdf import _customer_display_name, _own_device_mg_code, os_version_title, quote_document_filename, quote_pdf_filename, render_quote_pdf
 
 
 class PdfTitleFormatTest(SimpleTestCase):
@@ -55,6 +55,40 @@ class PdfTitleFormatTest(SimpleTestCase):
             "Juan Pérez",
         )
 
+    def test_own_device_mg_code_only_for_active_mg(self):
+        self.assertEqual(_own_device_mg_code({"numero_interno": "MG 1234", "mg_estado": "activo"}), "MG 1234")
+        self.assertEqual(_own_device_mg_code({"numero_interno": "mg42"}), "MG 0042")
+        self.assertEqual(_own_device_mg_code({"numero_interno": "", "numero_serie": "MG 0871"}), "MG 0871")
+        self.assertEqual(_own_device_mg_code({"numero_interno": "MG 1234", "mg_estado": "inactivo_venta"}), "")
+        self.assertEqual(_own_device_mg_code({"numero_interno": "", "numero_serie": "N5158116"}), "")
+        self.assertEqual(_own_device_mg_code(None), "")
+
+    @patch("service.pdf.LOGO_PATH", "")
+    @patch("service.pdf._logo_path_for_company", return_value="")
+    @patch("service.pdf._get_empresa_facturar", return_value="")
+    @patch("service.pdf._q", return_value=[])
+    @patch("service.pdf._get_data")
+    def test_own_device_quote_adds_mg_to_filename_only(
+        self,
+        get_data_mock,
+        _q_mock,
+        _empresa_mock,
+        _logo_mock,
+    ):
+        head, items = self._sied_quote_data()
+        head.update({"cliente": "ETICA", "cliente_razon_social": "ETICA", "cliente_alias_interno": "",
+                     "numero_interno": "MG 1234", "mg_estado": "activo"})
+        get_data_mock.return_value = (head, items)
+
+        filename, pdf = render_quote_pdf(29397)
+
+        self.assertEqual(filename, "OS 29397-1 ETICA - MG 1234.pdf")
+        self.assertEqual(quote_document_filename(pdf, "otro.pdf"), "OS 29397-1 ETICA - MG 1234.pdf")
+        with fitz.open(stream=pdf, filetype="pdf") as doc:
+            text = "\n".join(page.get_text() for page in doc)
+        self.assertNotIn("OS 29397-1 ETICA - MG 1234", text)
+        self.assertIn("OS 29397-1 ETICA", text)
+
     @patch("service.pdf.LOGO_PATH", "")
     @patch("service.pdf._logo_path_for_company", return_value="")
     @patch("service.pdf._get_empresa_facturar", return_value="")
@@ -67,7 +101,20 @@ class PdfTitleFormatTest(SimpleTestCase):
         _empresa_mock,
         _logo_mock,
     ):
-        get_data_mock.return_value = (
+        get_data_mock.return_value = self._sied_quote_data()
+
+        filename, pdf = render_quote_pdf(29397)
+
+        self.assertEqual(filename, "OS 29397-1 SIED.pdf")
+        with fitz.open(stream=pdf, filetype="pdf") as doc:
+            text = "\n".join(page.get_text() for page in doc)
+        self.assertIn("OS 29397-1 SIED", text)
+        self.assertIn("Señor(es): SIED", text)
+        self.assertNotIn("Señor(es): SIED SERVICIO INTEGRAL DOMICILIARIO SRL", text)
+
+    @staticmethod
+    def _sied_quote_data():
+        return (
             {
                 "ingreso_id": 29397,
                 "quote_version_num": 1,
@@ -107,12 +154,3 @@ class PdfTitleFormatTest(SimpleTestCase):
             },
             [],
         )
-
-        filename, pdf = render_quote_pdf(29397)
-
-        self.assertEqual(filename, "OS 29397-1 SIED.pdf")
-        with fitz.open(stream=pdf, filetype="pdf") as doc:
-            text = "\n".join(page.get_text() for page in doc)
-        self.assertIn("OS 29397-1 SIED", text)
-        self.assertIn("Señor(es): SIED", text)
-        self.assertNotIn("Señor(es): SIED SERVICIO INTEGRAL DOMICILIARIO SRL", text)

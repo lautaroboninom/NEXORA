@@ -249,7 +249,6 @@ export const isDemoReturn = (row) => {
 
 export const propiedadEquipoLabelOf = (row) => {
   if (!row) return "-";
-  if (hasMgCode(row) && isMgInactiveBySale(row)) return "Cliente (MG histórico)";
   if (isMgOwned(row)) return "MG BIO";
   // Un equipo que vuelve de una demo es nuestro, aunque el ingreso siga mostrando al
   // cliente que lo devolvió: por eso su stock vuelve a VAL y no al depósito del cliente.
@@ -273,7 +272,13 @@ export const deviceIdentifierPartsOf = (row, fallback = "-", { includeHistorical
       numeroAlternativo: "",
     };
   }
-  const str = (v) => (v == null ? "" : String(v).trim());
+  // Un valor sin letras ni números ("-", "----------") es un relleno que se cargó para
+  // no dejar el campo vacío, como el número alternativo de algunas ventas de MG: no
+  // identifica al equipo y en el listado aparecía como un chip con un guion.
+  const str = (v) => {
+    const text = v == null ? "" : String(v).trim();
+    return /[\p{L}\p{N}]/u.test(text) ? text : "";
+  };
   const sold = isMgInactiveBySale(row);
   const mgOwned = isMgOwned(row);
   const clientOwned = !mgOwned;
@@ -332,17 +337,22 @@ const isOwnerDisplayCustomer = (value) => {
   return normalized.includes("mg") && normalized.includes("bio");
 };
 
-// `razon_social` cubre el detalle de ingreso; las filas de equipo traen
-// last_customer_nombre / customer_nombre y algunos listados, `cliente`.
+// `cliente_original_nombre` es el cliente con el que entró el equipo: en una OS manda
+// aunque el equipo después haya pasado a MG BIO o se haya vendido. `razon_social` cubre
+// el detalle de ingreso; las filas de equipo traen last_customer_nombre / customer_nombre
+// y algunos listados, `cliente`.
 const deviceCustomerName = (row) =>
   String(
-    row?.last_customer_nombre ||
+    row?.cliente_original_nombre ||
+      row?.last_customer_nombre ||
       row?.customer_nombre ||
       row?.razon_social ||
       row?.cliente ||
       row?.cliente_nombre ||
       ""
   ).trim();
+
+const ownerNameOf = (row) => String(row?.propietario_nombre || "").trim();
 
 /**
  * Nombre a mostrar en la columna Cliente de los listados de ingresos.
@@ -352,7 +362,7 @@ const deviceCustomerName = (row) =>
  */
 export const ingresoCustomerName = (row) => {
   const customer = deviceCustomerName(row);
-  const owner = String(row?.propietario_nombre || "").trim();
+  const owner = ownerNameOf(row);
   if (owner && isOwnerDisplayCustomer(customer)) return owner;
   return customer;
 };
@@ -366,7 +376,7 @@ export const ingresoCustomerName = (row) => {
  */
 export const ingresoCustomerBaseName = (row) => {
   const customer = deviceCustomerName(row);
-  const owner = String(row?.propietario_nombre || "").trim();
+  const owner = ownerNameOf(row);
   return owner && isOwnerDisplayCustomer(customer) ? customer : "";
 };
 
@@ -375,7 +385,7 @@ export const deviceCustomerTitle = (row) =>
 
 export const deviceCustomerSubtitle = (row) => {
   const customer = deviceCustomerName(row);
-  const owner = String(row?.propietario_nombre || "").trim();
+  const owner = ownerNameOf(row);
   if (owner && customer && isOwnerDisplayCustomer(customer)) {
     return `Cliente base: ${customer}`;
   }

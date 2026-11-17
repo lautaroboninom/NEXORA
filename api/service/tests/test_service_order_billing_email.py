@@ -148,6 +148,37 @@ class ServiceOrderBillingEmailSummaryTests(SimpleTestCase):
         self.assertIn("no hay un presupuesto asociado con importes disponibles", body)
         self.assertIn("Revisar la OS antes de facturar", html_body)
 
+    @patch("service.service_order_billing._quote_items")
+    def test_presupuesto_no_aplica_no_factura_los_items_del_anulado(self, quote_items):
+        # Anular el presupuesto deja una copia con los mismos ítems; el cierre "no se
+        # repara" la pasa a 'no_aplica'. A Cobranzas le llegaba el total anulado.
+        quote_items.return_value = _billing_item()["presupuestoItems"]
+        item = service_order_billing._format_service_order_item(
+            {
+                "ingreso_id": 29900,
+                "estado": "liberado",
+                "resolucion": "no_reparado",
+                "presupuesto_quote_id": 120,
+                "presupuesto_version": 2,
+                "presupuesto_estado": "no_aplica",
+                "presupuesto_moneda": "ARS",
+                "presupuesto_neto": Decimal("100000.00"),
+                "presupuesto_iva_21": Decimal("21000.00"),
+                "presupuesto_total": Decimal("121000.00"),
+            },
+            include_budget_items=True,
+        )
+
+        amounts = service_order_billing._billing_amounts(item)
+        body = service_order_billing._mail_body(item)
+
+        quote_items.assert_not_called()
+        self.assertEqual(item["presupuestoItems"], [])
+        self.assertEqual(amounts["billingTotal"], Decimal("0.00"))
+        self.assertIn("TOTAL A FACTURAR: $ 0,00", body)
+        self.assertNotIn("121.000", body)
+        self.assertNotIn("DETALLE DEL PRESUPUESTO", body)
+
     @patch("service.service_order_billing.queue_notification_email")
     @patch("service.service_order_billing.notification_email_recipients_for_users")
     @patch("service.service_order_billing.emit_notification")

@@ -1,6 +1,7 @@
 import Row from "../../../components/Row";
 import StatusChip from "../../../components/StatusChip";
 import DerivadoBadge from "../../../components/DerivadoBadge.jsx";
+import VarianteInput from "../../../components/VarianteInput.jsx";
 import { useMemo, useState, useEffect, useCallback } from "react";
 import {
   formatDateOnly as formatDateOnlyHelper,
@@ -462,7 +463,8 @@ export default function PrincipalTab(props) {
     [data, canManageReleaseResolution],
   );
   // Qué equipo hay que entregar cuando la resolución es un cambio.
-  const swapEsperado = getDeviceSwapState(data || {}, { canSwap: true }).deliveredLabel;
+  // Sólo el cambio viejo, cargado en la OS, entrega el reemplazo con esta OS y verifica su serie.
+  const swapEsperado = getDeviceSwapState(data || {}, { canSwap: true }).serialToConfirm;
 
   // Derivados del catlogo (para filtros de equipo)
   const tiposDisponibles = useMemo(() => {
@@ -565,10 +567,19 @@ export default function PrincipalTab(props) {
   // patrimonio nuestro sin ser un MG, y tiene que verse igual de propia que uno.
   const propiedadClass = propiedadLabel === "MG BIO"
     ? "bg-emerald-100 text-emerald-800"
-    : mgHistorico
-      ? "bg-amber-100 text-amber-800"
     : "bg-gray-100 text-gray-700";
-  const mgHistoricoHelp = "Equipo vendido: este MG queda solo como trazabilidad y ya no indica stock propio.";
+  // El cliente de la OS es con el que entró el equipo, aunque después haya pasado a MG BIO
+  // (parte de pago, alta de MG) o se haya vendido: `razon_social` es el dueño de hoy.
+  const clienteOriginal =
+    data?.cliente_original_nombre &&
+    String(data?.cliente_original_id ?? "") !== String(data?.customer_id ?? "")
+      ? {
+          nombre: data.cliente_original_nombre,
+          codEmpresa: data.cliente_original_cod_empresa,
+          telefono: data.cliente_original_telefono,
+        }
+      : null;
+  const mgHistoricoHelp = "Equipo vendido: MG queda solo como trazabilidad";
   const isEntregadoOBaja = ["entregado", "baja"].includes(estadoLower) || isSaleTicketState(estadoLower);
   // Cierre por venta: el equipo salió con un RT emitido por comercial, no con la orden de
   // salida del taller. Por eso se puede registrar sin haber pasado por 'liberado'.
@@ -1102,6 +1113,11 @@ export default function PrincipalTab(props) {
                     <div className="text-xs text-amber-700 mt-1">Seleccione una razón social válida de la lista.</div>
                   )}
                 </>
+              ) : clienteOriginal ? (
+                <>
+                  {clienteOriginal.nombre}
+                  <div className="text-xs text-gray-500">Trajo el equipo; hoy figura a nombre de {data.razon_social}.</div>
+                </>
               ) : (
                 data.razon_social
               )}
@@ -1117,6 +1133,8 @@ export default function PrincipalTab(props) {
                     placeholder="Se completa solo"
                   />
                 </>
+              ) : clienteOriginal ? (
+                clienteOriginal.codEmpresa || "-"
               ) : (
                 data.cod_empresa || "-"
               )}
@@ -1128,6 +1146,8 @@ export default function PrincipalTab(props) {
                   value={formBasics?.telefono ?? ""}
                   onChange={(e) => setFormBasics((s) => ({ ...s, telefono: e.target.value }))}
                 />
+              ) : clienteOriginal ? (
+                clienteOriginal.telefono || "-"
               ) : (
                 data.telefono || "-"
               )}
@@ -1235,19 +1255,13 @@ export default function PrincipalTab(props) {
             </Row>
             <Row label="Variante">
               {editBasics ? (
-                <>
-                  <input
-                    list="variantesOptions"
-                    className="border rounded p-1 w-60"
-                    value={formBasics?.equipo_variante ?? ""}
-                    onChange={(e) => setFormBasics((f) => ({ ...(f || {}), equipo_variante: e.target.value }))}
-                  />
-                  <datalist id="variantesOptions">
-                    {(variantes || []).map((v, idx) => (
-                      <option key={idx} value={v} />
-                    ))}
-                  </datalist>
-                </>
+                <VarianteInput
+                  className="w-60"
+                  inputClassName="border rounded p-1"
+                  value={formBasics?.equipo_variante ?? ""}
+                  onChange={(value) => setFormBasics((f) => ({ ...(f || {}), equipo_variante: value }))}
+                  options={variantes}
+                />
               ) : (
                 data.equipo_variante || "-"
               )}

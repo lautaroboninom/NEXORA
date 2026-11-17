@@ -7,10 +7,9 @@ from django.db import transaction
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .helpers import _set_audit_user, exec_void, mg_estado_select_sql, q, require_roles
+from .helpers import _set_audit_user, exec_void, q, require_roles
 from ..release_gate import (
     ESTADOS_SALIDA_YA_EMITIDA,
-    ingreso_requiere_presupuesto,
     motivo_del_bloqueo,
     presupuesto_bloquea_salida,
 )
@@ -24,7 +23,7 @@ from ..bejerman_sync import (
 )
 from ..delivery_orders import ensure_service_release_order_for_ingreso
 from ..derivations import active_derivation_block_payload, get_active_derivation
-from ..pdf import render_remito_salida_pdf, render_remito_derivacion_pdf
+from ..pdf import combine_exit_order_pdfs, render_remito_salida_pdf, render_remito_derivacion_pdf
 from ..notifications import notify_ingreso_liberado
 from ..repair_ready_notifications import resolve_remito_pending_notifications
 from ..service_order_billing import notify_service_order_ready_to_bill
@@ -35,8 +34,7 @@ logger = logging.getLogger(__name__)
 _HEADER_EMITIDOS = "X-Nexora-Remitos-Emitidos"
 _HEADER_FALLIDOS = "X-Nexora-Remitos-Fallidos"
 
-# `ESTADOS_SALIDA_YA_EMITIDA`, `presupuesto_bloquea_salida` e `ingreso_requiere_presupuesto`
-# se importan de `service/release_gate.py`: es el mismo módulo que leen las colas, para que
+# El control se importa de `service/release_gate.py`, el mismo módulo que leen las colas, para que
 # lo que la lista muestra y lo que esta view acepta no puedan separarse.
 
 
@@ -104,22 +102,24 @@ class RemitoSalidaPdfView(APIView):
         require_roles(request, ["jefe", "admin", "recepcion","jefe_veedor"])
         _set_audit_user(request)
 
-        # El equipo entra en la consulta -y no sólo el ingreso- porque para saber si esta
-        # OS necesita presupuesto hay que saber de quién es el equipo: un MG del parque
-        # propio se repara sin presupuestarle nada a nadie.
+        # El bloqueo del ingreso serializa las liberaciones y el cierre del presupuesto.
         cur_row = q(
-            f"""
+            """
             SELECT i.resolucion,
                    i.estado,
                    COALESCE(i.presupuesto_estado::text, '') AS presupuesto_estado,
-                   COALESCE(i.garantia_fabrica, FALSE) AS garantia_fabrica,
-                   COALESCE(i.garantia_reparacion, FALSE) AS garantia_reparacion,
-                   COALESCE(i.motivo::text, '') AS motivo,
-                   COALESCE(d.numero_interno, '') AS numero_interno,
-                   {mg_estado_select_sql('d')}
+                   LOWER(COALESCE(to_jsonb(i)->>'cambio_destino_viejo', '')) AS cambio_destino_viejo,
+                   COALESCE((to_jsonb(i)->>'cambio_sin_entrega')::boolean, FALSE) AS cambio_sin_entrega,
+                   (SELECT o.order_number
+                      FROM delivery_order_received_devices r
+                      JOIN delivery_orders o ON o.id = r.order_id
+                     WHERE r.ingreso_id = i.id
+                       AND r.discarded_at IS NULL
+                       AND r.applied_at IS NULL
+                     ORDER BY r.created_at DESC
+                     LIMIT 1) AS cambio_orden_pendiente,
                    i.id AS ingreso_id
               FROM ingresos i
-              JOIN devices d ON d.id = i.device_id
              WHERE i.id=%s
                FOR UPDATE OF i
             """,
@@ -129,11 +129,14 @@ class RemitoSalidaPdfView(APIView):
         if not cur_row:
             return Response(status=404)
         estado_actual = (cur_row["estado"] or "").lower()
+        # Un equipo tomado en parte de pago ya es nuestro: su comprobante se imprime cuando
+        # haga falta, sin liberar ni entregar nada.
+        toma_aplicada = cur_row.get("cambio_destino_viejo") in ("mg", "venta", "desguace")
         reprint_requested = str(request.query_params.get("reprint") or "").strip().lower() in {"1", "true", "yes"}
         if reprint_requested:
             # `vendido_pendiente_entrega` va acá igual que en el resto del método (ver los
             # cortes de más abajo): la orden ya se emitió, así que reimprimirla es válido.
-            if estado_actual not in ESTADOS_SALIDA_YA_EMITIDA:
+            if estado_actual not in ESTADOS_SALIDA_YA_EMITIDA and not toma_aplicada:
                 return Response(
                     {"detail": "La orden de salida solo puede reimprimirse después de haber sido emitida."},
                     status=409,
@@ -147,13 +150,25 @@ class RemitoSalidaPdfView(APIView):
         if derivacion_activa:
             return Response(active_derivation_block_payload(derivacion_activa), status=409)
 
+        # Un equipo que el cliente deja en parte de pago no sale por su orden de salida: la OS
+        # se cierra con el RT de su orden de cambio, o cuando se define el destino de la parte
+        # de pago. Va antes del presupuesto porque es lo que hay que resolver primero.
+        from ..toma_equipos import mensaje_bloqueo_toma
+
+        bloqueo_toma = mensaje_bloqueo_toma(
+            orden_pendiente=cur_row.get("cambio_orden_pendiente"),
+            sin_entrega=cur_row.get("cambio_sin_entrega"),
+            destino=cur_row.get("cambio_destino_viejo"),
+        )
+        if bloqueo_toma:
+            return Response({"detail": bloqueo_toma, "code": "DEVICE_SWAP_PENDING"}, status=409)
+
         # Este es el único punto por el que pasan todas las liberaciones -el lote delega
         # en esta misma vista-, así que el corte del presupuesto sin aprobar va acá y no
         # en cada cola.
         if presupuesto_bloquea_salida(
             estado_actual,
             cur_row.get("presupuesto_estado"),
-            requiere_presupuesto=ingreso_requiere_presupuesto(cur_row),
         ):
             return Response(
                 {
@@ -378,7 +393,7 @@ class RemitosSalidaBulkPdfView(APIView):
                 status=409,
             )
 
-        merged_pdf = _merge_pdf_documents(documents)
+        merged_pdf = combine_exit_order_pdfs(documents)
         resp = HttpResponse(merged_pdf, content_type="application/pdf")
         resp["Content-Disposition"] = f'inline; filename="Remitos_salida_{len(emitidos)}_OS.pdf"'
         if skip_errors:

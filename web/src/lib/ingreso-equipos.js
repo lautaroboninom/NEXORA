@@ -9,6 +9,85 @@
  * Cuando no hay serie se usa el número interno (MG/NM/NV/CE), que es el otro identificador
  * con el que entran los equipos.
  */
+export const normalizeEquipmentIdentifier = (value) => String(value || "").replace(/[\s-]/g, "").toUpperCase();
+
+export const normalizeEquipmentType = (value) => String(value || "").trim().normalize("NFD")
+  .replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es-AR").replace(/\s+/g, " ");
+
+// La precarga puede programar el tipo antes de que sus efectos reciban el nuevo
+// estado. Conservar el objetivo también protege la segunda ejecución de StrictMode.
+export function equipmentTypeResetMode(currentType, prefilledType = null) {
+  if (prefilledType == null) return "reset";
+  return normalizeEquipmentType(currentType) === normalizeEquipmentType(prefilledType) ? "preserve" : "wait";
+}
+
+export function equipmentLookupMatches(request, current) {
+  if (!request?.code || request.source !== current?.source) return false;
+  const field = request.source === "interno" ? "numero_interno" : "numero_serie";
+  return normalizeEquipmentIdentifier(request.code) === normalizeEquipmentIdentifier(current.equipo?.[field]);
+}
+
+export function existingEquipmentContext(device, displayed = {}) {
+  const deviceId = Number(device?.device_id || device?.id || 0);
+  if (!deviceId) return {};
+  return {
+    device_id: deviceId,
+    device_context: {
+      device_id: deviceId,
+      marca_id: String(device.marca_id || ""),
+      modelo_id: String(device.model_id || device.modelo_id || ""),
+      tipo_equipo: String(device.tipo_equipo || "").trim(),
+      numero_serie: String(displayed.numero_serie ?? device.numero_serie ?? "").trim(),
+      numero_interno: String(displayed.numero_interno ?? device.numero_interno ?? "").trim(),
+    },
+  };
+}
+
+export function withoutExistingEquipment(equipment) {
+  const { device_id: _id, device_context: _context, ...rest } = equipment || {};
+  return rest;
+}
+
+export function withEquipmentIdentifier(equipment, field, value) {
+  const changed = normalizeEquipmentIdentifier(equipment?.[field]) !== normalizeEquipmentIdentifier(value);
+  return { ...(changed ? withoutExistingEquipment(equipment) : equipment), [field]: value };
+}
+
+export function equipmentTypeForIngreso(equipment, models = [], selectedType = "") {
+  const context = equipment?.device_context;
+  if (equipment?.device_id && Number(equipment.device_id) === Number(context?.device_id)
+      && String(equipment.modelo_id || "") === context.modelo_id
+      && String(equipment.marca_id || "") === context.marca_id
+      && normalizeEquipmentType(selectedType) === normalizeEquipmentType(context.tipo_equipo)) {
+    return context.tipo_equipo;
+  }
+  const model = models.find((row) => String(row.id) === String(equipment?.modelo_id));
+  return String(model?.tipo_equipo || selectedType || "").trim();
+}
+
+export function equipmentPayloadForIngreso(equipment, models = [], selectedType = "", anotherEquipment = false) {
+  return {
+    ...(equipment?.device_id && !anotherEquipment ? { device_id: Number(equipment.device_id) } : {}),
+    marca_id: Number(equipment?.marca_id),
+    modelo_id: Number(equipment?.modelo_id),
+    numero_serie: String(equipment?.numero_serie || "").trim(),
+    garantia: !!equipment?.garantia,
+    numero_interno: String(equipment?.numero_interno || "").trim(),
+    tipo_equipo: equipmentTypeForIngreso(equipment, models, selectedType),
+    ...(anotherEquipment ? { otro_equipo_mismo_ns: true } : {}),
+  };
+}
+
+export function equipmentTypeOptions(types = [], selected = "") {
+  const seen = new Set();
+  return [selected, ...types].map((value) => String(value || "").trim()).filter((value) => {
+    const key = normalizeEquipmentType(value);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export function equipmentIdentityKey(item) {
   return equipmentKeyOf({
     numero_serie: item?.payload?.equipo?.numero_serie,
@@ -25,9 +104,32 @@ export function equipmentIdentityKey(item) {
  * serie o el tipo en pantalla. Comparar por esta clave es lo que lo hace soltarse solo.
  */
 export function equipmentKeyOf({ numero_serie, numero_interno, tipo_equipo } = {}) {
-  const normalize = (value) => String(value || "").replace(/[\s-]/g, "").toUpperCase();
-  const identifier = normalize(numero_serie) || normalize(numero_interno);
-  return identifier ? `${identifier}|${String(tipo_equipo || "").trim().toLowerCase()}` : "";
+  const identifier = normalizeEquipmentIdentifier(numero_serie) || normalizeEquipmentIdentifier(numero_interno);
+  return identifier ? `${identifier}|${normalizeEquipmentType(tipo_equipo)}` : "";
+}
+
+/**
+ * El equipo del remito con la confirmación de "salió y volvió" que le corresponde.
+ *
+ * `confirmados` es clave de equipo (`equipmentKeyOf`) -> número de la OS vieja abierta que el
+ * operador confirmó. Si el equipo no está confirmado, se le saca cualquier confirmación que
+ * hubiera quedado: el backend la compara contra la OS que choca y la exige para crear la OS.
+ * No toca el payload original, que es el que queda guardado en la lista.
+ */
+export function withReingresoConfirmado(payload, confirmados) {
+  const equipo = payload?.equipo;
+  if (!equipo) return payload;
+  const key = equipmentKeyOf({
+    numero_serie: equipo.numero_serie,
+    numero_interno: equipo.numero_interno,
+    tipo_equipo: equipo.tipo_equipo,
+  });
+  const osId = key ? Number(confirmados?.[key]) || 0 : 0;
+  const { reingreso_os_abierta_confirmada: _previa, ...resto } = equipo;
+  return {
+    ...payload,
+    equipo: osId > 0 ? { ...resto, reingreso_os_abierta_confirmada: osId } : resto,
+  };
 }
 
 /**
@@ -40,7 +142,7 @@ export function equipmentKeyOf({ numero_serie, numero_interno, tipo_equipo } = {
 export function equipmentTipoKey(item) {
   const fromPayload = item?.payload?.equipo?.tipo_equipo;
   const fromEditor = item?.editor?.tipoSel;
-  return String(fromPayload || fromEditor || "").trim().toLowerCase();
+  return normalizeEquipmentType(fromPayload || fromEditor);
 }
 
 /**
@@ -51,9 +153,11 @@ export function equipmentTipoKey(item) {
  */
 export function findDuplicateEquipmentIndex(items, candidate) {
   const key = equipmentIdentityKey(candidate);
-  if (!key) return -1;
+  const deviceId = Number(candidate?.payload?.equipo?.device_id || 0);
+  if (!key && !deviceId) return -1;
   return (items || []).findIndex(
-    (item) => item?.id !== candidate?.id && equipmentIdentityKey(item) === key
+    (item) => item?.id !== candidate?.id && ((deviceId && Number(item?.payload?.equipo?.device_id) === deviceId)
+      || (!!key && equipmentIdentityKey(item) === key))
   );
 }
 
@@ -70,6 +174,7 @@ export function findStagedEquipmentIndex(items, device, { skipItemId = null } = 
     id: "__lookup__",
     payload: {
       equipo: {
+        device_id: device?.device_id || device?.id,
         numero_serie: device?.numero_serie || "",
         numero_interno: device?.numero_interno || "",
         tipo_equipo: device?.tipo_equipo || "",

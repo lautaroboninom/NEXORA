@@ -218,13 +218,14 @@ class RepuestosCostCurrencyAPITest(TestCase):
             {
                 "subrubro_codigo": "1517",
                 "nombre": "Filtro ARS",
-                "stock_on_hand": 1,
+                "stock_on_hand": 0,
                 "costo_moneda": "ARS",
                 "costo_valor": "123.45",
             },
             format="json",
         )
         self.assertEqual(resp.status_code, 201)
+        self.assertFalse(resp.data.get("bejerman_vinculado"))
         self.assertEqual(resp.data.get("costo_moneda"), "ARS")
         self.assertEqual(Decimal(str(resp.data.get("costo_valor"))), Decimal("123.45"))
         self.assertEqual(Decimal(str(resp.data.get("costo_ars"))), Decimal("123.45"))
@@ -246,7 +247,7 @@ class RepuestosCostCurrencyAPITest(TestCase):
             {
                 "subrubro_codigo": "1517",
                 "nombre": "Filtro con vencimiento",
-                "stock_on_hand": 1,
+                "stock_on_hand": 0,
                 "fecha_vencimiento": "2026-12-31",
             },
             format="json",

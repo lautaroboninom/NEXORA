@@ -22,7 +22,11 @@ from django.utils import timezone
 
 from .bejerman_companies import company_for_key, require_company
 from .bejerman_partida_grafias import stock_partida_sin_distinguir_mayusculas
-from .bejerman_documents import is_transient_pdf_lookup_message
+from .bejerman_documents import (
+    LINE_DISCOUNT_BONIFICATION_CODE,
+    bejerman_line_discount,
+    is_transient_pdf_lookup_message,
+)
 from .bejerman_remito_legends import (
     SERVICE_INGRESS_TITLE,
     SERVICE_RELEASE_RESOLUTION_LABELS,
@@ -39,6 +43,7 @@ from .bejerman_remito_legends import (
     service_release_legend,
     service_release_order_reference,
     service_release_resolution_label,
+    swap_received_legend_lines,
 )
 from .bejerman_pdf_remote import (
     is_remote_pdf_path,
@@ -1027,6 +1032,7 @@ def build_sales_filters(
     date_to: str | None = None,
     comprobante_type: str | None = None,
     operation_type: str | None = None,
+    extra_filters: Iterable[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     code = "" if customer_code is None else str(customer_code)
     filters = []
@@ -1042,6 +1048,7 @@ def build_sales_filters(
         filters.append(bejerman_filter("Comprobante_FechaEmision", "MAYOR O IGUAL", date_from))
     if date_to:
         filters.append(bejerman_filter("Comprobante_FechaEmision", "MENOR O IGUAL", date_to))
+    filters.extend(extra_filters)
     if not filters:
         raise ValueError("FILTROS_VENTAS_REQUERIDOS")
     return filters
@@ -1779,7 +1786,15 @@ def build_remitos_result(
     if operation_type:
         items = [item for item in items if as_string(item.get("operationCode")).upper() == operation_type]
     if search:
-        items = [item for item in items if search in normalize_search(flatten_text(item))]
+        from .bejerman_remitos_query import parse_remito_search, remito_matches_document_search
+
+        document_search = parse_remito_search(search)
+        if document_search:
+            items = [item for item in items if remito_matches_document_search(item, document_search)]
+        else:
+            terms = search.split()
+            searchable = ((item, normalize_search(flatten_text(item))) for item in items)
+            items = [item for item, text in searchable if all(term in text for term in terms)]
     sort_raw = query.get("sort")
     if as_string(sort_raw).lstrip("-") in {"fecha", "cliente", "codigo", "tipo", "operacion", "numero", "total"}:
         items = sort_document_items(
@@ -3470,7 +3485,9 @@ def build_delivery_remito_comprobante(
     customer_uses_gross_unit_price = as_string(customer_fields.get("Cliente_SitIVA")) in {"5", "6"}
     for order in orders:
         is_service_release = order.get("deliveryType") == "service_release"
-        is_sale = order.get("deliveryType") == "sale"
+        # El cambio de equipos es una venta: mismo encabezado, más el pie con lo recibido.
+        is_swap = order.get("deliveryType") == "swap"
+        is_sale = order.get("deliveryType") == "sale" or is_swap
         if not is_service_release:
             header_lines = (
                 [*delivery_order_general_legend_lines(order)]
@@ -3606,11 +3623,13 @@ def build_delivery_remito_comprobante(
                         "Item_CodigoConceptoNoGravado": None,
                         "Item_ImporteIVANoGravado": 0,
                         "Item_TipoIVA": vat["type"],
-                        "Item_CodigoDescPorLinea": None,
-                        "Item_ImporteDescPorLinea": _delivery_money_number(discount_amount),
+                        # El descuento viaja como lo carga Bejerman: código «D» y en negativo.
+                        # Sin código y en positivo, la factura hecha desde el remito lo suma.
+                        "Item_CodigoDescPorLinea": LINE_DISCOUNT_BONIFICATION_CODE if discount_percent > 0 else None,
+                        "Item_ImporteDescPorLinea": _delivery_money_number(bejerman_line_discount(discount_amount)),
                         "Item_Deposito": (line_deposit or profile["deposit"]) if article_code else None,
                         "Item_Partida": line_partida or " ",
-                        "Item_TasaDescPorItem": discount_percent,
+                        "Item_TasaDescPorItem": bejerman_line_discount(discount_percent),
                         "Item_Importe": _delivery_money_number(imported_amount),
                         "Item_FechaEntrega": issue_date,
                         "Item_Kit": None,
@@ -3639,6 +3658,19 @@ def build_delivery_remito_comprobante(
                             )
                         ],
                     )
+        if is_swap:
+            # Los equipos que el cliente deja en parte de pago van como leyenda al pie: si
+            # fueran renglones de artículo, Bejerman los descontaría del stock como si salieran.
+            sort_order = append_remito_legend_lines(
+                items,
+                tipo=profile["type"],
+                letter=config["letter"],
+                point=profile["pointOfSale"],
+                issue_date=issue_date,
+                customer_code=request.get("customerCode"),
+                sort_order=sort_order,
+                lines=swap_received_legend_lines(order),
+            )
     notes = "\n".join(part for part in (as_string(request.get("notes")), f"NEXORA {request.get('groupId')}", f"Órdenes {', '.join(as_string(order.get('orderNumber')) for order in orders)}") if part)
     comprobante = {
             "Comprobante_Tipo": profile["type"],

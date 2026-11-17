@@ -1,0 +1,2087 @@
+{
+    "productos":  [
+                      {
+                          "id":  "1101003",
+                          "nombre":  "MoviVac A-550",
+                          "requiere_variantes":  true,
+                          "versiones":  [
+                                            {
+                                                "id":  "100301",
+                                                "nombre":  "1409040 - MINI COMPRESOR 12 V CONTROLS COMPANY",
+                                                "activa":  false
+                                            },
+                                            {
+                                                "id":  "100302",
+                                                "nombre":  "1409059 - Compresor Mod. WA70DCB12V (chino)",
+                                                "activa":  true
+                                            }
+                                        ]
+                      },
+                      {
+                          "id":  "1416018",
+                          "nombre":  "Placa MoviVac A-550",
+                          "requiere_variantes":  false,
+                          "versiones":  [
+                                            {
+                                                "id":  "1601801",
+                                                "nombre":  "Placa original",
+                                                "activa":  true
+                                            }
+                                        ]
+                      },
+                      {
+                          "id":  "1101005",
+                          "nombre":  "MoviVac A-220",
+                          "requiere_variantes":  true,
+                          "versiones":  [
+                                            {
+                                                "id":  "100501",
+                                                "nombre":  "1409059 - Compresor Mod. WA70DCB12V (chino)",
+                                                "activa":  true
+                                            }
+                                        ]
+                      }
+                  ],
+    "bom":  [
+                {
+                    "fila_excel":  3,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1413024",
+                    "nombre":  "Pata_goma_larga",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  4,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411030",
+                    "nombre":  "SOPORTE PLASTICO DE FRASCO RECOLECTOR",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  5,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411029",
+                    "nombre":  "CARCAZA POSTERIOR ASPIRADOR",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  6,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417018",
+                    "nombre":  "Torn_arandela M5x15",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  7,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1402004",
+                    "nombre":  "Arandela_plana 5x20",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  8,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1402009",
+                    "nombre":  "Arandela_estrella M5",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  9,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417006",
+                    "nombre":  "Tuerca M5",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  10,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411027",
+                    "nombre":  "Conn_CH_1814",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  11,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411012",
+                    "nombre":  "Conn_CDM_1418",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  12,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1407018",
+                    "nombre":  "Etiqueta_recipiente",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  13,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417003",
+                    "nombre":  "Torn_Parker 4x3/8",
+                    "modulo":  "Tapa",
+                    "cantidad":  "4"
+                },
+                {
+                    "fila_excel":  14,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411028",
+                    "nombre":  "CARCAZA FRENTE ASPIRADOR",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  15,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1409047",
+                    "nombre":  "Jack",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  16,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411032",
+                    "nombre":  "Portajack",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  17,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417023",
+                    "nombre":  "Torn_Parker N°2x5/16",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  18,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1413001",
+                    "nombre":  "Pata_goma_corta",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  19,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411022",
+                    "nombre":  "Soporte_placa",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  20,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417014",
+                    "nombre":  "Torn_fresado M3x15",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "4"
+                },
+                {
+                    "fila_excel":  21,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417004",
+                    "nombre":  "Tuerca M3",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "12"
+                },
+                {
+                    "fila_excel":  22,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1416018",
+                    "nombre":  "Placa",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  23,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1413014",
+                    "nombre":  "Soporte_motor",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  24,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417009",
+                    "nombre":  "Remache_rosca 3/16",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  25,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417010",
+                    "nombre":  "Varilla 3/16 (11cm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  26,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1402004",
+                    "nombre":  "Arandela_plana 5x20",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  27,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417008",
+                    "nombre":  "Tuerca W3/16",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  28,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417017",
+                    "nombre":  "Torn_Gds M3x10",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  29,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417004",
+                    "nombre":  "Tuerca M3",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  30,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1409035",
+                    "nombre":  "Bateria 640",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  31,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1409040",
+                    "nombre":  "Motor",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  32,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411034",
+                    "nombre":  "Pata_motor",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  33,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417021",
+                    "nombre":  "Torn_Parker_Gds N°4x12",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "6"
+                },
+                {
+                    "fila_excel":  34,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1408001",
+                    "nombre":  "Vacuometro",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  35,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1413029",
+                    "nombre":  "Soporte_vacuometro",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  36,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1417022",
+                    "nombre":  "Torn_fijadora M3x20",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  37,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411027",
+                    "nombre":  "Conn_CH_1814",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  38,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1413027",
+                    "nombre":  "O\u0027Ring 2.105",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  39,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1416017",
+                    "nombre":  "Valvula_aguja",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  40,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411027",
+                    "nombre":  "Conn_CH_1814",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  41,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1413027",
+                    "nombre":  "O\u0027Ring 2.105",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  42,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1409041",
+                    "nombre":  "Pulsador_bisal",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  43,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1416028",
+                    "nombre":  "Cable_motor",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  44,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1416026",
+                    "nombre":  "Cable_jack",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  45,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1416027",
+                    "nombre":  "Cable_bateria",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  46,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1416025",
+                    "nombre":  "Cable_pulsador",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  47,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411015",
+                    "nombre":  "Tubuladura_int (mm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "800"
+                },
+                {
+                    "fila_excel":  48,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411014",
+                    "nombre":  "Y14",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  49,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1407017",
+                    "nombre":  "Etiqueta_nro_serie",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  50,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1407013",
+                    "nombre":  "Etiqueta_indicadora_leds",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  51,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1407015",
+                    "nombre":  "Etiqueta_alim_externa",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  52,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1407014",
+                    "nombre":  "Etiqueta_frente_control",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  53,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411011",
+                    "nombre":  "Recipiente_plastico",
+                    "modulo":  "Recipiente",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  54,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1411031",
+                    "nombre":  "Tubuladura_ext (mm)",
+                    "modulo":  "Recipiente",
+                    "cantidad":  "360"
+                },
+                {
+                    "fila_excel":  55,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1413028",
+                    "nombre":  "Filtro",
+                    "modulo":  "Recipiente",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  56,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1409051",
+                    "nombre":  "FUENTE DE ALIMENTACION GEN. 12,5V 3A (TRONIK)",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  57,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1401003",
+                    "nombre":  "Bolso_traslado",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  58,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1401002",
+                    "nombre":  "Caja_embalaje",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  59,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100301",
+                    "codigo":  "1409030",
+                    "nombre":  "FICHA MACHO ENCENDEDOR AUTOMOTOR",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  60,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1413024",
+                    "nombre":  "Pata_goma_larga",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  61,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411030",
+                    "nombre":  "SOPORTE PLASTICO DE FRASCO RECOLECTOR",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  62,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411029",
+                    "nombre":  "CARCAZA POSTERIOR ASPIRADOR",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  63,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417018",
+                    "nombre":  "Torn_arandela M5x15",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  64,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1402004",
+                    "nombre":  "Arandela_plana 5x20",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  65,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1402009",
+                    "nombre":  "Arandela_estrella M5",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  66,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417006",
+                    "nombre":  "Tuerca M5",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  67,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411027",
+                    "nombre":  "Conn_CH_1814",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  68,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411012",
+                    "nombre":  "Conn_CDM_1418",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  69,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1407018",
+                    "nombre":  "Etiqueta_recipiente",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  70,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417003",
+                    "nombre":  "Torn_Parker 4x3/8",
+                    "modulo":  "Tapa",
+                    "cantidad":  "4"
+                },
+                {
+                    "fila_excel":  71,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411028",
+                    "nombre":  "CARCAZA FRENTE ASPIRADOR",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  72,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409047",
+                    "nombre":  "Jack",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  73,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411032",
+                    "nombre":  "Portajack",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  74,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417023",
+                    "nombre":  "Torn_Parker N°2x5/16",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  75,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1413001",
+                    "nombre":  "Pata_goma_corta",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  76,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411022",
+                    "nombre":  "Soporte_placa",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  77,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417014",
+                    "nombre":  "Torn_fresado M3x15",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "4"
+                },
+                {
+                    "fila_excel":  78,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417004",
+                    "nombre":  "Tuerca M3",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "12"
+                },
+                {
+                    "fila_excel":  79,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1416018",
+                    "nombre":  "Placa",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  80,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1413014",
+                    "nombre":  "Soporte_motor",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  81,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417031",
+                    "nombre":  "Remache_pop_3,5x6",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "4"
+                },
+                {
+                    "fila_excel":  82,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417009",
+                    "nombre":  "Remache_rosca 3/16",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  83,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417010",
+                    "nombre":  "Varilla 3/16 (11cm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  84,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1402004",
+                    "nombre":  "Arandela_plana 5x20",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  85,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417008",
+                    "nombre":  "Tuerca W3/16",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  86,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417017",
+                    "nombre":  "Torn_Gds M3x10",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  87,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409035",
+                    "nombre":  "Bateria 640",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  88,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409059",
+                    "nombre":  "COMPRESOR MOVIVAC - Mod. WA70DCB12V (chino)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  89,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1413033",
+                    "nombre":  "TIRA GOMA ESPONJA  8 X 25 MM (cm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2.5"
+                },
+                {
+                    "fila_excel":  90,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1408001",
+                    "nombre":  "Vacuometro",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  91,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1413029",
+                    "nombre":  "Soporte_vacuometro",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  92,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417032",
+                    "nombre":  "Prisionero_sin_cabeza",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  93,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1417022",
+                    "nombre":  "Torn_fijadora M3x20",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  94,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411027",
+                    "nombre":  "Conn_CH_1814",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  95,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1413027",
+                    "nombre":  "O\u0027Ring 2.105",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  96,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1416017",
+                    "nombre":  "Valvula_aguja",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  97,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411027",
+                    "nombre":  "Conn_CH_1814",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  98,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1413027",
+                    "nombre":  "O\u0027Ring 2.105",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  99,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409041",
+                    "nombre":  "Pulsador_bisal",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  100,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409003",
+                    "nombre":  "HOUSING 0,156 3 VIAS",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  101,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409004",
+                    "nombre":  "TERMINALES P HOUSING",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  102,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409060",
+                    "nombre":  "TERMOCONTRAIBLE 3,2 MM (cm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "7"
+                },
+                {
+                    "fila_excel":  103,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409044",
+                    "nombre":  "CABLE 1 X 0,5MM ROJO (cm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "5"
+                },
+                {
+                    "fila_excel":  104,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1406001",
+                    "nombre":  "DIODO 1N 4007",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  105,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409043",
+                    "nombre":  "CABLE 1 X 0,5MM NEGRO (cm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "5"
+                },
+                {
+                    "fila_excel":  106,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1416026",
+                    "nombre":  "Cable_jack",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  107,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1416027",
+                    "nombre":  "Cable_bateria",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  108,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1416025",
+                    "nombre":  "Cable_pulsador",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  109,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411031",
+                    "nombre":  "Tubuladura_silicona",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "160"
+                },
+                {
+                    "fila_excel":  110,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411015",
+                    "nombre":  "Tubuladura_cristal (mm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "610"
+                },
+                {
+                    "fila_excel":  111,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411014",
+                    "nombre":  "Y14",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  112,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1407017",
+                    "nombre":  "Etiqueta_nro_serie",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  113,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1407013",
+                    "nombre":  "Etiqueta_indicadora_leds",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  114,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1407015",
+                    "nombre":  "Etiqueta_alim_externa",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  115,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1407014",
+                    "nombre":  "Etiqueta_frente_control",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  116,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411011",
+                    "nombre":  "Recipiente_plastico",
+                    "modulo":  "Recipiente",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  117,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1411031",
+                    "nombre":  "Tubuladura_silicona",
+                    "modulo":  "Recipiente",
+                    "cantidad":  "360"
+                },
+                {
+                    "fila_excel":  118,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1413028",
+                    "nombre":  "Filtro",
+                    "modulo":  "Recipiente",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  119,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409051",
+                    "nombre":  "FUENTE DE ALIMENTACION GEN. 12,5V 3A (TRONIK)",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  120,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1401003",
+                    "nombre":  "Bolso_traslado",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  121,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1401002",
+                    "nombre":  "Caja_embalaje",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  122,
+                    "producto_id":  "1101003",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100302",
+                    "codigo":  "1409030",
+                    "nombre":  "FICHA MACHO ENCENDEDOR AUTOMOTOR",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  123,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415027",
+                    "nombre":  "RESISTENCIA MF 1 % 1/4 W 75K",
+                    "modulo":  "Placa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  124,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415019",
+                    "nombre":  "RESISTENCIA MF 1 % 1/4 W 2K2",
+                    "modulo":  "Placa",
+                    "cantidad":  "3"
+                },
+                {
+                    "fila_excel":  125,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415025",
+                    "nombre":  "RESISTENCIA MF 1 % 1/4 W 5K6",
+                    "modulo":  "Placa",
+                    "cantidad":  "3"
+                },
+                {
+                    "fila_excel":  126,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415022",
+                    "nombre":  "RESISTENCIA MF 1 % 1/4 W 39K",
+                    "modulo":  "Placa",
+                    "cantidad":  "4"
+                },
+                {
+                    "fila_excel":  127,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415005",
+                    "nombre":  "RESISTENCIA MF 1 % 1/4 W 10K",
+                    "modulo":  "Placa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  128,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415016",
+                    "nombre":  "RESISTENCIA MF 1 % 1/4 W 1K",
+                    "modulo":  "Placa",
+                    "cantidad":  "5"
+                },
+                {
+                    "fila_excel":  129,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415001",
+                    "nombre":  "RESISTENCIA MF 1 % 1/4 W 4K7",
+                    "modulo":  "Placa",
+                    "cantidad":  "4"
+                },
+                {
+                    "fila_excel":  130,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415003",
+                    "nombre":  "RESISTENCIA MF 1 % 1/4 W 47K",
+                    "modulo":  "Placa",
+                    "cantidad":  "4"
+                },
+                {
+                    "fila_excel":  131,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415021",
+                    "nombre":  "RESISTENCIA MF 1 % 1/4 W 56K",
+                    "modulo":  "Placa",
+                    "cantidad":  "3"
+                },
+                {
+                    "fila_excel":  132,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415026",
+                    "nombre":  "RESISTENCIA CERAMICA 10 OHM 5 W",
+                    "modulo":  "Placa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  133,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1404002",
+                    "nombre":  "CIRCUITO IMPRESO MOVIVAC",
+                    "modulo":  "Placa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  134,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1406001",
+                    "nombre":  "DIODO 1N 4007",
+                    "modulo":  "Placa",
+                    "cantidad":  "6"
+                },
+                {
+                    "fila_excel":  135,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1406004",
+                    "nombre":  "DIODO SWTCHING 1N4148",
+                    "modulo":  "Placa",
+                    "cantidad":  "5"
+                },
+                {
+                    "fila_excel":  136,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1406007",
+                    "nombre":  "DIODO LED 3 MM AMARILLO",
+                    "modulo":  "Placa",
+                    "cantidad":  "3"
+                },
+                {
+                    "fila_excel":  137,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1406006",
+                    "nombre":  "DIODO LED 3 MM ROJO",
+                    "modulo":  "Placa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  138,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1406002",
+                    "nombre":  "DIODO LED 3 MM VERDE",
+                    "modulo":  "Placa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  139,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1403009",
+                    "nombre":  "TRANSISTOR TIP 127",
+                    "modulo":  "Placa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  140,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1403004",
+                    "nombre":  "TRANSISTOR BC 549",
+                    "modulo":  "Placa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  141,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1403012",
+                    "nombre":  "TRANSISTOR BC 559",
+                    "modulo":  "Placa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  142,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1403010",
+                    "nombre":  "CIRCUITO INTEGRADO LM339",
+                    "modulo":  "Placa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  143,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1403011",
+                    "nombre":  "CIRCUITO INTEGRADO 4093",
+                    "modulo":  "Placa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  144,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1403013",
+                    "nombre":  "REGULADOR 78L05",
+                    "modulo":  "Placa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  145,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1415028",
+                    "nombre":  "PRE SET CERMET 1 V 3386W 22K",
+                    "modulo":  "Placa",
+                    "cantidad":  "3"
+                },
+                {
+                    "fila_excel":  146,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1405004",
+                    "nombre":  "CAPACITOR ELECTROLITICO 100uF X 35v",
+                    "modulo":  "Placa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  147,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1405002",
+                    "nombre":  "CAPACITOR ELECTROLITICO 2,2 Uf 50v",
+                    "modulo":  "Placa",
+                    "cantidad":  "3"
+                },
+                {
+                    "fila_excel":  148,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1409020",
+                    "nombre":  "RELE 2 VIAS TRA3 L-12VDC-S-2Z",
+                    "modulo":  "Placa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  149,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1409021",
+                    "nombre":  "HEADER 0,156 RECTO 3 VIAS PW03",
+                    "modulo":  "Placa",
+                    "cantidad":  "5"
+                },
+                {
+                    "fila_excel":  150,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1417026",
+                    "nombre":  "TORNILLO 1/8\" X 1/4\" CABEZA FIJADORA",
+                    "modulo":  "Placa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  151,
+                    "producto_id":  "1416018",
+                    "producto_id_origen":  "1416018",
+                    "version_id":  "1601801",
+                    "codigo":  "1417020",
+                    "nombre":  "TUERCA 1/8\"",
+                    "modulo":  "Placa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  152,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1413024",
+                    "nombre":  "Pata_goma_larga",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  153,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411030",
+                    "nombre":  "SOPORTE PLASTICO DE FRASCO RECOLECTOR",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  154,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411029",
+                    "nombre":  "CARCAZA POSTERIOR ASPIRADOR",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  155,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1417018",
+                    "nombre":  "Torn_arandela M5x15",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  156,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1402004",
+                    "nombre":  "Arandela_plana 5x20",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  157,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1402009",
+                    "nombre":  "Arandela_estrella M5",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  158,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1417006",
+                    "nombre":  "Tuerca M5",
+                    "modulo":  "Tapa",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  159,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411027",
+                    "nombre":  "Conn_CH_1814",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  160,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411012",
+                    "nombre":  "Conn_CDM_1418",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  161,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1407022",
+                    "nombre":  "ETIQUETA A-220 FRASCO",
+                    "modulo":  "Tapa",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  162,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1417003",
+                    "nombre":  "Torn_Parker 4x3/8",
+                    "modulo":  "Tapa",
+                    "cantidad":  "4"
+                },
+                {
+                    "fila_excel":  163,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411028",
+                    "nombre":  "CARCAZA FRENTE ASPIRADOR",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  164,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1409047",
+                    "nombre":  "Jack",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  165,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411032",
+                    "nombre":  "Portajack",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  166,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1417023",
+                    "nombre":  "Torn_Parker N°2x5/16",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  167,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1413001",
+                    "nombre":  "Pata_goma_corta",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  168,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1417031",
+                    "nombre":  "Remache_pop_3,5x6",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  169,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1417017",
+                    "nombre":  "Torn_Gds M3x10",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  170,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1409059",
+                    "nombre":  "COMPRESOR MOVIVAC - Mod. WA70DCB12V (chino)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  171,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101003",
+                    "version_id":  "100501",
+                    "codigo":  "1413033",
+                    "nombre":  "TIRA GOMA ESPONJA  8 X 25 MM (cm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2.5"
+                },
+                {
+                    "fila_excel":  172,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1416017",
+                    "nombre":  "Valvula_aguja",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  173,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411027",
+                    "nombre":  "Conn_CH_1814",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  174,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1413027",
+                    "nombre":  "O\u0027Ring 2.105",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  175,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1409041",
+                    "nombre":  "Pulsador_bisal",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  176,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1409050",
+                    "nombre":  "PORTAFUSIBLE VOLANTE C/CABLES",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  177,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1406001",
+                    "nombre":  "DIODO 1N 4007",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  178,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1409043",
+                    "nombre":  "CABLE 1 X 0,5MM NEGRO (cm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "32"
+                },
+                {
+                    "fila_excel":  179,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1409028",
+                    "nombre":  "SPAGHETTI TERMOCONTRAIBLE 4,8 MM (cm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "5"
+                },
+                {
+                    "fila_excel":  180,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1409042",
+                    "nombre":  "FUSIBLE 5 X 20 MM 4 AMPER",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  181,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1409026",
+                    "nombre":  "TERMINALES PALA HEMBRA 6.3 MM",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "2"
+                },
+                {
+                    "fila_excel":  182,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411031",
+                    "nombre":  "Tubuladura_silicona(mm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "130"
+                },
+                {
+                    "fila_excel":  183,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411015",
+                    "nombre":  "Tubuladura_cristal (mm)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "450"
+                },
+                {
+                    "fila_excel":  184,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411014",
+                    "nombre":  "Y14",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  185,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1407019",
+                    "nombre":  "ETIQUETA A-220 FRENTE SUPERIOR",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  186,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1407020",
+                    "nombre":  "ETIQUETA A-220 SEPID (TAPA VACUOMETRO)",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  187,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1407021",
+                    "nombre":  "ETIQUETA A-220 FRENTE-INSTRUCCIONES DE USO",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  188,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1407023",
+                    "nombre":  "ETIQUETA A-220 NUMERO DE SERIE",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  189,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1407024",
+                    "nombre":  "ETIQUETA A-220 ALIMENTACION EXTERNA",
+                    "modulo":  "Gabinete",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  190,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411011",
+                    "nombre":  "Recipiente_plastico",
+                    "modulo":  "Recipiente",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  191,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1411031",
+                    "nombre":  "Tubuladura_silicona",
+                    "modulo":  "Recipiente",
+                    "cantidad":  "360"
+                },
+                {
+                    "fila_excel":  192,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1413028",
+                    "nombre":  "Filtro",
+                    "modulo":  "Recipiente",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  193,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1409051",
+                    "nombre":  "FUENTE DE ALIMENTACION GEN. 12,5V 3A (TRONIK)",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                },
+                {
+                    "fila_excel":  194,
+                    "producto_id":  "1101005",
+                    "producto_id_origen":  "1101005",
+                    "version_id":  "100501",
+                    "codigo":  "1401002",
+                    "nombre":  "Caja_embalaje",
+                    "modulo":  "Empaquetado",
+                    "cantidad":  "1"
+                }
+            ],
+    "variantes":  {
+                      "valvula":  [
+                                      {
+                                          "id":  "101",
+                                          "nombre":  "VALVULA 1/8",
+                                          "deltas":  [
+
+                                                     ]
+                                      },
+                                      {
+                                          "id":  "102",
+                                          "nombre":  "VALVULA 1/4",
+                                          "deltas":  [
+                                                         {
+                                                             "codigo":  "1411005",
+                                                             "cantidad":  "1",
+                                                             "nombre":  "CONECTOR ROSC/H 1/4\" Y ESPIGA 1/4\""
+                                                         },
+                                                         {
+                                                             "codigo":  "1413026",
+                                                             "cantidad":  "1",
+                                                             "nombre":  "O´RING 2-108"
+                                                         },
+                                                         {
+                                                             "codigo":  "1416031",
+                                                             "cantidad":  "1",
+                                                             "nombre":  "VALVULA REGULADORA DE VACIO 1/4"
+                                                         },
+                                                         {
+                                                             "codigo":  "1411027",
+                                                             "cantidad":  "-1",
+                                                             "nombre":  "CONECTOR HEMBRA 1/8 TOMA GOMA 1/4"
+                                                         },
+                                                         {
+                                                             "codigo":  "1413027",
+                                                             "cantidad":  "-1",
+                                                             "nombre":  "O´RING (ALTERNATIVA 2009) 2-105"
+                                                         },
+                                                         {
+                                                             "codigo":  "1416017",
+                                                             "cantidad":  "-1",
+                                                             "nombre":  "VALVULA REGULADORA DE VACIO 1/8"
+                                                         }
+                                                     ]
+                                      }
+                                  ],
+                      "fuente":  [
+                                     {
+                                         "id":  "201",
+                                         "nombre":  "TRONIK",
+                                         "deltas":  [
+
+                                                    ]
+                                     },
+                                     {
+                                         "id":  "202",
+                                         "nombre":  "KISOJIMAT 2A",
+                                         "deltas":  [
+                                                        {
+                                                            "codigo":  "1409058",
+                                                            "cantidad":  "1",
+                                                            "nombre":  "FUENTE DE ALIMENTACION 12V 2A KISOJIMAT"
+                                                        },
+                                                        {
+                                                            "codigo":  "1409051",
+                                                            "cantidad":  "-1",
+                                                            "nombre":  "FUENTE DE ALIMENTACION GEN. 12,5V 3A (TRONIK)"
+                                                        }
+                                                    ]
+                                     },
+                                     {
+                                         "id":  "203",
+                                         "nombre":  "KISOJIMAT 3A",
+                                         "deltas":  [
+                                                        {
+                                                            "codigo":  "1409062",
+                                                            "cantidad":  "1",
+                                                            "nombre":  "FUENTE ALIMENTACION KISOJIMAT FSW-1230TT"
+                                                        },
+                                                        {
+                                                            "codigo":  "1409051",
+                                                            "cantidad":  "-1",
+                                                            "nombre":  "FUENTE DE ALIMENTACION GEN. 12,5V 3A (TRONIK)"
+                                                        }
+                                                    ]
+                                     },
+                                     {
+                                         "id":  "204",
+                                         "nombre":  "KISOJIMAT 4A",
+                                         "deltas":  [
+                                                        {
+                                                            "codigo":  "1409061",
+                                                            "cantidad":  "1",
+                                                            "nombre":  "FUENTE ALIMENTACION KISOJIMAT FSW-1240TT"
+                                                        },
+                                                        {
+                                                            "codigo":  "1409051",
+                                                            "cantidad":  "-1",
+                                                            "nombre":  "FUENTE DE ALIMENTACION GEN. 12,5V 3A (TRONIK)"
+                                                        }
+                                                    ]
+                                     },
+                                     {
+                                         "id":  "205",
+                                         "nombre":  "SAVER",
+                                         "deltas":  [
+                                                        {
+                                                            "codigo":  "1409046",
+                                                            "cantidad":  "1",
+                                                            "nombre":  "FUENTE DE ALIMENTACION EXT. 12,5V 3A (SAVER)"
+                                                        },
+                                                        {
+                                                            "codigo":  "1409051",
+                                                            "cantidad":  "-1",
+                                                            "nombre":  "FUENTE DE ALIMENTACION GEN. 12,5V 3A (TRONIK)"
+                                                        }
+                                                    ]
+                                     }
+                                 ]
+                  }
+}

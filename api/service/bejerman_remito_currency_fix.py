@@ -13,7 +13,7 @@ from django.db import connection
 from .bejerman_documents import parse_bejerman_remito_number
 
 
-BILLABLE_DELIVERY_TYPES = {"sale"}
+BILLABLE_DELIVERY_TYPES = {"sale", "swap"}
 BILLABLE_REMITO_TYPES = {"RT", "RD"}
 DEFAULT_TEST_DATABASES = {
     "SEPID": "SBDPSEP",

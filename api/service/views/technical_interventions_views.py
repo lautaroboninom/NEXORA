@@ -98,7 +98,7 @@ class TechnicalRatesView(APIView):
         for rate in rates:
             rate['alcance'] = technical.rate_scope_label(rate)
         return Response(dict(tarifas=rates,
-            precios_finales=q("SELECT id,nombre,precio_final,activo FROM technical_work_catalog ORDER BY nombre"),
+            precios_trabajos=q("SELECT id,nombre,precio,activo FROM technical_work_catalog ORDER BY nombre"),
             configuracion=q("SELECT diagnostico_limpieza FROM technical_billing_config WHERE id=1",one=True),
             tipos_equipo=q("SELECT nombre FROM catalogo_tipos_equipo WHERE activo ORDER BY nombre"),
             marcas=q("SELECT nombre FROM marcas ORDER BY nombre"),
@@ -117,9 +117,15 @@ class TechnicalRatesView(APIView):
                 work_id = technical.catalog_identifier(data['trabajo_id'])
                 if not q('SELECT id FROM technical_work_catalog WHERE id=%s',[work_id],one=True):
                     raise ValidationError('El trabajo no existe en el catálogo.')
-                value = data.get('precio_final')
-                value = technical.decimal_value(value,'Precio final') if value not in (None,'') else None
-                exec_void('UPDATE technical_work_catalog SET precio_final=%s WHERE id=%s',[value,work_id])
+                # Sin importe, el trabajo no tiene precio y se completa en cada presupuesto que lo cobre.
+                value = data.get('precio')
+                if value in (None,''):
+                    value = None
+                else:
+                    value = technical.decimal_value(value,'Precio del trabajo')
+                    if value == 0:
+                        raise ValidationError('El precio del trabajo debe ser mayor que cero. Dejalo vacío si no tiene precio fijo.')
+                exec_void('UPDATE technical_work_catalog SET precio=%s WHERE id=%s',[value,work_id])
             if 'diagnostico_limpieza' in data:
                 value = technical.decimal_value(data['diagnostico_limpieza'],'Diagnóstico y limpieza')
                 exec_void("UPDATE technical_billing_config SET diagnostico_limpieza=%s WHERE id=1",[value])

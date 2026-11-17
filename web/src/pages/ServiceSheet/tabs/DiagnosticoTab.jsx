@@ -22,6 +22,7 @@ import {
 } from "../../../lib/api";
 import { isSaleTicketState } from "../../../lib/ui-helpers";
 import { describeSwapSummary } from "../../../lib/device-swap.js";
+import GarantiaNotice from "../GarantiaNotice";
 
 function resolveRejectedQuoteReference(quotePayload, preferredQuoteId = null) {
   if (!quotePayload) return null;
@@ -85,6 +86,7 @@ export default function DiagnosticoTab({
   canHabilitarReparacionCotizacion,
   actAsTech,
   canEditDiag,
+  diagnosticoCongelado,
   canMarkReparado,
   patch,
   setErr,
@@ -164,6 +166,9 @@ export default function DiagnosticoTab({
     && !isEstadoCierreSalida;
   const sinTecnicoAsignado = !data?.asignado_a;
   const swapSummary = describeSwapSummary(data || {});
+  // Con el diagnóstico cerrado el autoguardado no corre: si los campos quedaban habilitados,
+  // lo que se escribía se perdía sin ningún aviso.
+  const diagEditable = canEditDiag !== false && !diagnosticoCongelado;
 
   useEffect(() => {
     setFajaGarantiaInput(data?.faja_garantia || "");
@@ -440,6 +445,8 @@ export default function DiagnosticoTab({
 
   return (
     <div className="border rounded p-4">
+      <GarantiaNotice data={data} />
+
       <div className="grid grid-cols-1 gap-3 mb-4 md:grid-cols-2">
         <div className="border rounded p-3 bg-gray-50">
           <div className="text-xs uppercase text-gray-500 mb-1">Informe preliminar</div>
@@ -525,7 +532,7 @@ export default function DiagnosticoTab({
             }}
             max={maxLocalNow ? maxLocalNow.slice(0, 10) : undefined}
             placeholder="YYYY-MM-DD"
-            disabled={typeof canEditDiag === "boolean" ? !canEditDiag : false}
+            disabled={!diagEditable}
           />
         </div>
 

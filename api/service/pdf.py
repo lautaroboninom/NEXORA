@@ -1,6 +1,6 @@
 from io import BytesIO
 from decimal import Decimal
-from django.db import connection
+from django.db import connection, transaction
 from django.core.files.storage import default_storage
 from django.utils import timezone
 from reportlab.pdfgen import canvas
@@ -18,6 +18,7 @@ from reportlab.graphics import renderPDF
 from reportlab.graphics.barcode import code128, qr
 from reportlab.graphics.shapes import Drawing
 from .rejected_budget import get_rejected_budget_context
+from .mg_codes import is_mg_code, normalize_mg_code
 
 # Resolución: mapeo de valores internos -> etiqueta amigable
 RESOLUTION_LABELS = {
@@ -76,6 +77,44 @@ def _exit_order_date_context(head: dict) -> tuple[str, str]:
         or datetime.now().strftime("%d/%m/%y")
     )
     return label, date_value
+
+
+_TOMA_DESTINO_TXT = {
+    "mg": "parque propio",
+    "venta": "venta",
+    "desguace": "desguace",
+}
+
+
+def _toma_observation_text(head: dict) -> str:
+    """Aviso de que el cliente dejó el equipo en parte de pago, si corresponde.
+
+    Cubre la orden de cambio de equipos y la parte de pago sin entrega. El cambio viejo,
+    con el equipo entregado cargado en la OS, conserva su propio aviso.
+    """
+    orden = head.get("toma_orden") or None
+    destino = (head.get("toma_destino") or "").strip().lower()
+    if orden:
+        numero = orden.get("order_number") or ""
+        remito = orden.get("applied_remito_number") or orden.get("remito_number") or ""
+        destino = destino if destino in _TOMA_DESTINO_TXT else (orden.get("destino") or "")
+        texto = f"Equipo recibido en parte de pago en el cambio de equipos {numero}".strip()
+        if remito:
+            texto += f" (RT {remito})"
+        if orden.get("applied_at") and destino in _TOMA_DESTINO_TXT:
+            return f"{texto}. Queda en SEPID con destino {_TOMA_DESTINO_TXT[destino]}."
+        return f"{texto}. Pasa a SEPID cuando se emite el RT de esa orden."
+    if head.get("toma_sin_entrega"):
+        if destino in _TOMA_DESTINO_TXT:
+            return (
+                "Equipo recibido en parte de pago, sin entrega de otro equipo. Queda en SEPID con "
+                f"destino {_TOMA_DESTINO_TXT[destino]}."
+            )
+        return (
+            "Equipo recibido en parte de pago, sin entrega de otro equipo. Su destino todavía "
+            "no está definido."
+        )
+    return ""
 
 
 def _exit_order_observation_blocks(head: dict) -> list[dict]:
@@ -388,12 +427,16 @@ def _original_customer_select() -> str:
     if not _has_original_customer():
         return (
             "'' AS cliente_original, '' AS cliente_original_cuit, "
-            "'' AS cliente_original_contacto"
+            "'' AS cliente_original_contacto, '' AS cliente_original_telefono, "
+            "'' AS cliente_original_telefono_2, '' AS cliente_original_email"
         )
     return (
         "COALESCE(co.razon_social,'') AS cliente_original, "
         "COALESCE(co.cuit,'') AS cliente_original_cuit, "
-        "COALESCE(co.contacto,'') AS cliente_original_contacto"
+        "COALESCE(co.contacto,'') AS cliente_original_contacto, "
+        "COALESCE(co.telefono,'') AS cliente_original_telefono, "
+        "COALESCE(co.telefono_2,'') AS cliente_original_telefono_2, "
+        "COALESCE(co.email,'') AS cliente_original_email"
     )
 
 
@@ -404,13 +447,22 @@ def _original_customer_join() -> str:
 
 
 def _apply_owner_display(head: dict) -> None:
-    """Reemplaza el cliente contenedor por el dueño real, para los papeles de la OS.
+    """Deja en los papeles de la OS el cliente con el que entró el equipo.
 
-    'Particular' y 'MG BIO' son contenedores: el papel tiene que decir de quién es el
-    equipo. Se prefiere el propietario cargado en el ingreso y, si no hay (típico de un
-    cliente empresa), el cliente que lo trajo antes de que lo tomáramos en parte de pago.
+    El cliente sale de `devices.customer_id`, que es el dueño de hoy: si el equipo después
+    pasó a ser nuestro (parte de pago, alta de MG) o se vendió, el papel salía a nombre de
+    MG BIO o del comprador. Con `cliente_original` se vuelve al que lo trajo, con sus datos.
+
+    Sobre ese cliente, 'Particular' y 'MG BIO' siguen siendo contenedores: el papel dice el
+    propietario cargado en el ingreso.
     """
     try:
+        original = (head.get("cliente_original") or "").strip()
+        if original:
+            head["cliente"] = original
+            head["cliente_razon_social"] = original
+            for campo in ("cuit", "contacto", "telefono", "telefono_2", "email"):
+                head[f"cliente_{campo}"] = (head.get(f"cliente_original_{campo}") or "").strip()
         cliente_norm = (head.get("cliente") or "").strip().lower()
         es_mgbio = "mg" in cliente_norm and "bio" in cliente_norm
         es_particular = cliente_norm == "particular"
@@ -423,14 +475,6 @@ def _apply_owner_display(head: dict) -> None:
                 head["cliente_cuit"] = (head.get("propietario_doc") or "").strip()
             if (head.get("propietario_contacto") or "").strip():
                 head["cliente_contacto"] = (head.get("propietario_contacto") or "").strip()
-            return
-        original = (head.get("cliente_original") or "").strip()
-        if original:
-            head["cliente"] = original
-            if (head.get("cliente_original_cuit") or "").strip():
-                head["cliente_cuit"] = (head.get("cliente_original_cuit") or "").strip()
-            if (head.get("cliente_original_contacto") or "").strip():
-                head["cliente_contacto"] = (head.get("cliente_original_contacto") or "").strip()
     except Exception:
         pass
 
@@ -482,6 +526,8 @@ def _get_data(ingreso_id: int, quote_id: int | None = None):
             d.numero_serie,
             COALESCE(d.numero_interno, '') AS numero_interno,
             d.mg_venta_fecha,
+            COALESCE(NULLIF(d.mg_estado, ''), 'activo') AS mg_estado,
+            (COALESCE(NULLIF(d.mg_estado, ''), 'activo') = 'inactivo_venta') AS mg_inactivo_venta,
             t.fecha_entrega,
             ev_dates.fecha_liberacion,
             ev_dates.fecha_venta,
@@ -557,6 +603,30 @@ def _get_data(ingreso_id: int, quote_id: int | None = None):
     except Exception:
         pass
 
+    # Toma del equipo en parte de pago: el papel tiene que decir que el equipo queda en SEPID
+    # y, si vino por una orden de cambio, con qué orden y qué RT.
+    try:
+        with transaction.atomic():
+            toma = _q(
+                """
+                SELECT LOWER(COALESCE(to_jsonb(i)->>'cambio_destino_viejo', '')) AS destino,
+                       COALESCE((to_jsonb(i)->>'cambio_sin_entrega')::boolean, FALSE) AS sin_entrega
+                  FROM ingresos i
+                 WHERE i.id = %s
+                """,
+                [ingreso_id],
+                one=True,
+            ) or {}
+            from .toma_equipos import toma_de_la_os
+
+            head["toma_destino"] = toma.get("destino") or ""
+            head["toma_sin_entrega"] = bool(toma.get("sin_entrega"))
+            head["toma_orden"] = toma_de_la_os(ingreso_id)
+    except Exception:
+        head["toma_destino"] = ""
+        head["toma_sin_entrega"] = False
+        head["toma_orden"] = None
+
     items = []
     if quote_id is not None:
         items = _q(
@@ -598,6 +668,8 @@ def _get_data(ingreso_id: int, quote_id: int | None = None):
         else:
             head["accesorios"] = (head["accesorios"] or "").strip() + "\n" + acc_text
 
+    # Texto histórico para presupuestos anteriores sin snapshot.
+    head["_trabajos_historicos_presupuesto"] = head.get("trabajos_realizados")
     # Trabajos realizados: el texto anterior de la orden y lo realizado en la carga técnica.
     from . import technical_interventions as technical
     head["trabajos_realizados"] = technical.performed_work_text(ingreso_id, head.get("trabajos_realizados"))
@@ -620,6 +692,41 @@ def _customer_display_name(head: dict | None) -> str:
     if current and legal and current.casefold() != legal.casefold():
         return current
     return alias or current or legal or "Cliente"
+
+
+def _is_device_sold(head: dict | None) -> bool:
+    """Indica si el equipo fue vendido.
+
+    Un equipo propio (MG) vendido pasa a pertenecer al cliente. En ese caso no debe
+    imprimirse el código interno MG en el presupuesto ni adjuntarse al nombre del
+    archivo.
+    """
+    data = head or {}
+    if data.get("mg_inactivo_venta") or data.get("vendido"):
+        return True
+    mg_estado = str(data.get("mg_estado") or "").strip().lower()
+    if mg_estado == "inactivo_venta":
+        return True
+    if data.get("mg_venta_fecha") or data.get("fecha_venta"):
+        return True
+    ticket_state = str(data.get("ingreso_estado") or data.get("estado") or "").strip().lower()
+    if ticket_state in ("vendido_pendiente_entrega", "vendido_entregado"):
+        return True
+    return False
+
+
+def _own_device_mg_code(head: dict | None) -> str:
+    """MG del equipo, si es propio. Vacío si es de un cliente.
+
+    El presupuesto de un equipo propio (típicamente la baja de un alquiler, que se le cobra
+    al cliente por cómo devolvió el equipo) sigue otro circuito de envío que el de un equipo
+    de cliente, y el MG al final del nombre del archivo es lo que los distingue. Un MG
+    vendido ya es del comprador: su presupuesto es uno más de cliente.
+    """
+    data = head or {}
+    if _is_device_sold(data):
+        return ""
+    return normalize_mg_code(data.get("numero_interno")) or normalize_mg_code(data.get("numero_serie")) or ""
 
 
 def _compose_serial_internal(numero_serie, numero_interno) -> str:
@@ -1145,7 +1252,7 @@ def _equipment_warranty_text(head: dict) -> str:
     return "Fuera de garantía"
 
 
-def _draw_equipment_panel(c, x, y, w, marca, modelo, numero_serie, numero_interno=None, equipo=None, remito=None, etiq_ok=None, garantia_txt=None):
+def _draw_equipment_panel(c, x, y, w, marca, modelo, numero_serie, numero_interno=None, equipo=None, remito=None, etiq_ok=None, garantia_txt=None, is_sold=False):
     # Mostrar "Fajas de garantía: Abiertas" solo si las fajas NO están OK
     try:
         show_faja = not bool(etiq_ok)
@@ -1188,10 +1295,24 @@ def _draw_equipment_panel(c, x, y, w, marca, modelo, numero_serie, numero_intern
         c.setFont("Helvetica-Bold", draw_fsz)
         c.drawString(cx, base_y - 6*mm, text)
 
-    serial_txt = _compose_serial_internal(numero_serie, numero_interno)
+    ns = (numero_serie or "").strip()
+    ni = (numero_interno or "").strip()
+    if is_sold:
+        ni = ""
+        if is_mg_code(ns):
+            ns = ""
+
+    if ns and ni:
+        serial_label = "Número Serie | Número interno"
+    elif ni:
+        serial_label = "Número interno"
+    else:
+        serial_label = "Número Serie"
+
+    serial_txt = _compose_serial_internal(ns, ni)
     col(0, "Marca", (marca or "").upper())
     col(1, "Modelo", (modelo or "").upper())
-    col(2, "Número Serie | Número interno", (serial_txt or "").upper(), label_fsz=8)
+    col(2, serial_label, (serial_txt or "").upper(), label_fsz=8)
     row_y = y - 28*mm
     for label, value in extra_rows:
         c.setFont("Helvetica", 9)
@@ -1211,17 +1332,15 @@ def render_quote_pdf(ingreso_id: int, quote_id: int | None = None):
 
     from . import technical_interventions as technical
     if head.get('quote_id') and technical.available():
-        stored = technical.q("SELECT technical_snapshot,labor_snapshot FROM quotes WHERE id=%s", [head['quote_id']], one=True)
+        stored = technical.q("SELECT technical_snapshot FROM quotes WHERE id=%s", [head['quote_id']], one=True)
         if stored and stored['technical_snapshot']:
             snapshot = technical.json_object(stored['technical_snapshot'])
             head['descripcion_problema'] = snapshot.get('diagnostico','')
-            # Una OS que pasó al método nuevo conserva primero el texto que tenía escrito.
-            historical = (technical.q("SELECT COALESCE(trabajos_realizados,'') AS texto FROM ingresos WHERE id=%s",
-                                      [ingreso_id], one=True) or {}).get('texto', '').strip()
-            head['trabajos_realizados'] = '\n'.join(filter(None, [historical, technical.work_text(snapshot)]))
-            labor = technical.json_object(stored.get('labor_snapshot'))
-            if labor.get('modo_cobro')=='precio_final':
-                head['trabajos_realizados'] += '\n' + labor['nombre_precio_final'] + ': precio final de la reparación, con mano de obra y repuestos incluidos.'
+            # Esta versión solo muestra los trabajos de su carga técnica guardada.
+            head['trabajos_realizados'] = technical.work_text(snapshot)
+        elif '_trabajos_historicos_presupuesto' in head:
+            # Una versión sin snapshot no incorpora ejecución técnica posterior.
+            head['trabajos_realizados'] = head['_trabajos_historicos_presupuesto'] or ''
 
     # Recalcular totales desde items (evita depender de quotes.subtotal desactualizado)
     try:
@@ -1257,11 +1376,15 @@ def render_quote_pdf(ingreso_id: int, quote_id: int | None = None):
 
     cliente_display = _customer_display_name(head)
     title = f"{os_version_title(head.get('ingreso_id'), head.get('quote_version_num'))} {cliente_display}".strip()
-    filename = quote_pdf_filename(title)
+    # El MG va sólo en el nombre del archivo (y en el título del documento, de donde lo toma
+    # la descarga); el encabezado impreso queda igual.
+    mg_propio = _own_device_mg_code(head)
+    file_title = f"{title} - {mg_propio}" if mg_propio else title
+    filename = quote_pdf_filename(file_title)
 
     buf = BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
-    c.setTitle(title)
+    c.setTitle(file_title)
     W, H = A4
 
     ml, mt = 18*mm, 18*mm
@@ -1338,11 +1461,18 @@ def render_quote_pdf(ingreso_id: int, quote_id: int | None = None):
     except Exception:
         pass
 
+    device_sold = _is_device_sold(head)
+    numero_interno = "" if device_sold else (head.get("numero_interno") or "")
+    numero_serie = head.get("numero_serie") or ""
+    if device_sold and is_mg_code(numero_serie):
+        numero_serie = ""
+
     y = _draw_equipment_panel(
         c, ml, y, W - 2*ml,
-        head.get("marca"), _compose_modelo_variante(head) or head.get("modelo"), head.get("numero_serie"), head.get("numero_interno"),
+        head.get("marca"), _compose_modelo_variante(head) or head.get("modelo"), numero_serie, numero_interno,
         equipo=head.get("equipo"), remito=head.get("remito_ingreso"), etiq_ok=head.get("etiq_ok"),
         garantia_txt=_equipment_warranty_text(head),
+        is_sold=device_sold,
     )
     y -= 5
     motivo_txt = (head.get("motivo") or "").strip()
@@ -1523,6 +1653,10 @@ def _fetchone_dict(cur):
 # =========================
 # ORDEN DE SALIDA / REMITO
 # =========================
+# Versiones de presupuesto que no le cobran nada al cliente, tengan o no ítems.
+QUOTE_STATES_WITHOUT_CHARGE = frozenset({"no_aplica", "anulado"})
+
+
 def _exit_order_net_charge(head, rejected_budget_context):
     """Neto que se cobra, para la caja "Costo neto" de la orden de salida.
 
@@ -1535,10 +1669,17 @@ def _exit_order_net_charge(head, rejected_budget_context):
 
     Devuelve None cuando el presupuesto esta rechazado y nadie cargo el cobro:
     la caja sale en blanco para completarla a mano, nunca con el presupuesto.
+
+    Un presupuesto que no aplica no cobra nada aunque tenga ítems: anular un
+    presupuesto deja una copia nueva con los mismos precios, y si después el
+    equipo se cierra como "no se repara" esa copia pasa a 'no_aplica' con los
+    ítems adentro. Sumarlos imprimía el presupuesto anulado.
     """
     resolucion = str(head.get("resolucion") or "").strip().lower()
     quote_estado = str(head.get("quote_estado") or "").strip().lower()
     if resolucion != "presupuesto_rechazado" and quote_estado != "rechazado":
+        if quote_estado in QUOTE_STATES_WITHOUT_CHARGE:
+            return Decimal(0)
         try:
             return Decimal(head.get("subtotal") or 0)
         except Exception:
@@ -1553,10 +1694,7 @@ def _exit_order_net_charge(head, rejected_budget_context):
 
 
 def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
-    """
-    Orden de salida en 3 franjas (proporción 2-2-1).
-    Cajas de 5 mm de alto y separación vertical (ROW_GAP) aumentada +3 mm para evitar solapes.
-    """
+    """Una hoja A4 por OS, con dos copias iguales para el equipo y Cobranzas."""
     head, _items = _get_data(ingreso_id)
     if not head:
         return b"", f"Remito_{ingreso_id}.pdf"
@@ -1581,7 +1719,7 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
         total_calc = subtotal_calc + iva_21_calc
         head["subtotal"], head["iva_21"], head["total"] = subtotal_calc, iva_21_calc, total_calc
     except Exception:
-        # Si falla el calculo, continuamos con los valores existentes
+        # Si falla el cálculo, continuamos con los valores existentes
         pass
     costo_neto = _exit_order_net_charge(head, rejected_budget_context)
     if costo_neto is None:
@@ -1594,373 +1732,183 @@ def render_remito_salida_pdf(ingreso_id: int, printed_by: str = ""):
         costo_neto_txt = f"$ {money_es(costo_neto)}"
     head["presupuesto_rechazado_summary"] = rejected_quote
 
-        # Ajustes de cliente/propietario para visualizacion (MGBIO y Particular)
+    # Ajustes de cliente/propietario para visualización (MGBIO y Particular)
     _apply_owner_display(head)
 
     empresa = _get_empresa_facturar(ingreso_id)
-    L1, L2, L3 = _company_header_lines(empresa)
-    _LOGO_THIS = _logo_path_for_company(empresa)
+    logo_path = _logo_path_for_company(empresa)
 
     buf = BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
+    c.setTitle(f"Orden de salida - OS {head['ingreso_id']}")
 
-    # --- Geometrí­a A4 ---
-    W, H = A4
+    # Las dos mitades de la hoja repiten la misma OS: una copia se pega en el
+    # equipo y la otra queda en Cobranzas para anexar a la factura.
+    width, height = A4
     margin = 12 * mm
-    gap = 6 * mm
-    GRID_DOWN = 4 * mm  # bajar grilla medio cm
+    top = height - 10 * mm
+    bottom = height / 2 + 8 * mm
+    left = margin + 5 * mm
+    right = width - margin - 5 * mm
+    inner_width = right - left
 
-    usable_h = H - 2 * margin
-    part = (usable_h - 2 * gap) / 5.0      # 5 partes -> 2-2-1
-    h_each_form = 2 * part
-    h_label     = 1 * part
+    def text_line(text, x, y, max_width, size=10, bold=False, min_size=7):
+        font = "Helvetica-Bold" if bold else "Helvetica"
+        text = str(text or "-").replace("\r", " ").replace("\n", " ")
+        text_width = pdfmetrics.stringWidth(text, font, size)
+        if text_width > max_width:
+            size = max(min_size, size * max_width / text_width)
+            text = _truncate_text_to_width(text, font, size, max_width)
+        c.setFont(font, size)
+        c.drawString(x, y, text)
 
-    # ---- Dimensiones de campos ----
-    ROW_H   = 5 * mm          # alto de las cajas
-    ROW_GAP = 4.4 * mm        # <<< antes ~1.4mm; +3mm para más aire
-    SIGN_H  = 5 * mm          # alto caja de firma
-    F_FIELD = 7.4             # fuente dentro de las cajas
-    F_LABEL = 6.8             # fuente de etiquetas
-    P_LH    = 3.6 * mm        # leading de párrafo en Observaciones
+    def label(text, x, y):
+        c.setFillColor(colors.HexColor("#555555"))
+        c.setFont("Helvetica", 7)
+        c.drawString(x, y, text)
+        c.setFillColor(colors.black)
 
-    def draw_logo(x, y, w=24 * mm):
-        # Probar varias rutas posibles para aumentar la robustez
-        candidates = []
-        if _LOGO_THIS:
-            candidates.append(_LOGO_THIS)
-        candidates.append(os.environ.get("LOGO_PATH"))
-        if LOGO_PATH:
-            candidates.append(LOGO_PATH)
-        # rutas dentro del repo por si el env está mal configurado en dev
-        candidates += [
+    def draw_copy():
+        c.setLineWidth(0.7)
+        c.rect(margin, bottom, width - 2 * margin, top - bottom, stroke=1, fill=0)
+        label("ORDEN DE SALIDA / CONTROL DE RECEPCIÓN", left, top - 6 * mm)
+        text_line(f"OS {head['ingreso_id']}", left, top - 18 * mm, inner_width - 40 * mm,
+                  size=30, bold=True, min_size=22)
+
+        candidates = [
+            logo_path,
+            os.environ.get("LOGO_PATH"),
+            LOGO_PATH,
             os.path.join(settings.BASE_DIR, "web", "public", "branding", "logo-empresa.png"),
             os.path.join(settings.BASE_DIR, "..", "web", "public", "branding", "logo-empresa.png"),
         ]
-        for p in candidates:
+        for path in candidates:
             try:
-                if p and os.path.exists(p):
-                    c.drawImage(ImageReader(p), x, y, width=w, height=w/2.62,
-                                preserveAspectRatio=True, mask='auto')
-                    return
+                if path and os.path.exists(path):
+                    c.drawImage(ImageReader(path), right - 25 * mm, top - 13 * mm,
+                                width=25 * mm, height=25 * mm / 2.62,
+                                preserveAspectRatio=True, mask="auto")
+                    break
             except Exception:
                 continue
-
-    def box(x, y, w, h):
-        c.rect(x, y, w, h, stroke=1, fill=0)
-
-    def _truncate_to_width(text, font, fsz, max_w):
-        try:
-            if pdfmetrics.stringWidth(text, font, fsz) <= max_w:
-                return text
-        except Exception:
-            return text
-
-        ell = "..."
-        try:
-            ell_w = pdfmetrics.stringWidth(ell, font, fsz)
-        except Exception:
-            ell_w = 0
-        if max_w <= ell_w:
-            return ell
-
-        max_txt_w = max_w - ell_w
-        lo, hi = 0, len(text)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            try:
-                w_mid = pdfmetrics.stringWidth(text[:mid], font, fsz)
-            except Exception:
-                w_mid = 0
-            if w_mid <= max_txt_w:
-                lo = mid
-            else:
-                hi = mid - 1
-        return text[:lo] + ell
-
-    def label_value(x, y, w, h, label, value, fsz=F_FIELD, bold=False, label_fsz=F_LABEL):
-        c.setFont("Helvetica", label_fsz); c.setFillColor(colors.grey)
-        c.drawString(x, y + h + 1.4 * mm, label)
-        c.setFillColor(colors.black)
-        box(x, y, w, h)
-
-        font = "Helvetica-Bold" if bold else "Helvetica"
-        text = str(value or "-")
-        max_w = w - 2.8 * mm  # 1.4mm padding left + right
-        draw_fsz = fsz
-        try:
-            text_w = pdfmetrics.stringWidth(text, font, draw_fsz)
-        except Exception:
-            text_w = None
-        if text_w and text_w > max_w:
-            min_fsz = 5.2
-            draw_fsz = max(min_fsz, draw_fsz * (max_w / text_w))
-            try:
-                text_w = pdfmetrics.stringWidth(text, font, draw_fsz)
-            except Exception:
-                text_w = None
-            if text_w and text_w > max_w:
-                text = _truncate_to_width(text, font, draw_fsz, max_w)
-
-        c.setFont(font, draw_fsz)
-        c.drawString(x + 1.4 * mm, y + 1.2 * mm, text)
-
-    def observations_box(x, y, w, h, title, blocks, fsz=F_FIELD):
-        """Observaciones a dos columnas: el texto largo ya no se corta a la mitad."""
-        c.setFont("Helvetica", F_LABEL); c.setFillColor(colors.grey)
-        c.drawString(x, y + h + 1.4 * mm, title)
-        c.setFillColor(colors.black)
-        box(x, y, w, h)
-
-        columns, size, leading, col_w = _layout_observation_columns(
-            blocks, w, h, base_size=fsz, base_leading=P_LH
-        )
-        if len(columns) > 1 and columns[1]:
-            # Sin la guía, el salto de la columna izquierda a la derecha no se lee.
-            sep_x = x + OBS_PAD_X + col_w + OBS_COL_GAP / 2
-            c.saveState()
-            c.setStrokeColor(colors.HexColor("#c8c8c8"))
-            c.setLineWidth(0.3)
-            c.line(sep_x, y + 1.6 * mm, sep_x, y + h - 1.6 * mm)
-            c.restoreState()
-        for idx, column in enumerate(columns):
-            cx = x + OBS_PAD_X + idx * (col_w + OBS_COL_GAP)
-            ty = y + h - OBS_PAD_TOP
-            for text, bold, indent in column:
-                if text:
-                    c.setFont("Helvetica-Bold" if bold else "Helvetica", size)
-                    c.drawString(cx + indent, ty, text)
-                ty -= leading
-
-    def big_title(y_top):
-        x = margin + 6 * mm
-        # Tí­tulo y número de OS juntos
-        c.setFont("Helvetica", 10.2)
-        title_txt = "Orden Interna de Servicio :"
-        c.drawString(x, y_top - 5 * mm, title_txt)
-        # Calcular ancho del tí­tulo para ubicar el número pegado a la derecha
-        try:
-            title_w = pdfmetrics.stringWidth(title_txt, "Helvetica", 10.2)
-        except Exception:
-            title_w = 75  # fallback aproximado
-        c.setFont("Helvetica-Bold", 12.8)
-        c.drawString(x + title_w + 3 * mm, y_top - 5 * mm, f"{head['ingreso_id']}")
-        # Logo arriba a la derecha (sin nombre de empresa ni dirección para evitar solapes)
-        draw_logo(W - margin - 26 * mm, y_top - 10 * mm, w=24 * mm)
-
-        # No dibujar nombre ni dirección; opcionalmente podrí­a mostrarse el CUIT si se desea.
-        # Lo omitimos para asegurar que no tape los campos superiores.
-
-        c.setFont("Helvetica-Bold", 8.5)
-        c.drawString(x, y_top - 11.5 * mm, "ENTREGA DE EQUIPO")
-        c.setFont("Helvetica", 9.2)
         date_label, date_value = _exit_order_date_context(head)
-        c.drawString(x + 35 * mm, y_top - 11.5 * mm, f"  —    {date_label}: ")
-        c.drawString(x + 70 * mm, y_top - 11.5 * mm, date_value)
-        c.setFont("Helvetica-Bold", 12.8)
+        c.setFont("Helvetica", 8)
+        c.drawRightString(right, top - 21 * mm, f"{date_label}: {date_value}")
+        c.line(left, top - 24 * mm, right, top - 24 * mm)
 
-    def field_grid(y_top, height):
-        inner_x = margin + 6 * mm
-        inner_w = W - 2 * margin - 12 * mm
+        label("CLIENTE", left, top - 30 * mm)
+        customer = _customer_display_name(head)
+        legal_customer = _first_non_empty(head.get("cliente_razon_social"), head.get("cliente"))
+        if legal_customer.lower() == "particular" and head.get("propietario_nombre"):
+            customer = f"Particular - {head['propietario_nombre'].strip()}"
+        text_line(customer, left + 18 * mm, top - 30 * mm, inner_width - 18 * mm,
+                  size=12, bold=True)
 
-        header_h = 10 * mm
-        footer_h = 5 * mm
-        content_h = height - header_h - footer_h
+        label("EQUIPO", left, top - 37 * mm)
+        equipment = _compose_equipment_label(head) or head.get("equipo") or "-"
+        equipment_lines = _wrap_lines(equipment, "Helvetica-Bold", 14, inner_width)
+        for index, line in enumerate(equipment_lines[:2]):
+            if index == 1 and len(equipment_lines) > 2:
+                line = " ".join(equipment_lines[1:])
+            text_line(line, left, top - (43 + index * 5.5) * mm, inner_width,
+                      size=14, bold=True, min_size=10)
 
-        # punto inicial (bajado) para la grilla
-        y = y_top - header_h - 2 * mm - GRID_DOWN
+        original_identity = _compose_serial_internal(head.get("numero_serie"), head.get("numero_interno"))
+        replacement_serial = str(head.get("serial_cambio") or "").strip()
+        is_replacement = str(head.get("resolucion") or "").strip().lower() == "cambio" and replacement_serial
+        serial = replacement_serial if is_replacement else str(head.get("numero_serie") or "").strip()
+        internal_number = "" if is_replacement else str(head.get("numero_interno") or "").strip()
+        if internal_number == serial:
+            internal_number = ""
+        label("N/S A ENTREGAR" if is_replacement else "NÚMERO DE SERIE", left, top - 55 * mm)
+        serial_width = inner_width - 54 * mm if internal_number else inner_width
+        text_line(serial, left, top - 63 * mm, serial_width, size=20, bold=True, min_size=10)
+        if internal_number:
+            internal_x = right - 49 * mm
+            label("NÚMERO INTERNO", internal_x, top - 55 * mm)
+            text_line(internal_number, internal_x, top - 63 * mm, 49 * mm,
+                      size=17, bold=True, min_size=9)
 
-        # alto de Observaciones ajustado al nuevo ROW_GAP
-        obs_h = max(
-            9 * mm,
-            content_h - GRID_DOWN - (ROW_H + ROW_GAP) * 4 - SIGN_H - 7 * mm
+        band_bottom = top - 82 * mm
+        cost_width = 68 * mm
+        cost_x = right - cost_width
+        c.setFillColor(colors.HexColor("#f1f1f1"))
+        c.rect(left, band_bottom, inner_width, 13 * mm, stroke=0, fill=1)
+        c.setFillColor(colors.black)
+        label("RESOLUCIÓN", left + 2 * mm, band_bottom + 9 * mm)
+        text_line(resolution_label(head.get("resolucion")), left + 2 * mm,
+                  band_bottom + 3 * mm, cost_x - left - 5 * mm, size=14, bold=True)
+        label("COSTO NETO (SIN IVA)", cost_x + 2 * mm, band_bottom + 9 * mm)
+        text_line(costo_neto_txt or "A completar", cost_x + 2 * mm, band_bottom + 3 * mm,
+                  cost_width - 4 * mm, size=18 if costo_neto_txt else 11, bold=True)
+
+        label("ACCESORIOS", left, top - 88 * mm)
+        text_line(head.get("accesorios"), left + 22 * mm, top - 88 * mm,
+                  inner_width - 22 * mm, size=8.5)
+
+        blocks = []
+        notice = _toma_observation_text(head)
+        if not notice and is_replacement:
+            notice = f"Cambio de equipo. Se entrega: {replacement_serial}."
+            if original_identity:
+                notice += f" El equipo recibido ({original_identity}) queda en SEPID."
+        if notice:
+            blocks.append({"title": "Control del equipo:", "body": notice})
+        blocks.append({
+            "title": "Trabajos realizados:",
+            "body": str(head.get("trabajos_realizados") or "").strip() or "Sin trabajos registrados.",
+        })
+        box_top = top - 92 * mm
+        box_bottom = bottom + 8 * mm
+        box_height = box_top - box_bottom
+        c.setLineWidth(0.4)
+        c.rect(left, box_bottom, inner_width, box_height, stroke=1, fill=0)
+        columns, size, leading, col_width = _layout_observation_columns(
+            blocks, inner_width, box_height, base_size=9, base_leading=3.8 * mm,
         )
+        for index, column in enumerate(columns):
+            x = left + OBS_PAD_X + index * (col_width + OBS_COL_GAP)
+            y = box_top - OBS_PAD_TOP
+            for line, bold, indent in column:
+                if line:
+                    c.setFont("Helvetica-Bold" if bold else "Helvetica", size)
+                    c.drawString(x + indent, y, line)
+                y -= leading
 
-        # r1: Cliente | Fecha | CUIT (si Particular usa CUIT del propietario)
-        cliente_rs = _customer_display_name(head)
-        cliente_legal = _first_non_empty(head.get("cliente_razon_social"), head.get("cliente"))
-        is_particular = (cliente_legal.lower() == "particular")
-        comp_cliente = cliente_rs
-        if is_particular:
-            owner_nm = (head.get("propietario_nombre") or "").strip()
-            if owner_nm:
-                comp_cliente = f"Particular - {owner_nm}"
-        label_value(inner_x, y - ROW_H, 74 * mm, ROW_H, "Cliente", comp_cliente)
-        cuit_val = None
-        if is_particular:
-            cuit_val = (head.get("propietario_doc") or "").strip()
-        else:
-            cuit_val = (head.get("cliente_cuit") or "").strip()
-        label_value(inner_x + 76 * mm, y - ROW_H, 25 * mm, ROW_H, "CUIT",
-                    cuit_val or "")
-        label_value(inner_x + 104 * mm, y - ROW_H, 66 * mm, ROW_H, "Contacto",
-            head['cliente_contacto'], bold=False)
-        
-        y -= (ROW_H + ROW_GAP)
-
-        # r2: Tipo de equipo | Marca | Modelo (agrandados; NS pasa al r3)
-        r2_gap = 2 * mm
-        r2_w1 = 64 * mm  # Tipo de equipo (antes 50mm)
-        r2_w2 = 26 * mm  # Marca
-        r2_w3 = inner_w - (r2_w1 + r2_w2 + 2 * r2_gap)  # Modelo (resto)
-        r2_x1 = inner_x
-        r2_x2 = r2_x1 + r2_w1 + r2_gap
-        r2_x3 = r2_x2 + r2_w2 + r2_gap
-
-        modelo_comp = _compose_modelo_variante(head)
-
-        label_value(r2_x1, y - ROW_H, r2_w1, ROW_H, "Tipo de equipo", head.get("equipo"))
-        label_value(r2_x2, y - ROW_H, r2_w2, ROW_H, "Marca", head.get("marca"))
-        label_value(r2_x3, y - ROW_H, r2_w3, ROW_H, "Modelo", modelo_comp or head.get("modelo"))
-        y -= (ROW_H + ROW_GAP)
-
-        # r3: Número Serie | Número interno (a la izquierda de Motivo) | Motivo | Garantía | Resolución
-        serial_comp = _compose_serial_internal(head.get("numero_serie"), head.get("numero_interno"))
-        r3_gap = 2 * mm
-        r3_w1 = 62 * mm  # mantener ancho (antes era ~62mm en r2)
-        r3_w3 = 18 * mm  # garantía (Sí/No)
-        r3_w4 = 38 * mm  # resolución
-        r3_w2 = inner_w - (r3_w1 + r3_w3 + r3_w4 + 3 * r3_gap)  # motivo (resto)
-        r3_x1 = inner_x
-        r3_x2 = r3_x1 + r3_w1 + r3_gap
-        r3_x3 = r3_x2 + r3_w2 + r3_gap
-        r3_x4 = r3_x3 + r3_w3 + r3_gap
-
-        # En un cambio de equipo este campo mostraba sólo el equipo que ingresó, que es
-        # justamente el que NO se lleva el cliente. Se muestran los dos, con la etiqueta
-        # diciendo cuál es cuál.
-        serial_label = "Número Serie | Número interno"
-        if (head.get("resolucion") or "").strip().lower() == "cambio":
-            entregado = (head.get("serial_cambio") or "").strip()
-            if entregado:
-                serial_label = "Recibido | Entregado"
-                serial_comp = f"{serial_comp}  ->  {entregado}"
-        label_value(r3_x1, y - ROW_H, r3_w1, ROW_H, serial_label, serial_comp, fsz=6.8, label_fsz=6.2)
-        label_value(r3_x2, y - ROW_H, r3_w2, ROW_H, "Motivo", head.get("motivo"))
-        garantia_txt = "Sí" if head.get("garantia") else "No"
-        label_value(r3_x3, y - ROW_H, r3_w3, ROW_H, "Garantía", garantia_txt)
-        label_value(r3_x4, y - ROW_H, r3_w4, ROW_H, "Resolución", resolution_label(head.get("resolucion")))
-        y -= (ROW_H + ROW_GAP)
-
-        # r4: Accesorios (ancho completo)
-        label_value(inner_x, y - ROW_H, inner_w, ROW_H, "Accesorios", head.get("accesorios"))
-        y -= (ROW_H + ROW_GAP)
-
-        # Observaciones (Descripción + Trabajos)
-        obs_blocks = _exit_order_observation_blocks(head)
-        try:
-            if (head.get("resolucion") or "").strip().lower() == "cambio":
-                sc_val = (head.get("serial_cambio") or "").strip()
-                if sc_val:
-                    recibido = _compose_serial_internal(
-                        head.get("numero_serie"), head.get("numero_interno")
-                    )
-                    # El cliente se lleva otro equipo y el suyo queda acá: conviene que el
-                    # papel que firma lo diga con todas las letras.
-                    aviso = f"Cambio de equipo. Se entrega: {sc_val}."
-                    if recibido:
-                        aviso += f" El equipo recibido ({recibido}) queda en SEPID."
-                    obs_blocks.insert(0, {"title": "", "body": aviso})
-        except Exception:
-            pass
-        observations_box(inner_x, y - obs_h, inner_w, obs_h, "Observaciones", obs_blocks)
-        y -= (obs_h + 2.6 * mm)
-
-        rejected_summary = head.get("presupuesto_rechazado_summary")
-        if rejected_summary:
-            try:
-                resumen_txt = (
-                    f"Neto $ {money_es(Decimal(rejected_summary.get('subtotal') or 0))}"
-                    f" | IVA 21% $ {money_es(Decimal(rejected_summary.get('iva_21') or 0))}"
-                    f" | Total $ {money_es(Decimal(rejected_summary.get('total') or 0))}"
-                )
-            except Exception:
-                resumen_txt = ""
-            if resumen_txt:
-                c.setFont("Helvetica", 6.8)
-                c.setFillColor(colors.grey)
-                c.drawString(inner_x, y, "Presupuesto rechazado:")
-                c.setFillColor(colors.black)
-                c.setFont("Helvetica-Bold", 6.8)
-                c.drawString(inner_x + 33 * mm, y, resumen_txt)
-                y -= 5.5 * mm
-
-        # Firma y costo
-        c.setFont("Helvetica", F_LABEL); c.setFillColor(colors.grey)
-        c.drawString(inner_x, y, "Recibido:")
-        c.setFillColor(colors.black); box(inner_x + 18 * mm, y - (SIGN_H/2), 60 * mm, SIGN_H)
-
-        c.setFont("Helvetica", F_LABEL); c.setFillColor(colors.grey)
-        c.drawString(inner_x + 111 * mm, y - 1 * mm, "Costo neto (SIN IVA):")
-        # Draw box and value for net cost (subtotal)
-        x_box = inner_x + 138 * mm
-        w_box = 24 * mm
-        y_box = y - (SIGN_H/2)
-        c.setFillColor(colors.black)
-        box(x_box, y_box, w_box, SIGN_H)
-        c.setFont("Helvetica-Bold", F_FIELD)
-        c.drawRightString(x_box + w_box - 1.4 * mm, y_box + 1.2 * mm, costo_neto_txt)
-
-    def draw_form(y_top, height, leyenda):
-        c.rect(margin, y_top - height, W - 2 * margin, height, stroke=1, fill=0)
-        big_title(y_top)
-        field_grid(y_top, height)
-        c.setFont("Helvetica", 7.0)
-        c.drawRightString(W - margin - 2 * mm, y_top - height + 3.5 * mm, leyenda)
         if printed_by:
-            c.drawString(margin + 6 * mm, y_top - height + 3.5 * mm, f"Impreso por: {printed_by}")
+            text_line(f"Impreso por: {printed_by}", left, bottom + 3 * mm,
+                      inner_width, size=7)
 
-    def draw_label(y_top, height):
-        c.setDash(3, 2)
-        c.line(margin, y_top, W - margin, y_top)
-        c.setDash()
-        c.rect(margin, y_top - height, W - 2 * margin, height, stroke=1, fill=0)
-        x = margin + 6 * mm
-        y = y_top - 10 * mm
+    for offset in (0, -height / 2):
+        c.saveState()
+        c.translate(0, offset)
+        draw_copy()
+        c.restoreState()
 
-        # Logo en la esquina superior derecha del recuadro de etiqueta
-        draw_logo(W - margin - 26 * mm, y_top - 10 * mm, w=24 * mm)
-
-        c.setFont("Helvetica-Bold", 13.0); c.drawString(x, y, f"OS {head['ingreso_id']}")
-        y -= 8.5 * mm
-        c.setFont("Helvetica", 10.0)
-        c.drawString(x, y, f"Cliente: {_customer_display_name(head) or '-'}"); y -= 6.5 * mm
-        serial_comp = _compose_serial_internal(head.get("numero_serie"), head.get("numero_interno"))
-        c.drawString(x, y, f"Número Serie | Número interno: {serial_comp or '-'}"); y -= 6.5 * mm
-        c.drawString(x, y, f"Equipo: {_compose_equipment_label(head) or (head.get('equipo') or '-')}"); y -= 10 * mm
-
-        c.setFont("Helvetica", F_LABEL); c.setFillColor(colors.grey)
-        c.drawString(x, y, "Recibido:")
-        c.setFillColor(colors.black); box(x + 18 * mm, y - (SIGN_H/2), 60 * mm, SIGN_H)
-
-        c.setFont("Helvetica", F_LABEL); c.setFillColor(colors.grey)
-        c.drawString(x + 118 * mm, y, "Costo Neto:")
-        # Draw box and value for net cost (subtotal)
-        x_box = x + 138 * mm
-        w_box = 24 * mm
-        y_box = y - (SIGN_H/2)
-        c.setFillColor(colors.black)
-        box(x_box, y_box, w_box, SIGN_H)
-        c.setFont("Helvetica-Bold", F_FIELD)
-        c.drawRightString(x_box + w_box - 1.4 * mm, y_box + 1.2 * mm, costo_neto_txt)
-
-        base = getattr(settings, 'PUBLIC_WEB_URL', '').rstrip('/')
-        url = f"{base}/ingresos/{head['ingreso_id']}"
-        code = qr.QrCodeWidget(url)
-        d = Drawing(60, 60); d.add(code)
-        # Correr el QR a la izquierda para no superponer con el logo
-        renderPDF.draw(d, c, W - margin - 80 * mm, y_top - height + 20 * mm)
-
-    # --- 2-2-1 ---
-    y = H - margin
-    draw_form(y, h_each_form, "ORIGINAL")
-    y -= (h_each_form + gap)
-    draw_form(y, h_each_form, "DUPLICADO")
-    y -= (h_each_form + gap)
-    draw_label(y, h_label)
-
-    c.showPage(); c.save()
-    pdf_bytes = buf.getvalue(); buf.close()
+    c.showPage()
+    c.save()
+    pdf_bytes = buf.getvalue()
+    buf.close()
     return pdf_bytes, f"Remito_{ingreso_id}.pdf"
+
+
+def combine_exit_order_pdfs(documents: list[bytes]) -> bytes:
+    """Une las hojas completas de las OS, conservando sus dos copias y el orden."""
+    pdfs = [bytes(document) for document in documents if document]
+    if not pdfs:
+        return b""
+    if len(pdfs) == 1:
+        return pdfs[0]
+
+    import fitz
+
+    with fitz.open() as combined:
+        for pdf in pdfs:
+            with fitz.open(stream=pdf, filetype="pdf") as source:
+                if source.page_count != 1:
+                    raise ValueError("Cada orden de salida debe ocupar una sola página.")
+                combined.insert_pdf(source)
+        return combined.tobytes(garbage=4, deflate=True)
 
 
 

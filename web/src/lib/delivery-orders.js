@@ -1,5 +1,56 @@
 const clean = (value) => String(value ?? "").trim();
 
+export const DELIVERY_ORDER_COMMERCIAL_SELLERS = [
+  { code: "EZE", label: "EZE Ezequiel Merino" },
+  { code: "MAX", label: "MAX Maximiliano Pereletegui" },
+  { code: "MER", label: "MER Mercado Libre" },
+  { code: "TOM", label: "TOM Tomás Pérez Ávila" },
+];
+
+export function deliveryOrderRemitoSellerCode(orders) {
+  const saleOrders = (Array.isArray(orders) ? orders : []).filter((order) =>
+    ["sale", "swap"].includes(clean(order?.deliveryType).toLowerCase()),
+  );
+  if (!saleOrders.length) return "";
+  const sellerCodes = new Set(saleOrders.map((order) => clean(order?.sellerCode).toUpperCase()));
+  if (sellerCodes.size !== 1) return "";
+  const sellerCode = Array.from(sellerCodes)[0];
+  return sellerCode && sellerCode !== "ADM" ? sellerCode : "";
+}
+
+export function deliveryOrderRemitoSellerError(orders, sellerCode) {
+  const requiresCommercialSeller = (Array.isArray(orders) ? orders : []).some((order) =>
+    ["sale", "swap"].includes(clean(order?.deliveryType).toLowerCase()),
+  );
+  if (!requiresCommercialSeller) return "";
+  const code = clean(sellerCode).toUpperCase();
+  if (!code || code === "ADM" || code.length > 4) {
+    return "Seleccione el vendedor comercial de la venta antes de generar el remito.";
+  }
+  return "";
+}
+
+export function deliveryOrderManualRemitoMetadataError(remitos, sellerCode, deliveryType = "sale") {
+  const pendingManual = (Array.isArray(remitos) ? remitos : []).filter((remito) => {
+    const point = clean(remito?.remitoNumber).match(/(?:^|[^\d])(\d{1,5})\s*-\s*\d{1,8}(?:[^\d]|$)/)?.[1];
+    return !remito?.completed && point?.padStart(5, "0") === "00001";
+  });
+  for (const remito of pendingManual) {
+    const date = clean(remito.issueDate);
+    const parsed = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : null;
+    if (!parsed || date.startsWith("0000-") || !Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+      return `Complete la fecha real del remito ${clean(remito.remitoNumber)} con una fecha válida.`;
+    }
+  }
+  if (pendingManual.length && ["sale", "swap"].includes(clean(deliveryType).toLowerCase() || "sale")) {
+    const code = clean(sellerCode).toUpperCase();
+    if (!code || code === "ADM" || code.length > 4) {
+      return "Seleccione el vendedor comercial de la venta antes de registrar el remito.";
+    }
+  }
+  return "";
+}
+
 function parseNumber(value) {
   if (value === null || value === undefined || value === "") return null;
   const parsed = Number.parseFloat(String(value).replace(",", "."));
@@ -39,6 +90,8 @@ export function deliveryOrderItemPriceCurrency(item, orderOrCurrency = "ARS") {
 // asumir VAL hace que la serie del equipo reparado no aparezca nunca en el stock consultado.
 const DEPOSIT_BY_DELIVERY_TYPE = {
   sale: "VAL",
+  // El cambio de equipos es una venta: lo que se entrega sale de VAL con un RT.
+  swap: "VAL",
   demo: "VAL",
   rental: "STL",
   service_release: "STC",
@@ -70,7 +123,7 @@ export function deliveryOrderItemRequiresPartida(item) {
 
 export function deliveryOrderItemCanOmitPartida(order, item) {
   const deliveryType = clean(order?.deliveryType).toLowerCase() || "sale";
-  return ["sale", "demo"].includes(deliveryType) && deliveryOrderItemRequiresPartida(item) === false;
+  return ["sale", "swap", "demo"].includes(deliveryType) && deliveryOrderItemRequiresPartida(item) === false;
 }
 
 function itemPartidaRows(item) {
@@ -395,6 +448,27 @@ export function deliveryOrderEquipmentContext(order) {
   return [prefix, model, identifiers].filter(Boolean).join(" - ");
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function startOfLocalDay(date) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+}
+
+/**
+ * Días que lleva una orden con el remito emitido sin que nadie apriete «Entregar». Es la misma
+ * regla del recordatorio de cada mañana (`send_delivery_pending_alerts`): cuenta desde el día en
+ * que se preparó la orden y no marca las del día, que todavía pueden salir. Devuelve 0 si no
+ * corresponde marcarla.
+ */
+export function deliveryOrderPendingDeliveryDays(order, now = new Date()) {
+  if (clean(order?.status) !== "armado_pendiente_entrega") return 0;
+  if (!clean(order?.remitoNumber)) return 0;
+  const since = new Date(order?.preparedAt || order?.createdAt || "");
+  if (Number.isNaN(since.getTime())) return 0;
+  const days = Math.round((startOfLocalDay(now) - startOfLocalDay(since)) / DAY_MS);
+  return days > 0 ? days : 0;
+}
+
 export function deliveryOrderSourceLabel(order) {
   const sheet = clean(order?.sourceSheet);
   const row = order?.sourceRow === 0 || order?.sourceRow ? `fila ${order.sourceRow}` : "";
@@ -447,13 +521,18 @@ export function deliveryOrderBejermanCustomerLabel(order) {
   return "";
 }
 
-export function deliveryOrderCommercialLabel(order) {
+// El plazo y el TC se pueden corregir después del remito y no figuran en el
+// comprobante de Bejerman: las listas los muestran para que se vea el valor vigente.
+// Las fichas que los muestran en campos propios piden la etiqueta sin ellos.
+export function deliveryOrderCommercialLabel(order, { includeTerms = true } = {}) {
+  const exchangeRate = clean(order?.commercialExchangeRate);
   return [
     clean(order?.sellerName),
     clean(order?.operationCompanyLabel),
     clean(order?.commercialCondition),
+    includeTerms ? clean(order?.commercialDeadline) : "",
     deliveryOrderPriceCurrency(order) === "USD" ? "U$S" : "$",
-    clean(order?.commercialExchangeRate) ? `TC ${clean(order?.commercialExchangeRate)}` : "",
+    includeTerms && exchangeRate ? `TC ${exchangeRate}` : "",
   ]
     .filter(Boolean)
     .join(" - ");
@@ -611,4 +690,141 @@ export function deliveryOrderAppendRentalEquipment(
 
   const nextItems = isOnlyBlank ? [newItem] : [...currentItems, newItem];
   return { items: nextItems, targetIndex, added: true };
+}
+
+// --- Cambio de equipos ('swap') ---------------------------------------------------------
+//
+// Una venta en la que el cliente deja equipos en parte de pago. Lo que se le vende va en
+// los renglones de siempre; lo recibido va al pie del RT como leyenda (si fuera renglón de
+// artículo, Bejerman lo descontaría del stock como si saliera). El cambio sale en un solo
+// RT, así que la pantalla muestra cuántos renglones ocupa. Espejo de
+// `swap_received_legend_lines` y `swap_order_print_line_count` en el backend.
+
+export const SWAP_DELIVERY_TYPE = "swap";
+export const SWAP_REMITO_MAX_PRINT_LINES = 22;
+const REMITO_LEGEND_WIDTH = 50;
+export const SWAP_RECEIVED_TITLE = "Se reciben en parte de pago:";
+
+export const SWAP_RECEIVED_STATUS_LABELS = {
+  sin_destino: "Falta definir el destino",
+  pendiente_rt: "Se aplica al emitirse el RT",
+  aplicado: "Aplicado con el RT",
+  error: "No se pudo aplicar",
+  descartado: "Liberado (orden cancelada)",
+};
+
+export function isSwapOrder(orderOrType) {
+  const deliveryType =
+    typeof orderOrType === "string" ? orderOrType : orderOrType?.deliveryType;
+  return clean(deliveryType).toLowerCase() === SWAP_DELIVERY_TYPE;
+}
+
+/** Corta un texto en renglones de hasta `width` caracteres sin partir palabras. */
+export function wrapRemitoLegend(text, width = REMITO_LEGEND_WIDTH) {
+  const lines = [];
+  String(text ?? "")
+    .split(/\r?\n/)
+    .map((paragraph) => paragraph.trim().replace(/([,;])(?=[^\s\d])/g, "$1 "))
+    .filter(Boolean)
+    .forEach((paragraph) => {
+      let current = "";
+      paragraph.split(/\s+/).forEach((word) => {
+        let rest = word;
+        while (rest.length > width) {
+          if (current) {
+            lines.push(current);
+            current = "";
+          }
+          lines.push(rest.slice(0, width));
+          rest = rest.slice(width);
+        }
+        if (!rest) return;
+        if (!current) current = rest;
+        else if (current.length + 1 + rest.length <= width) current = `${current} ${rest}`;
+        else {
+          lines.push(current);
+          current = rest;
+        }
+      });
+      if (current) lines.push(current);
+    });
+  return lines;
+}
+
+/** "OS 29012", igual que la leyenda del backend. */
+export function formatOsReference(value) {
+  const digits = String(value ?? "").replace(/\D+/g, "");
+  if (!digits) return "";
+  return `OS ${String(Number(digits)).padStart(5, "0")}`;
+}
+
+export function swapReceivedDeviceLine(device = {}) {
+  const label = clean(device.equipmentLabel) || "Equipo";
+  const serial = clean(device.equipmentSerial);
+  const internal = clean(device.equipmentInternalNumber);
+  const identifier = serial ? `NS ${serial}` : internal ? `Interno ${internal}` : "";
+  const reference = formatOsReference(device.ingresoId);
+  const line = ["-", label, identifier].filter(Boolean).join(" ");
+  return reference ? `${line} (${reference})` : line;
+}
+
+export function activeReceivedDevices(order = {}) {
+  return (order?.receivedDevices || [])
+    .filter((device) => device && clean(device.status) !== "descartado" && !device.discardedAt)
+    .slice()
+    .sort((a, b) => Number(a?.sortOrder || 0) - Number(b?.sortOrder || 0));
+}
+
+/** El pie del RT de un cambio: lo que el cliente deja en parte de pago. */
+export function swapReceivedLegendLines(order = {}) {
+  const devices = activeReceivedDevices(order);
+  if (!devices.length) return [];
+  return [SWAP_RECEIVED_TITLE, ...devices.flatMap((device) => wrapRemitoLegend(swapReceivedDeviceLine(device)))];
+}
+
+function itemPrintLines(item = {}) {
+  const partidas = (item.partidas || []).filter((partida) => clean(partida?.partida));
+  const discount = parseNumber(item.discountPercent) || 0;
+  return Math.max(1, partidas.length) * (1 + (discount > 0 ? 1 : 0));
+}
+
+/** Renglones que ocupa el RT de un cambio: leyenda general, artículos y pie de recibidos. */
+export function swapOrderPrintLineCount(order = {}) {
+  const items = (order?.items || []).filter(
+    (item) => item && (clean(item.articleCode) || clean(item.description))
+  );
+  const seenArticles = new Set();
+  let articleLegendLines = 0;
+  items.forEach((item) => {
+    const key = (clean(item.articleCode) || clean(item.description)).toLowerCase();
+    if (!key || seenArticles.has(key)) return;
+    seenArticles.add(key);
+    articleLegendLines += wrapRemitoLegend(item.remitoArticleLegend).length;
+  });
+  return (
+    wrapRemitoLegend(order?.remitoGeneralLegend).length +
+    articleLegendLines +
+    items.reduce((total, item) => total + itemPrintLines(item), 0) +
+    swapReceivedLegendLines(order).length
+  );
+}
+
+/** Resumen del estado del cambio para la grilla y el detalle. */
+export function swapOrderState(order = {}) {
+  const devices = activeReceivedDevices(order);
+  const count = (status) => devices.filter((device) => clean(device.status) === status).length;
+  const destinationsPending = count("sin_destino");
+  const errors = count("error");
+  const applied = count("aplicado");
+  return {
+    total: devices.length,
+    destinationsPending,
+    errors,
+    applied,
+    allApplied: devices.length > 0 && applied === devices.length,
+    blockedReason: "",
+    pendingReason: destinationsPending
+      ? `Falta definir el destino de ${destinationsPending} equipo(s) recibido(s). Jefatura o administración recibieron una notificación.`
+      : "",
+  };
 }

@@ -1,5 +1,7 @@
 from datetime import datetime, timezone as dt_timezone
+from unittest.mock import patch
 
+import fitz
 from django.test import SimpleTestCase, override_settings
 
 from decimal import Decimal
@@ -12,6 +14,8 @@ from service.pdf import (
     _exit_order_observation_blocks,
     _exit_order_observations,
     _layout_observation_columns,
+    combine_exit_order_pdfs,
+    render_remito_salida_pdf,
 )
 
 
@@ -84,6 +88,22 @@ class ExitOrderNetChargeTests(SimpleTestCase):
 
         self.assertEqual(neto, Decimal("173970.00"))
 
+    def test_presupuesto_anulado_y_despues_no_aplica_no_cobra_los_items(self):
+        # El cliente decidió no reparar y usar los repuestos en otro equipo: se
+        # anuló el presupuesto, la copia nueva (con los mismos ítems) pasó a
+        # 'no_aplica' al cerrar como "no se repara", y la orden de salida salía
+        # con el importe del presupuesto anulado.
+        neto = _exit_order_net_charge(
+            {
+                "resolucion": "no_reparado",
+                "quote_estado": "no_aplica",
+                "subtotal": Decimal("250000.00"),
+            },
+            {"presupuesto_rechazado_cobro_neto": None},
+        )
+
+        self.assertEqual(neto, Decimal(0))
+
     def test_sin_cobro_cargado_la_caja_va_en_blanco(self):
         neto = _exit_order_net_charge(
             {
@@ -100,8 +120,8 @@ class ExitOrderNetChargeTests(SimpleTestCase):
 class ExitOrderObservationsLayoutTests(SimpleTestCase):
     """La caja de Observaciones tiene alto fijo y el texto largo libre.
 
-    Las medidas son las que arma `render_remito_salida_pdf` para la franja del
-    formulario: 174 mm de ancho por 35,8 mm de alto.
+    Se conserva la cobertura del ajuste de texto en cajas de 174 mm de ancho
+    por 35,8 mm de alto.
     """
 
     BOX_W = 174 * mm
@@ -210,3 +230,111 @@ class ExitOrderObservationsLayoutTests(SimpleTestCase):
         )
 
         self.assertEqual(self._text(columns).strip(), "-")
+
+
+class ExitOrderCopiesTests(SimpleTestCase):
+    @staticmethod
+    def render_order(ingreso_id=29756, context=None, **changes):
+        head = {
+            "ingreso_id": ingreso_id,
+            "quote_id": 1,
+            "cliente": "TMD",
+            "equipo": "CPAP",
+            "marca": "BMC",
+            "modelo": "G2 E-20C-H-O",
+            "numero_serie": f"E212360{ingreso_id}",
+            "numero_interno": "",
+            "resolucion": "reparado",
+            "quote_estado": "aprobado",
+            "fecha_liberacion": datetime(2026, 11, 4, 12, tzinfo=dt_timezone.utc),
+            "accesorios": "Tarjeta SD",
+            "trabajos_realizados": "- Cambio de placa\n- Cambio de turbina\n- Limpieza interior y exterior",
+        }
+        head.update(changes)
+        with (
+            patch("service.pdf._get_data", return_value=(head, [])),
+            patch("service.pdf._q", return_value={"subtotal": Decimal("191520.00")}),
+            patch("service.pdf._get_empresa_facturar", return_value="SEPID"),
+            patch("service.pdf._logo_path_for_company", return_value=None),
+            patch("service.pdf.get_rejected_budget_context", return_value=context or {}),
+        ):
+            return render_remito_salida_pdf(ingreso_id, printed_by="Recepción")[0]
+
+    def test_una_os_imprime_dos_copias_iguales_y_legibles_en_una_hoja(self):
+        with fitz.open(stream=self.render_order(), filetype="pdf") as document:
+            self.assertEqual(document.page_count, 1)
+            page = document[0]
+            self.assertAlmostEqual(page.rect.width, 210 * mm, places=2)
+            self.assertAlmostEqual(page.rect.height, 297 * mm, places=2)
+            text = page.get_text()
+            for value in (
+                "OS 29756", "CPAP | BMC | G2 E-20C-H-O", "E21236029756",
+                "Reparado", "$ 191.520,00", "Cambio de turbina", "TMD", "Tarjeta SD",
+            ):
+                self.assertIn(value, text)
+            for removed in ("ORIGINAL", "DUPLICADO", "Recibido:", "Firma"):
+                self.assertNotIn(removed, text)
+            top_half = fitz.Rect(0, 0, page.rect.width, page.rect.height / 2)
+            lower_half = fitz.Rect(0, page.rect.height / 2, page.rect.width, page.rect.height)
+            self.assertEqual(page.get_text(clip=top_half), page.get_text(clip=lower_half))
+            self.assertEqual(text.count("OS 29756"), 2)
+            self.assertEqual(text.count("E21236029756"), 2)
+            self.assertEqual(text.count("$ 191.520,00"), 2)
+            spans = [span for block in page.get_text("dict")["blocks"] if "lines" in block
+                     for line in block["lines"] for span in line["spans"]]
+            self.assertGreaterEqual(next(s["size"] for s in spans if s["text"] == "OS 29756"), 28)
+            self.assertGreaterEqual(next(s["size"] for s in spans if s["text"] == "E21236029756"), 18)
+
+    def test_el_numero_interno_se_conserva_aunque_no_haya_serie(self):
+        with fitz.open(stream=self.render_order(numero_serie="", numero_interno="MG 1234"),
+                       filetype="pdf") as document:
+            self.assertIn("MG 1234", document[0].get_text())
+
+    def test_el_cambio_destaca_la_serie_a_entregar_y_conserva_la_recibida(self):
+        pdf = self.render_order(resolucion="cambio", serial_cambio="NS-NUEVO-001", numero_interno="MG 0042")
+        with fitz.open(stream=pdf, filetype="pdf") as document:
+            page = document[0]
+            text = page.get_text()
+            self.assertIn("N/S A ENTREGAR", text)
+            self.assertIn("NS-NUEVO-001", text)
+            self.assertIn("E21236029756 | MG 0042", text)
+            self.assertIn("queda en SEPID", text)
+
+    def test_el_costo_rechazado_es_el_cobro_de_revision_y_no_el_presupuesto(self):
+        for charge, expected in ((Decimal("12800"), "$ 12.800,00"), (None, "A completar")):
+            with self.subTest(charge=charge):
+                pdf = self.render_order(
+                    resolucion="no_reparado", quote_estado="rechazado",
+                    context={"presupuesto_rechazado_cobro_neto": charge},
+                )
+                with fitz.open(stream=pdf, filetype="pdf") as document:
+                    text = document[0].get_text()
+                    self.assertIn("No reparado", text)
+                    self.assertIn(expected, text)
+                    self.assertNotIn("191.520,00", text)
+
+    def test_los_lotes_conservan_una_hoja_por_os_con_sus_dos_copias(self):
+        documents = [self.render_order(ingreso_id=30001 + index) for index in range(5)]
+        for count in range(1, 6):
+            with self.subTest(count=count):
+                with fitz.open(stream=combine_exit_order_pdfs(documents[:count]), filetype="pdf") as combined:
+                    self.assertEqual(combined.page_count, count)
+                    for index, page in enumerate(combined):
+                        self.assertAlmostEqual(page.rect.width, 210 * mm, places=2)
+                        self.assertAlmostEqual(page.rect.height, 297 * mm, places=2)
+                        text = page.get_text()
+                        self.assertEqual(text.count(f"OS {30001 + index}"), 2)
+                        self.assertEqual(text.count("ORDEN DE SALIDA"), 2)
+                        for other in range(count):
+                            if other != index:
+                                self.assertNotIn(f"OS {30001 + other}", text)
+                        for half in range(2):
+                            y = half * page.rect.height / 2
+                            slot = fitz.Rect(0, y, page.rect.width, y + page.rect.height / 2)
+                            self.assertEqual(page.get_text(clip=slot).count(f"OS {30001 + index}"), 1)
+                        spans = [span for block in page.get_text("dict")["blocks"] if "lines" in block
+                                 for line in block["lines"] for span in line["spans"]
+                                 if span["text"] == f"OS {30001 + index}"]
+                        self.assertEqual(len(spans), 2)
+                        for span in spans:
+                            self.assertAlmostEqual(span["size"], 30, places=2)

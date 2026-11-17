@@ -1,0 +1,42 @@
+{
+  "checks": [
+    {
+      "database": "SBDPSEP",
+      "document": "RT R 00004-00004418",
+      "applyInsideRollback": true,
+      "persistentWrites": false,
+      "triggersFound": false,
+      "cascadeForeignKeysFound": false,
+      "result": {
+        "database_name": "SBDPSEP",
+        "status": "APPLY_VERIFIED_AND_ROLLED_BACK",
+        "verified_lines": "1",
+        "observed_test_unit_price": "13,3700",
+        "observed_test_discount": "7,5000",
+        "observed_test_line_amount": "12,3700",
+        "remaining_transaction_count": "0",
+        "persistent_backup_count": "0",
+        "original_rows_restored": "1"
+      }
+    },
+    {
+      "database": "SBDPMGBI",
+      "document": "RT R 00007-00000352",
+      "applyInsideRollback": true,
+      "persistentWrites": false,
+      "triggersFound": false,
+      "cascadeForeignKeysFound": false,
+      "result": {
+        "database_name": "SBDPMGBI",
+        "status": "APPLY_VERIFIED_AND_ROLLED_BACK",
+        "verified_lines": "1",
+        "observed_test_unit_price": "137,1777",
+        "observed_test_discount": "7,5000",
+        "observed_test_line_amount": "253,7700",
+        "remaining_transaction_count": "0",
+        "persistent_backup_count": "0",
+        "original_rows_restored": "1"
+      }
+    }
+  ]
+}

@@ -427,8 +427,9 @@ export default function QrScanCard({
   const isEntregado = estado === "entregado" || estado === "vendido_entregado";
   const swapState = getDeviceSwapState(ingreso || {}, { canSwap: true });
   // Qué equipo hay que entregar de verdad. Antes el mostrador tipeaba una serie a ciegas
-  // y sólo se enteraba del error cuando el backend devolvía 409.
-  const swapEsperado = swapState.deliveredLabel;
+  // y sólo se enteraba del error cuando el backend devolvía 409. Sólo aplica al cambio viejo,
+  // cargado en la OS: en la orden de cambio el reemplazo sale con su propio RT.
+  const swapEsperado = swapState.serialToConfirm;
   // Bajo un cambio no se emite RSS. No alcanza con `resolucion`: una parte de pago
   // sobrevive a que el técnico marque 'reparado', igual que en el backend.
   const requiereSerial =
@@ -916,7 +917,7 @@ export default function QrScanCard({
                           {estado === "vendido_pendiente_entrega" ? "Venta pendiente de entrega" : "Egreso / RSS"}
                         </div>
                         <div className="text-xs text-gray-500">
-                          Fecha de entrega: {hoyLabel} (auto). El RSS se genera en Portal/Bejerman y acá se registra la entrega.
+                          Fecha de entrega: {hoyLabel} (auto). El RSS se genera en Bejerman y acá se registra la entrega.
                         </div>
                         {deliverOk && (
                           <div className="bg-emerald-100 text-emerald-800 border border-emerald-300 rounded p-2 mt-2">
@@ -1042,6 +1043,7 @@ export default function QrScanCard({
                             className="px-3 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700"
                             onClick={() =>
                               goNuevoIngreso({
+                            device_id: device.id,
                             numero_serie: device.numero_serie || result?.normalized || code,
                             numero_interno: flags?.mg_inactivo_venta ? "" : (device.numero_interno || ""),
                             marca_id: device.marca_id,

@@ -51,6 +51,12 @@ Operativa de remitos y presupuestos
   - Sólo lo dispara la aprobación interna (Hoja de Servicio y lista de Presupuestados). La aprobación desde el Portal Cliente no lo emite.
   - Implementación: `api/service/quote_mg_notifications.py`, enganchado al final de `AprobarPresupuestoView` (`api/service/views/quotes_views.py`).
 
+- Aviso a Producción cuando se repara un Movi-vac
+  - Los aspiradores Movi-vac son de fabricación propia y Producción lleva el stock de sus repuestos. Cuando el técnico marca uno como reparado, sale un aviso por campana, mail y push con la OS, el N/S, el cliente, el técnico, los **repuestos de la versión vigente del presupuesto** (cantidad, código y descripción) y los trabajos realizados.
+  - Se reconoce por la marca o el modelo sin mirar mayúsculas, espacios ni guiones ("Movi-vac", "MOVIVAC", "Movivac A-550"). Si el presupuesto quedó rechazado no avisa: la reparación se deshace y los repuestos vuelven.
+  - Tipo `reparacion_movivac`, grupo "Producción". **Apagado por defecto para todos**: se prende por usuario desde Usuarios → Notificaciones (hoy, para Juan Manuel Peirano). A quien marca el equipo reparado no le llega su propio aviso.
+  - Implementación: `api/service/movivac_repair_notifications.py`, enganchado en `MarcarReparadoView` (`api/service/views/ingresos_views.py`).
+
 - Anular un presupuesto aprobado y aviso a Cobranzas
   - Un presupuesto aprobado se puede anular **aunque la OS ya esté liberada, entregada, alquilada, vendida o dada de baja** (antes devolvía "No se puede anular un presupuesto aprobado en un estado cerrado o vendido"). La OS conserva su estado: el error es comercial y no cambia lo que pasó con el equipo. La versión queda anulada con su motivo y se abre una copia en `pendiente` para corregir y reemitir (o marcar "No aplica").
   - Si Cobranzas ya podía facturarlo, recibe un aviso con el motivo, los importes de la versión anulada y su PDF adjunto: "No facturar" o, si la OS ya tiene factura registrada (`ingresos.factura_numero`), "Emitir nota de crédito". Cobranzas pudo facturarlo cuando:

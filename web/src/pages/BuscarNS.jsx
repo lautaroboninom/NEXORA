@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
 import { getGeneralEquipos } from "../lib/api";
 import { formatDateOnly as formatDateOnlyHelper, formatOS as formatOSHelper, tipoEquipoOf, resolveFechaIngreso, resolveFechaCreacion } from "../lib/ui-helpers";
 import DeviceIdentifier from "../components/DeviceIdentifier.jsx";
@@ -20,6 +20,8 @@ export default function BuscarNS() {
   const nav = useNavigate();
 
   useEffect(() => {
+    // Sin N/S se traía el histórico entero; abajo se vuelve al inicio.
+    if (!ns) return;
     (async () => {
       setLoading(true); setErr("");
       try {
@@ -79,6 +81,9 @@ export default function BuscarNS() {
     "tipo",
     "fecha_ingreso",
   ]);
+
+  // La búsqueda se hace desde el inicio; esta página sólo muestra resultados.
+  if (!ns) return <Navigate to="/" replace />;
 
   return (
     <div className="max-w-5xl mx-auto p-4 space-y-4">

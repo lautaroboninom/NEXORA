@@ -1,7 +1,8 @@
 // Extensiones explícitas: así este módulo también se puede importar desde los
 // tests, que corren con `node --test` sin el resolutor de Vite.
 import { RESOLUCION, estadoLabel, resolutionLabel } from "./constants.js";
-import { MG_CODE_RE, ingresoIdOf } from "./ui-helpers.js";
+import { getDeviceSwapState } from "./device-swap.js";
+import { ingresoIdOf, isMgOwned } from "./ui-helpers.js";
 
 const CLOSED_STATES = new Set([
   "entregado",
@@ -36,39 +37,48 @@ const RELEASE_READY_STATES = new Set([
   "no_se_repara",
 ]);
 
-// Motivos en los que el equipo no es del cliente (parque de alquiler, demos) o no hay
-// reparación que cobrar. Espejo de MOTIVOS_SIN_PRESUPUESTO en service/release_gate.py;
-// el enum convivió con y sin tilde, así que se aceptan las dos escrituras.
-const MOTIVOS_SIN_PRESUPUESTO = new Set([
-  "baja alquiler",
-  "reparación alquiler",
-  "reparacion alquiler",
-  "devolución demo",
-  "devolucion demo",
-  "cotización de equipo",
-  "cotizacion de equipo",
+export const RELEASE_AFTER_APPROVAL_STATES = new Set([
+  "reparado",
+  "controlado_sin_defecto",
 ]);
 
-/** ¿A esta OS hay que presupuestarle el trabajo antes de entregarla?
- *
- * Espejo de `ingreso_requiere_presupuesto()` en service/release_gate.py. Lo que no se le
- * cobra a nadie -garantías, equipos nuestros, alquileres y demos- se repara sin
- * presupuestar; el equipo de un cliente, no.
- */
-export function requierePresupuestoAprobado(row = {}) {
-  const flag = (value) => typeof value === "string"
-    ? ["1", "true", "t", "sí", "si", "yes"].includes(normalizeReleaseValue(value))
-    : Boolean(value);
-  if ([row?.garantia_fabrica, row?.garantia, row?.garantia_reparacion].some(flag)) return false;
-  if (MOTIVOS_SIN_PRESUPUESTO.has(normalizeReleaseValue(row?.motivo))) return false;
-  // Usar los mismos campos que la API: una serie con aspecto de MG no acredita propiedad.
-  if (normalizeReleaseValue(row?.mg_estado) !== "inactivo_venta"
-    && MG_CODE_RE.test(String(row?.numero_interno ?? "").trim())) return false;
-  return true;
-}
+// Espejo de ESTADOS_PRESUPUESTO_CERRADO en service/release_gate.py.
+const CLOSED_BUDGET_STATES = new Set(["aprobado", "rechazado", "no_aplica"]);
 
 export function normalizeReleaseValue(value) {
   return String(value ?? "").trim().toLowerCase();
+}
+
+// Al equipo propio no se le ofrece la orden de salida: el patrimonio de MG BIO no se
+// libera, al terminar el taller vuelve a la estantería de alquiler (`rental_shelf.py`).
+export function offersReleaseOrderOnApproval(row = {}) {
+  const estado = normalizeReleaseValue(row?.estado);
+  return RELEASE_AFTER_APPROVAL_STATES.has(estado) && !isMgOwned(row);
+}
+
+export function confirmApprovalPrintMessage(rowsOrRow) {
+  const list = Array.isArray(rowsOrRow)
+    ? rowsOrRow.filter(Boolean)
+    : rowsOrRow
+      ? [rowsOrRow]
+      : [];
+  if (list.length === 0) return "";
+  if (list.length === 1) {
+    if (normalizeReleaseValue(list[0]?.estado) === "controlado_sin_defecto") {
+      return "Este equipo ya está controlado sin defecto. ¿Imprimir orden de salida?";
+    }
+    return "Este equipo ya está reparado. ¿Imprimir orden de salida?";
+  }
+  const states = new Set(list.map((row) => normalizeReleaseValue(row?.estado)));
+  const hasReparado = states.has("reparado");
+  const hasControlado = states.has("controlado_sin_defecto");
+  if (hasControlado && !hasReparado) {
+    return `Hay ${list.length} equipos controlados sin defecto. ¿Imprimir todas las órdenes de salida juntas?`;
+  }
+  if (hasControlado && hasReparado) {
+    return `Hay ${list.length} equipos listos para salir (reparados / controlados sin defecto). ¿Imprimir todas las órdenes de salida juntas?`;
+  }
+  return `Hay ${list.length} equipos reparados. ¿Imprimir todas las órdenes de salida juntas?`;
 }
 
 export function releaseResolutionSuggestion(row = {}) {
@@ -95,12 +105,18 @@ export function getReleaseFlow(row = {}, { canManageResolution = false } = {}) {
   const isSoldDelivered = estado === "vendido_entregado";
   const needsResolution = !resolucion && !isReprint;
   const suggestedResolution = releaseResolutionSuggestion(row);
+  // Un equipo que el cliente deja en parte de pago no sale por su orden de salida: la OS se
+  // cierra con el RT de su orden de cambio, o cuando se define el destino de la parte de
+  // pago. Mismo corte que `bloqueo_por_toma` en el backend.
+  const swap = getDeviceSwapState(row, { canSwap: true });
 
   let blockedReason = "";
   if (!id) {
     blockedReason = "No se pudo identificar la OS.";
   } else if (row?.derivacion_activa && !isReprint) {
     blockedReason = "El equipo sigue derivado. Marcá la derivación como devuelta antes de liberarlo.";
+  } else if (swap.releaseBlockedReason && !isReprint) {
+    blockedReason = swap.releaseBlockedReason;
   } else if (CLOSED_STATES.has(estado) && !isReprint) {
     blockedReason = `El equipo ya está en estado ${estadoLabel(estado)}.`;
   } else if (["presupuestado", "emitido"].includes(presupuesto) && !isReprint) {
@@ -110,16 +126,12 @@ export function getReleaseFlow(row = {}, { canManageResolution = false } = {}) {
     // el lote, que comparte este mismo flujo.
     blockedReason = "El presupuesto está emitido y todavía sin aprobar. Aprobalo o rechazalo antes de liberar.";
   } else if (
-    !["aprobado", "rechazado", "no_aplica"].includes(presupuesto)
-    && ["reparado", "controlado_sin_defecto"].includes(estado)
+    !CLOSED_BUDGET_STATES.has(presupuesto)
+    && (RELEASE_READY_STATES.has(estado) || resolucion)
     && !isReprint
-    && requierePresupuestoAprobado(row)
   ) {
-    // Y el que ni siquiera se emitió tampoco: se intervino el equipo de un cliente, sin
-    // garantía, y no hay nada aprobado que facturar (reparación o revisión técnica).
-    // Se destraba emitiendo y aprobando el presupuesto, o marcándolo "No aplica" si el
-    // trabajo no se cobra.
-    blockedReason = "Esta orden no tiene presupuesto y el equipo es de un cliente. Emitilo y hacelo aprobar, o marcá el presupuesto como “No aplica” si no se cobra.";
+    // Una garantía o un trabajo sin cargo también necesitan el cierre explícito.
+    blockedReason = "El presupuesto todavía no está cerrado. Emitilo y registrá su aprobación o rechazo antes de liberar. Si corresponde a garantía, emitilo por $0 y aprobalo.";
   } else if (needsResolution && !RELEASE_READY_STATES.has(estado)) {
     blockedReason = "Todavía falta cerrar la reparación o definir una resolución de salida.";
   }

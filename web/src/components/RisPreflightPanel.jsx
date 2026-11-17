@@ -176,19 +176,66 @@ function ArticleSearch({ issue, onApplyArticle }) {
   );
 }
 
+export function DeviceIdentityConflict({ fix = {}, candidates = [], onReload }) {
+  const rows = candidates.length ? candidates : (fix.candidates || fix.device_candidates || []);
+  const devices = rows.length ? rows : fix.device_id ? [{ id: fix.device_id }] : [];
+  return (
+    <div className="mt-3 rounded border border-red-200 bg-white p-3 text-sm text-gray-800">
+      <p>Revise la ficha del equipo para corregir los datos o unificar duplicados. Después vuelva a consultar el equipo en este ingreso.</p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        {devices.map((candidate, index) => {
+          const deviceId = candidate.device_id || candidate.id;
+          if (!deviceId) return null;
+          const description = [candidate.tipo_equipo, candidate.marca, candidate.modelo].filter(Boolean).join(" · ");
+          return (
+            <a
+              key={`${deviceId}-${index}`}
+              className="rounded border border-blue-600 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+              href={`/equipos?edit_device_id=${encodeURIComponent(deviceId)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Revisar equipo #{deviceId}{description ? `: ${description}` : ""}
+            </a>
+          );
+        })}
+        {!devices.length && (
+          <a
+            className="rounded border border-blue-600 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+            href={`/equipos?q=${encodeURIComponent(fix.numero_serie || "")}`}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Revisar equipos
+          </a>
+        )}
+        {onReload && <button type="button" className="rounded border border-gray-300 px-3 py-1.5 text-xs font-semibold hover:bg-gray-50" onClick={onReload}>Volver a consultar</button>}
+      </div>
+    </div>
+  );
+}
+
 /**
  * El equipo ya tiene una orden de servicio abierta.
  *
- * Casi siempre es que no se tildó la entrega anterior, no que el equipo esté dos veces en el
- * taller. Por eso esto no frena el remito: informa, y ofrece el camino corto para arreglarlo
- * —preguntarle a Bejerman si el equipo salió— sin obligar a nadie a salir de la pantalla con
- * el cliente esperando.
+ * Tres casos, que decide el backend (`fix.blocking` / `fix.needs_confirmation` /
+ * `fix.confirmed`):
+ * - Es la misma entrada cargada dos veces (la OS es del mismo día, o se movió hace poco y el
+ *   equipo sigue en el taller): no hay nada que confirmar, hay que abrir esa OS.
+ * - Es una OS vieja y quieta: casi siempre una entrega que no se registró. El remito sale si el
+ *   operador confirma que el equipo salió y volvió. Hasta el 19/10/2026 salía sin preguntar, y
+ *   por ahí pasó la recarga de un CPAP que estaba en el taller.
+ * - Ya confirmado: el remito sale y ese renglón va sin número de OS.
+ *
+ * En los tres queda el camino corto para arreglar la OS vieja —preguntarle a Bejerman si el
+ * equipo salió— sin obligar a nadie a salir de la pantalla con el cliente esperando.
  */
-function OpenIngresoConflict({ issue, onResolved }) {
+function OpenIngresoConflict({ issue, onResolved, onConfirmReingreso }) {
   const fix = issue?.fix || {};
   const [evidence, setEvidence] = useState(null);
   const [loading, setLoading] = useState(false);
   const [resolving, setResolving] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState("");
   const [resolved, setResolved] = useState("");
 
@@ -229,15 +276,36 @@ function OpenIngresoConflict({ issue, onResolved }) {
 
   const documents = Array.isArray(evidence?.documents) ? evidence.documents : [];
   const found = evidence?.status === "found" && documents.length > 0;
+  const osLabel = fix.conflicting_os || fix.conflicting_ingreso_id;
+
+  const confirmar = async () => {
+    setConfirming(true);
+    setError("");
+    try {
+      await onConfirmReingreso?.(fix);
+    } catch (err) {
+      setError(err?.data?.detail || err?.message || "No se pudo confirmar el reingreso.");
+    } finally {
+      setConfirming(false);
+    }
+  };
 
   return (
     <div className="mt-3 rounded border border-amber-300 bg-white p-2">
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-700">
         <span>
-          Orden anterior: <b>OS {fix.conflicting_os || fix.conflicting_ingreso_id}</b>
+          Orden anterior:{" "}
+          <a
+            href={`/ingresos/${fix.conflicting_ingreso_id}`}
+            target="_blank"
+            rel="noreferrer"
+            className="font-semibold underline underline-offset-2"
+          >
+            OS {osLabel}
+          </a>
         </span>
         {fix.conflicting_fecha_ingreso && <span>Ingresada el {fix.conflicting_fecha_ingreso}</span>}
-        {fix.conflicting_estado && <span>Estado: {fix.conflicting_estado}</span>}
+        {fix.conflicting_estado && <span>Estado: {String(fix.conflicting_estado).replace(/_/g, " ")}</span>}
         {fix.conflicting_cliente && <span>Cliente: {fix.conflicting_cliente}</span>}
       </div>
 
@@ -248,6 +316,16 @@ function OpenIngresoConflict({ issue, onResolved }) {
       ) : (
         <>
           <div className="mt-2 flex flex-wrap gap-2">
+            {fix.needs_confirmation && onConfirmReingreso && (
+              <button
+                type="button"
+                className="rounded border border-amber-600 bg-white px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-60"
+                disabled={confirming || loading || resolving}
+                onClick={confirmar}
+              >
+                {confirming ? "Confirmando..." : "El equipo salió y volvió: es un ingreso nuevo"}
+              </button>
+            )}
             <button
               type="button"
               className="rounded border border-gray-300 bg-white px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-60"
@@ -284,14 +362,17 @@ function OpenIngresoConflict({ issue, onResolved }) {
 
           {evidence && !found && (
             <div className="mt-2 text-xs text-gray-700">
-              {evidence.reason ||
-                "Bejerman no muestra ningún remito de salida posterior. El aviso le llega a jefatura para que lo resuelva."}
+              {evidence.reason || "Bejerman no muestra ningún remito de salida posterior."}
             </div>
           )}
 
           {!evidence && !loading && (
             <div className="mt-2 text-xs text-gray-600">
-              Puede emitir el remito igual: ese renglón sale sin número de OS y jefatura recibe el aviso.
+              {fix.blocking
+                ? `No se puede cargar de nuevo: quitá este equipo de la lista y abrí la OS ${osLabel}.`
+                : fix.confirmed
+                  ? "Confirmado: el remito se emite, ese renglón sale sin número de OS y jefatura recibe el aviso."
+                  : `Si es el mismo equipo que está en el taller, quitalo de la lista y abrí la OS ${osLabel}.`}
             </div>
           )}
         </>
@@ -302,9 +383,10 @@ function OpenIngresoConflict({ issue, onResolved }) {
   );
 }
 
-function IssueRow({ issue, onApplyCustomer, onApplyArticle, onEditItem, onConflictResolved }) {
+function IssueRow({ issue, onApplyCustomer, onApplyArticle, onEditItem, onConflictResolved, onConfirmReingreso }) {
   const candidates = Array.isArray(issue?.candidates) ? issue.candidates : [];
   const isConflict = issue?.fix?.type === "open_ingreso_conflict";
+  const isDeviceIdentity = issue?.fix?.type === "device_identity_conflict";
   const isCustomer = !isConflict && (issue?.fix?.type === "customer" || issue?.scope === "cliente");
   const isArticle = !isConflict && (issue?.fix?.type === "article_mapping" || issue?.scope === "articulo");
   return (
@@ -326,7 +408,8 @@ function IssueRow({ issue, onApplyCustomer, onApplyArticle, onEditItem, onConfli
           </button>
         )}
       </div>
-      {candidates.length > 0 && (
+      {isDeviceIdentity && <DeviceIdentityConflict fix={issue.fix} candidates={candidates} onReload={onConflictResolved} />}
+      {!isDeviceIdentity && candidates.length > 0 && (
         <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2">
           {candidates.map((candidate, index) =>
             isCustomer ? (
@@ -357,7 +440,13 @@ function IssueRow({ issue, onApplyCustomer, onApplyArticle, onEditItem, onConfli
         </div>
       )}
       {isArticle && <ArticleSearch issue={issue} onApplyArticle={onApplyArticle} />}
-      {isConflict && <OpenIngresoConflict issue={issue} onResolved={onConflictResolved} />}
+      {isConflict && (
+        <OpenIngresoConflict
+          issue={issue}
+          onResolved={onConflictResolved}
+          onConfirmReingreso={onConfirmReingreso}
+        />
+      )}
     </div>
   );
 }
@@ -371,6 +460,7 @@ export default function RisPreflightPanel({
   onApplyArticle,
   onEditItem,
   onConflictResolved,
+  onConfirmReingreso,
   disabled = false,
   documentLabel = "RIS",
   actionLabel = "Emitir RIS",
@@ -447,6 +537,7 @@ export default function RisPreflightPanel({
               onApplyArticle={onApplyArticle}
               onEditItem={onEditItem}
               onConflictResolved={onConflictResolved}
+              onConfirmReingreso={onConfirmReingreso}
             />
           ))}
         </div>

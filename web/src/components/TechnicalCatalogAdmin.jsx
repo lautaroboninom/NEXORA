@@ -29,7 +29,7 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
   const [requests, setRequests] = useState([]);
   const [rate, setRate] = useState(newRate);
   const [diagnostic, setDiagnostic] = useState("");
-  const [fixedPrice, setFixedPrice] = useState({ trabajo_id: "", precio_final: "" });
+  const [workPrice, setWorkPrice] = useState({ trabajo_id: "", precio: "" });
   const [newWork, setNewWork] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -185,14 +185,14 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
           </form>
           <ul className="text-sm space-y-1 mt-3">{data.tarifas.map((row) => <li key={row.id}><button type="button" className="text-blue-700 underline text-left" onClick={() => setRate(editableRate(row))}>{row.alcance}</button>: primera hora $ {row.primera_hora}; de la 2.ª a la 6.ª $ {row.hora_adicional}; desde la 7.ª $ {row.hora_desde_septima ?? row.hora_adicional}</li>)}</ul>
         </section>
-        <section><h3 className="font-semibold mb-2">Precios finales por reparación</h3>
-          <p className="text-sm text-slate-600 mb-3">Cubren todos los repuestos y la mano de obra de la orden. Se cobran una sola vez por reparación, sin sumar las horas. Dejá el importe vacío para retirar el precio fijo de un trabajo.</p>
-          <form className="flex flex-wrap gap-3 items-end" onSubmit={(e) => { e.preventDefault(); run(() => saveTechnicalRates(fixedPrice)); }}>
-            <label className="text-sm">Trabajo<select required className="block border rounded p-2" value={fixedPrice.trabajo_id} onChange={(e) => { const row = data.precios_finales.find((work) => String(work.id) === e.target.value); setFixedPrice({ trabajo_id: e.target.value, precio_final: row?.precio_final ?? "" }); }}><option value="">Seleccionar trabajo</option>{data.precios_finales.map((row) => <option key={row.id} value={row.id}>{row.nombre}{!row.activo ? " (inactivo)" : ""}</option>)}</select></label>
-            <label className="text-sm">Precio final<input type="number" step="0.01" min="0" className="block border rounded p-2 w-40" value={fixedPrice.precio_final} onChange={(e) => setFixedPrice({ ...fixedPrice, precio_final: e.target.value })} /></label>
-            <button disabled={busy} className="border rounded px-3 py-2">Guardar precio final</button>
+        <section><h3 className="font-semibold mb-2">Precios de los trabajos</h3>
+          <p className="text-sm text-slate-600 mb-3">Se usan cuando un presupuesto se cobra por trabajos: cada trabajo realizado suma su precio y los repuestos se cobran aparte. En cada presupuesto se pueden corregir. Dejá el importe vacío si el trabajo no tiene precio fijo.</p>
+          <form className="flex flex-wrap gap-3 items-end" onSubmit={(e) => { e.preventDefault(); run(async () => { await saveTechnicalRates(workPrice); setWorkPrice({ trabajo_id: "", precio: "" }); }); }}>
+            <label className="text-sm">Trabajo<select required className="block border rounded p-2" value={workPrice.trabajo_id} onChange={(e) => { const row = data.precios_trabajos.find((work) => String(work.id) === e.target.value); setWorkPrice({ trabajo_id: e.target.value, precio: row?.precio ?? "" }); }}><option value="">Seleccionar trabajo</option>{data.precios_trabajos.map((row) => <option key={row.id} value={row.id}>{row.nombre}{!row.activo ? " (inactivo)" : ""}</option>)}</select></label>
+            <label className="text-sm">Precio del trabajo<input type="number" step="0.01" min="0.01" className="block border rounded p-2 w-40" value={workPrice.precio} onChange={(e) => setWorkPrice({ ...workPrice, precio: e.target.value })} placeholder="Sin precio" /></label>
+            <button disabled={busy} className="border rounded px-3 py-2">Guardar precio</button>
           </form>
-          <ul className="text-sm mt-3 space-y-1">{data.precios_finales.filter((row) => row.precio_final != null).map((row) => <li key={row.id}>{row.nombre}: $ {row.precio_final}</li>)}</ul>
+          <ul className="text-sm mt-3 space-y-1">{data.precios_trabajos.filter((row) => row.precio != null).map((row) => <li key={row.id}><button type="button" className="text-blue-700 underline text-left" onClick={() => setWorkPrice({ trabajo_id: String(row.id), precio: row.precio })}>{row.nombre}</button>: {Number(row.precio).toLocaleString("es-AR", { style: "currency", currency: "ARS" })}</li>)}</ul>
         </section>
         <form className="flex flex-wrap gap-3 items-end" onSubmit={(e) => { e.preventDefault(); run(() => saveTechnicalRates({ diagnostico_limpieza: diagnostic })); }}>
           <label className="text-sm">Diagnóstico y limpieza sin falla · tarifa general<input required type="number" min="0" step="0.01" className="block border rounded p-2 w-40" value={diagnostic} onChange={(e) => setDiagnostic(e.target.value)} /></label>

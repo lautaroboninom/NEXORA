@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { Plus, Search, Trash2, X } from "lucide-react";
 import { getBejermanRemitosBySerial, postDeliveryOrderRemitos } from "../lib/api";
+import {
+  DELIVERY_ORDER_COMMERCIAL_SELLERS,
+  deliveryOrderManualRemitoMetadataError,
+  isSwapOrder,
+  swapReceivedLegendLines,
+} from "../lib/delivery-orders";
 import { ResponsiveModalOverlay, ResponsiveModalPanel } from "./Responsive.jsx";
 
 const ALLOWED_POINTS_OF_SALE = new Set(["00001", "00004", "00007"]);
@@ -148,6 +154,7 @@ function initializeManualState(order, units) {
     draftRemito({
       remitoNumber: clean(remito?.remitoNumber),
       completed: Boolean(clean(remito?.remitoNumber)) && persistedRemitoCompleted(remito),
+      issueDate: clean(remito?.issueDate),
     }),
   );
   const partial = clean(order?.remitoSetStatus).toLowerCase() === "partial";
@@ -264,6 +271,7 @@ function remitoShortLabel(draft, index) {
 export default function DeliveryOrderManualRemitoModal({ open, order, onClose, onSaved }) {
   const [drafts, setDrafts] = useState([draftRemito()]);
   const [allocationValues, setAllocationValues] = useState({});
+  const [sellerCode, setSellerCode] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   // El operador tiene el equipo, no el número: se busca en Bejerman por serie o MG.
@@ -277,6 +285,9 @@ export default function DeliveryOrderManualRemitoModal({ open, order, onClose, o
     const initialized = initializeManualState(order, units);
     setDrafts(initialized.drafts);
     setAllocationValues(initialized.allocationValues);
+    const persistedSeller = persistedOrderRemitos(order).find((remito) => clean(remito?.sellerCode))?.sellerCode;
+    const seller = clean(persistedSeller || order?.sellerCode).toUpperCase();
+    setSellerCode(seller === "ADM" ? "" : seller);
     setSaving(false);
     setError("");
     setLookupQuery("");
@@ -294,7 +305,19 @@ export default function DeliveryOrderManualRemitoModal({ open, order, onClose, o
   }, [open, onClose, saving]);
 
   const mode = useMemo(() => remitoMode(drafts), [drafts]);
+  const requiresCommercialSeller = ["sale", "swap"].includes(clean(order?.deliveryType).toLowerCase() || "sale");
+  const sellerOptions = useMemo(() => {
+    const options = [...DELIVERY_ORDER_COMMERCIAL_SELLERS];
+    if (sellerCode && !options.some((seller) => seller.code === sellerCode)) {
+      options.push({ code: sellerCode, label: clean(order?.sellerName) || sellerCode });
+    }
+    return options;
+  }, [sellerCode, order?.sellerName]);
   const partialRecovery = clean(order?.remitoSetStatus).toLowerCase() === "partial";
+  const persistedSellerCode = clean(
+    persistedOrderRemitos(order).find((remito) => clean(remito?.sellerCode))?.sellerCode || order?.sellerCode,
+  ).toUpperCase();
+  const sellerSelectionLocked = partialRecovery && Boolean(persistedSellerCode) && persistedSellerCode !== "ADM";
   const requiresAllocations = drafts.length > 1 && mode === "register";
   const invalidAllocationUnits = useMemo(
     () => (requiresAllocations ? allocationValidation(units, drafts, allocationValues) : []),
@@ -360,6 +383,13 @@ export default function DeliveryOrderManualRemitoModal({ open, order, onClose, o
     setError("");
   };
 
+  const updateRemitoDate = (id, issueDate) => {
+    setDrafts((current) => current.map((draft) => (
+      draft.id === id && !draft.completed ? { ...draft, issueDate } : draft
+    )));
+    setError("");
+  };
+
   const removeRemito = (id) => {
     setDrafts((current) => (
       current.length > 1 ? current.filter((draft) => draft.id !== id || draft.completed) : current
@@ -399,6 +429,11 @@ export default function DeliveryOrderManualRemitoModal({ open, order, onClose, o
       setError("No mezcle remitos manuales 00001 con remitos existentes 00004/00007 en la misma registración.");
       return;
     }
+    const metadataError = deliveryOrderManualRemitoMetadataError(drafts, sellerCode, order.deliveryType);
+    if (metadataError) {
+      setError(metadataError);
+      return;
+    }
     if (requiresAllocations) {
       if (!units.length || units.some((unit) => !unit.itemId)) {
         setError("No se pueden distribuir los artículos porque falta su identificador. Cierre el modal, actualice la orden y vuelva a intentar.");
@@ -425,6 +460,7 @@ export default function DeliveryOrderManualRemitoModal({ open, order, onClose, o
     try {
       const payload = {
         remitos: remitoPayload(drafts, units, allocationValues, requiresAllocations),
+        ...(mode === "register" && requiresCommercialSeller ? { sellerCode } : {}),
       };
       const result = await postDeliveryOrderRemitos(order.id, payload);
       if (result?.success === false) {
@@ -473,6 +509,20 @@ export default function DeliveryOrderManualRemitoModal({ open, order, onClose, o
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">
+          {isSwapOrder(order) && (
+            // El RT cargado a mano tiene que decir lo mismo que el que emite NEXORA: al
+            // registrarlo se aplica la toma de los equipos recibidos.
+            <div className="mb-4 rounded border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">
+              <div className="font-medium">Cambio de equipos: un solo RT, con esta leyenda al pie.</div>
+              <pre className="mt-1 whitespace-pre-wrap rounded border bg-white p-2 font-mono text-xs text-gray-800">
+                {swapReceivedLegendLines(order).join("\n")}
+              </pre>
+              <div className="mt-1 text-xs">
+                Al registrarlo, los equipos con destino definido pasan a SEPID. Si alguno queda pendiente,
+                jefatura o administración recibe una notificación y completa su toma después del RT.
+              </div>
+            </div>
+          )}
           {suggestedDraftCount(order) > 1 && (
             <div className="mb-4 rounded border border-sky-200 bg-sky-50 px-3 py-2 text-sm text-sky-900">
               {partialRecovery
@@ -609,9 +659,42 @@ export default function DeliveryOrderManualRemitoModal({ open, order, onClose, o
                     </button>
                   )}
                 </div>
+                {!["00004", "00007"].includes(pointOfSaleFromRemito(draft.remitoNumber)) && (
+                  <label className="mt-3 block text-sm">
+                    <span className="mb-1 block text-xs font-semibold uppercase text-gray-500">Fecha real del remito</span>
+                    <input
+                      type="date"
+                      value={draft.issueDate}
+                      onChange={(event) => updateRemitoDate(draft.id, event.target.value)}
+                      disabled={saving || draft.completed}
+                      required={!draft.completed}
+                      className={`h-10 w-full rounded border px-3 text-sm sm:w-52 ${draft.completed ? "bg-gray-100 text-gray-700" : "bg-white"}`}
+                    />
+                    {!draft.completed && (
+                      <span className="mt-1 block text-xs text-gray-600">Use la fecha impresa en el comprobante. Se registrará con esa fecha en Bejerman.</span>
+                    )}
+                  </label>
+                )}
               </div>
             ))}
           </div>
+
+          {requiresCommercialSeller && mode !== "existing" && (
+            <label className="mt-4 block rounded border bg-gray-50 p-3 text-sm">
+              <span className="mb-1 block text-xs font-semibold uppercase text-gray-500">Vendedor comercial</span>
+              <select
+                value={sellerCode}
+                onChange={(event) => { setSellerCode(event.target.value); setError(""); }}
+                disabled={saving || sellerSelectionLocked}
+                required
+                className="h-10 w-full rounded border bg-white px-3 text-sm sm:max-w-sm"
+              >
+                <option value="">Seleccione el vendedor</option>
+                {sellerOptions.map((seller) => <option key={seller.code} value={seller.code}>{seller.label}</option>)}
+              </select>
+              <span className="mt-1 block text-xs text-gray-600">La venta quedará asignada a este comercial en NEXORA y Bejerman.</span>
+            </label>
+          )}
 
           {!partialRecovery && (
             <button

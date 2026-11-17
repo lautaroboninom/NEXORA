@@ -35,6 +35,11 @@ from ..bejerman_delivery import (
 )
 from ..bejerman_remito_lookup import search_remitos_by_serial
 from ..delivery_remito_jobs import enqueue_remito_job, get_remito_job
+from ..delivery_order_swaps import (
+    retry_swap_application,
+    set_received_device_destination,
+    swap_candidates,
+)
 from ..delivery_orders import (
     DeliveryOrderError,
     cancel_order,
@@ -198,7 +203,14 @@ class DeliveryOrderPreparedView(DeliveryOrderPermissionMixin, APIView):
 
     def post(self, request, order_id):
         try:
-            return Response(mark_prepared(order_id, _actor_id(request), (request.data or {}).get("remitoNumber")))
+            payload = request.data or {}
+            return Response(mark_prepared(
+                order_id,
+                _actor_id(request),
+                payload.get("remitoNumber"),
+                issue_date=payload.get("issueDate"),
+                seller_code=payload.get("sellerCode"),
+            ))
         except Exception as exc:
             return _error_response(exc)
 
@@ -351,6 +363,46 @@ class DeliveryOrderItemPartidasView(DeliveryOrderPermissionMixin, APIView):
         partidas = payload.get("partidas") if isinstance(payload, dict) else None
         try:
             return Response(update_item_partidas(order_id, item_id, _actor_id(request), partidas or []))
+        except Exception as exc:
+            return _error_response(exc)
+
+
+class DeliveryOrderSwapCandidatesView(DeliveryOrderPermissionMixin, APIView):
+    """OS del cliente que pueden entrar en un cambio de equipos, con el motivo si no."""
+
+    def get(self, request):
+        params = request.query_params
+        try:
+            return Response(
+                swap_candidates(
+                    customer_id=params.get("customerId") or params.get("customer_id"),
+                    company_key=params.get("companyKey") or params.get("company_key"),
+                    order_id=params.get("orderId") or params.get("order_id") or None,
+                    actor_user_id=_actor_id(request),
+                )
+            )
+        except Exception as exc:
+            return _error_response(exc)
+
+
+class DeliveryOrderReceivedDeviceView(DeliveryOrderPermissionMixin, APIView):
+    """Define el destino de un equipo recibido en parte de pago, antes del RT."""
+
+    def patch(self, request, order_id, received_id):
+        try:
+            return Response(
+                set_received_device_destination(order_id, received_id, request.data or {}, _actor_id(request))
+            )
+        except Exception as exc:
+            return _error_response(exc)
+
+
+class DeliveryOrderSwapApplyView(DeliveryOrderPermissionMixin, APIView):
+    """Reintenta la toma de los equipos recibidos que no se pudo aplicar con el RT."""
+
+    def post(self, request, order_id):
+        try:
+            return Response(retry_swap_application(order_id, _actor_id(request)))
         except Exception as exc:
             return _error_response(exc)
 

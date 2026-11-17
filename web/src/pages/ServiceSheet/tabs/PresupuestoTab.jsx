@@ -4,6 +4,11 @@ import { useEffect, useRef, useState } from "react";
 import { getQuotePdfInfo, resolveApiUrl } from "../../../lib/api";
 import RejectedBudgetChargeModal from "../../../components/RejectedBudgetChargeModal";
 import AnularPresupuestoModal from "../../../components/AnularPresupuestoModal";
+import RepuestoCreateModal from "../../../components/RepuestoCreateModal";
+import GarantiaNotice from "../GarantiaNotice";
+import { useAuth } from "../../../context/AuthContext";
+import { normalizeRole } from "../../../lib/authz";
+import { can, PERMISSION_CODES } from "../../../lib/permissions";
 import { formatDateTime as formatDateTimeHelper, isMgOwned } from "../../../lib/ui-helpers";
 import {
   getQuote,
@@ -20,15 +25,18 @@ import {
   postQuoteNoAplica,
   postQuoteQuitarNoAplica,
   getRepuestosCatalogo,
+  getRepuestosStockPermisos,
 } from "../../../lib/api";
+
+import {
+  RELEASE_AFTER_APPROVAL_STATES,
+  offersReleaseOrderOnApproval,
+} from "../../../lib/release-flow";
 
 const DEFAULT_FORMA_PAGO = "30 F.F.";
 const DEFAULT_PLAZO_ENTREGA_TXT = "< 5 D\u00cdAS H\u00c1BILES";
 const DEFAULT_GARANTIA_TXT = "90 D\u00cdAS";
 const DEFAULT_MANT_OFERTA_TXT = "7 D\u00cdAS";
-
-// Estados con el trabajo terminado: al aprobar el presupuesto ya se puede liberar.
-const RELEASE_AFTER_APPROVAL_STATES = new Set(["reparado", "controlado_sin_defecto"]);
 
 function normalizeQuoteEstado(estado) {
   const value = String(estado || "").trim();
@@ -107,15 +115,67 @@ function avisoCobranzasMessage(aviso) {
   };
 }
 
+function StockAssignment({ item, deposito, partida, disabled, onDepositChange, onPartidaChange, onBlur }) {
+  const stock = item.stock;
+  // Los usados no existen en Bejerman: su único depósito es el taller de NEXORA.
+  const usado = stock?.tipo_articulo === "usado";
+  const depositoEfectivo = usado ? "TALLER" : (deposito || "VAL");
+  const depositStock = stock?.stock_depositos?.find((row) => row.deposito === depositoEfectivo);
+  const available = depositStock?.disponible;
+  const shortage = available != null && Number(item.qty) > Number(available) && Number(item.qty) > 0;
+  const listId = `partidas-presupuesto-${item.id || "nuevo"}-${depositoEfectivo}`;
+  // Bejerman devuelve los lotes ordenados del más viejo al más nuevo (vencimiento o ingreso).
+  const lotes = (depositStock?.partidas || []).filter((lot) => Number(lot.disponible ?? 0) > 0);
+  const fechaLote = (value) => (value ? String(value).slice(0, 10).split("-").reverse().join("/") : "sin fecha");
+  return (
+    <div className="w-40 max-w-full space-y-1">
+      <select className="w-full min-w-0 rounded border p-1" aria-label={`Depósito de ${item.descripcion || "repuesto"}`} value={depositoEfectivo} onChange={onDepositChange} disabled={disabled || usado}>
+        {usado ? <option value="TALLER">Taller · Usados</option> : (
+          <>
+            <option value="VAL">VAL · Venta / compras</option>
+            <option value="SAR">SAR · Repuestos</option>
+          </>
+        )}
+      </select>
+      {!usado && (stock?.controla_partida || partida) ? (
+        <>
+          <input className="w-full rounded border p-1" aria-label={`Partida de ${item.descripcion || "repuesto"}`} placeholder="Seleccionar o ingresar partida" list={listId} value={partida || ""} onChange={onPartidaChange} onBlur={onBlur} disabled={disabled} />
+          <datalist id={listId}>{lotes.map((lot, index) => <option key={lot.partida} value={lot.partida}>{`${index === 0 ? "Más antigua · " : ""}Vto./ingreso ${fechaLote(lot.fecha_vto_ingreso)} · Disponible: ${lot.disponible ?? "sin datos"}`}</option>)}</datalist>
+          {lotes[0] && !partida ? <div className="text-xs text-slate-500">Usar primero: {lotes[0].partida}</div> : null}
+        </>
+      ) : null}
+      {stock?.controla_stock === false ? <div className="text-xs text-slate-500">Artículo sin control de stock</div> : (
+        <div className={`text-xs ${shortage ? "text-amber-800" : "text-slate-600"}`}>
+          {available == null ? "Stock pendiente de confirmar" : `Disponible: ${available}`}
+          {stock?.reservado_nexora > 0 ? <span className="block">Otras reservas: {stock.reservado_nexora}</span> : null}
+          {stock?.estado_sync === "desactualizado" ? <span className="block text-amber-800">La lectura necesita actualizarse.</span> : null}
+          {shortage ? <span className="block">Faltante; podés continuar.</span> : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeCosts, money, isCotizacion, refreshIngreso, setErr, onOpenReleaseModal }) {
+  const { user } = useAuth();
+  const role = normalizeRole(user?.rol);
+  const hasRepuestosManagePermission = can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE);
+  const canManageRepuestos = hasRepuestosManagePermission && ["jefe", "jefe_veedor", "jefe_suplente"].includes(role);
+  const canEditRepuestoCost = canManageRepuestos && can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_VIEW_COSTS);
+  const isTech = role === "tecnico";
+  const [repuestoCreatePermission, setRepuestoCreatePermission] = useState(null);
+  const [repuestoCreateContext, setRepuestoCreateContext] = useState(null);
+  const newRepDescriptionRef = useRef(null);
   const tituloDoc = isCotizacion ? "cotización" : "presupuesto";
   const tituloDocCap = isCotizacion ? "Cotización" : "Presupuesto";
-  const garantiaTrabajos = (data?.garantia_reparacion_trabajos || "").trim();
 
   const [qErr, setQErr] = useState("");
   const [qLoading, setQLoading] = useState(false);
   const [quote, setQuote] = useState(null);
   const [itemDrafts, setItemDrafts] = useState({});
+  const itemDraftsRef = useRef({});
+  const quoteWriteQueue = useRef(Promise.resolve());
+  const [savingItems, setSavingItems] = useState(0);
   const [repOptions, setRepOptions] = useState([]);
   const [repQuery, setRepQuery] = useState("");
   const [repListOpen, setRepListOpen] = useState(false);
@@ -143,15 +203,21 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   const [quoteNotice, setQuoteNotice] = useState("");
   const [quoteWarning, setQuoteWarning] = useState("");
 
-  const [nuevoRep, setNuevoRep] = useState({ repuesto_id: "", repuesto_codigo: "", descripcion: "", qty: "1", costo_u_neto: "", multiplicador: null, precio_u: "" });
+  const [nuevoRep, setNuevoRep] = useState({ repuesto_id: "", repuesto_codigo: "", descripcion: "", qty: "1", stock_deposito: "VAL", stock_partida: "", costo_u_neto: "", multiplicador: null, precio_u: "" });
   const [manoObraStr, setManoObraStr] = useState("");
   const equipoHints = buildEquipoHints(data);
   const currentQuoteId = Number(quote?.current_quote_id ?? quote?.quote_id ?? 0) || null;
   const activeQuoteId = Number(quote?.quote_id ?? currentQuoteId ?? 0) || null;
   const quoteEstado = normalizeQuoteEstado(quote?.estado || data?.presupuesto_estado || "pendiente");
   const isAprobado = quoteEstado === "aprobado";
-  const isEditableQuote = Boolean(quote?.is_editable) || (Boolean(quote?.is_current) && quoteEstado === "pendiente");
-  const isReadOnlyQuote = !canManagePresupuesto || !isEditableQuote;
+  const isEditableQuote = Boolean(quote?.is_editable) || (Boolean(quote?.is_current) && ["pendiente", "presupuestado"].includes(quoteEstado));
+  const isReadOnlyQuote = !canManagePresupuesto || !isEditableQuote || emitiendo || aprobando || anulando || rechazando || creandoVersion;
+  const canCreateRepuesto = hasRepuestosManagePermission && (canManageRepuestos || (
+    isTech && Number(repuestoCreatePermission?.tecnico_id) === Number(user?.id) &&
+    !repuestoCreatePermission?.revoked_at && Date.parse(repuestoCreatePermission?.expires_at) > Date.now()
+  ));
+  const canCreateFromRepList = canCreateRepuesto && !isReadOnlyQuote && ["code-new", "desc-new"].includes(repActiveKey);
+  const repOptionCount = repOptions.length + (canCreateFromRepList ? 1 : 0);
   const canOpenPdf = Boolean(activeQuoteId) && (Boolean(quote?.pdf_url) || ["presupuestado", "aprobado", "rechazado"].includes(quoteEstado));
   const canRejectQuote = Boolean(quote?.can_reject) || quoteEstado === "presupuestado";
   const currentRejectReference = quote ? {
@@ -188,6 +254,21 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
 
   useEffect(() => { setSelectedQuoteId(null); }, [id]);
   useEffect(() => { loadQuote(); }, [id, selectedQuoteId]);
+
+  useEffect(() => {
+    setRepuestoCreatePermission(null);
+    if (!hasRepuestosManagePermission || !isTech || !user?.id) return;
+    let alive = true;
+    getRepuestosStockPermisos()
+      .then((rows) => {
+        if (!alive) return;
+        setRepuestoCreatePermission((rows || []).find((row) => Number(row.tecnico_id) === Number(user.id)) || null);
+      })
+      .catch(() => { if (alive) setRepuestoCreatePermission(null); });
+    return () => { alive = false; };
+  }, [hasRepuestosManagePermission, isTech, user?.id]);
+
+  useEffect(() => { setRepuestoCreateContext(null); }, [id]);
 
   useEffect(() => {
     const validIds = new Set((quote?.items || []).map((it) => String(it?.id)));
@@ -328,22 +409,35 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   }
 
   function updateItemDraft(id, patch) {
-    setItemDrafts((prev) => ({
-      ...prev,
-      [id]: {
-        ...(prev[id] || {}),
-        ...patch,
-      },
-    }));
+    const next = { ...itemDraftsRef.current, [id]: { ...(itemDraftsRef.current[id] || {}), ...patch } };
+    itemDraftsRef.current = next;
+    setItemDrafts(next);
   }
 
-  function clearItemDraft(id) {
-    setItemDrafts((prev) => {
-      if (!Object.prototype.hasOwnProperty.call(prev, id)) return prev;
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
+  function clearItemDraft(id, savedDraft = null) {
+    const current = itemDraftsRef.current[id];
+    if (!current) return;
+    const remaining = savedDraft ? Object.fromEntries(Object.entries(current).filter(([key, value]) => value !== savedDraft[key])) : {};
+    const next = { ...itemDraftsRef.current };
+    if (Object.keys(remaining).length) next[id] = remaining;
+    else delete next[id];
+    itemDraftsRef.current = next;
+    setItemDrafts(next);
+  }
+
+  function queueQuoteWrite(save) {
+    setSavingItems((value) => value + 1);
+    const pending = quoteWriteQueue.current.catch(() => {}).then(save);
+    quoteWriteQueue.current = pending;
+    return pending.finally(() => setSavingItems((value) => value - 1));
+  }
+
+  async function flushItemDrafts() {
+    const saved = await Promise.all((quote?.items || []).map((item) => commitItemDraft(item)));
+    await quoteWriteQueue.current;
+    if (saved.some((ok) => ok === false) || Object.keys(itemDraftsRef.current).length) {
+      throw new Error("Revisá los renglones: hay cambios que todavía no pudieron guardarse.");
+    }
   }
 
   function getItemValue(it, field) {
@@ -413,8 +507,8 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   }
 
   async function commitItemDraft(it) {
-    const draft = itemDrafts[it.id];
-    if (!draft) return;
+    const draft = itemDraftsRef.current[it.id];
+    if (!draft) return true;
 
     const payload = {};
 
@@ -434,12 +528,14 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       const qty = parseOptionalNumber(draft.qty);
       if (qty == null || Number.isNaN(qty)) {
         setQErr("Cantidad inválida");
-        return;
+        return false;
       }
       if (parseOptionalNumber(it.qty) !== qty) {
         payload.qty = qty;
       }
     }
+    if (Object.prototype.hasOwnProperty.call(draft, "stock_deposito")) payload.stock_deposito = draft.stock_deposito;
+    if (Object.prototype.hasOwnProperty.call(draft, "stock_partida")) payload.stock_partida = draft.stock_partida || null;
     if (Object.prototype.hasOwnProperty.call(draft, "costo_u_neto")) {
       const costo = draft.costo_u_neto === "" ? null : parseOptionalNumber(draft.costo_u_neto);
       if (costo != null && (Number.isNaN(costo) || costo < 0)) {
@@ -470,29 +566,34 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     }
 
     if (!Object.keys(payload).length) {
-      clearItemDraft(it.id);
-      return;
+      clearItemDraft(it.id, draft);
+      return true;
     }
 
     try {
       setQErr("");
-      const updated = await patchQuoteItem(id, it.id, payload);
-      setQuote(updated);
-      clearItemDraft(it.id);
+      await queueQuoteWrite(async () => {
+        const updated = await patchQuoteItem(id, it.id, payload);
+        setQuote(updated);
+      });
+      clearItemDraft(it.id, draft);
+      return true;
     } catch (e) {
       setQErr(e?.message || "No se pudo actualizar el ítem");
+      return false;
     }
   }
 
   async function selectRepuestoForItem(it, rep) {
+    const draft = itemDraftsRef.current[it.id] || {};
+    const selectedFields = Object.fromEntries(Object.entries(draft).filter(([key]) => ["repuesto_codigo", "descripcion", "precio_u", "costo_u_neto", "multiplicador"].includes(key)));
     const patch = { repuesto_codigo: rep?.codigo || "" };
     if (rep?.id) patch.repuesto_id = rep.id;
     if (rep?.precio_venta != null) patch.precio_u = Number(rep.precio_venta);
     try {
       setQErr("");
-      const updated = await patchQuoteItem(id, it.id, patch);
-      setQuote(updated);
-      clearItemDraft(it.id);
+      await queueQuoteWrite(async () => setQuote(await patchQuoteItem(id, it.id, patch)));
+      clearItemDraft(it.id, selectedFields);
     } catch (e) {
       setQErr(e?.message || "No se pudo actualizar el repuesto");
     }
@@ -506,12 +607,31 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       repuesto_codigo: rep?.codigo || "",
       repuesto_id: rep?.id ? String(rep.id) : "",
       descripcion: rep?.nombre ? rep.nombre : s.descripcion,
+      stock: rep?.stock || (rep?.stock_depositos ? rep : null),
+      stock_partida: "",
       costo_u_neto: rep?.costo_ars != null ? String(rep.costo_ars) : s.costo_u_neto,
       multiplicador: null,
       precio_u: rep?.precio_venta != null ? String(rep.precio_venta) : s.precio_u,
     }));
     setRepQuery(rep?.codigo || "");
     closeRepList();
+  }
+
+  function openRepuestoCreate() {
+    if (!canCreateRepuesto || isReadOnlyQuote) return;
+    closeRepList();
+    setRepuestoCreateContext({ ingresoId: id, initialName: nuevoRep.descripcion.trim() });
+  }
+
+  function handleRepuestoCreated(rep) {
+    setRepOptions((prev) => [rep, ...prev.filter((row) => row.id !== rep.id)]);
+    selectRepuestoForNew(rep);
+    setQuoteNotice("Repuesto creado y seleccionado. Revisá la cantidad y el precio y presioná agregar.");
+  }
+
+  function closeRepuestoCreate() {
+    setRepuestoCreateContext(null);
+    requestAnimationFrame(() => newRepDescriptionRef.current?.focus());
   }
 
   function handleRepKeyDown(e, key, pick, raw) {
@@ -521,15 +641,19 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
         openRepList(key, typeof raw === "string" ? raw : "", e.currentTarget);
         return;
       }
-      if (!repOptions.length) return;
+      if (!repOptionCount) return;
       const delta = e.key === "ArrowDown" ? 1 : -1;
-      const next = (repHighlight + delta + repOptions.length) % repOptions.length;
+      const next = (repHighlight + delta + repOptionCount) % repOptionCount;
       setRepHighlight(next);
       return;
     }
     if (e.key === "Enter") {
-      if (repListOpen && repActiveKey === key && repOptions.length) {
+      if (repListOpen && repActiveKey === key && repOptionCount) {
         e.preventDefault();
+        if (canCreateFromRepList && repHighlight === repOptions.length) {
+          openRepuestoCreate();
+          return;
+        }
         const idx = Math.max(0, Math.min(repHighlight, repOptions.length - 1));
         pick(repOptions[idx]);
       }
@@ -576,23 +700,37 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
         ) : (
           <div className="px-2 py-1 text-xs text-gray-400">Sin resultados</div>
         )}
+        {canCreateFromRepList ? (
+          <button
+            type="button"
+            role="option"
+            aria-selected={repHighlight === repOptions.length}
+            className={`sticky bottom-0 w-full border-t bg-white px-2 py-2 text-left text-sm font-medium text-blue-700 hover:bg-blue-50 ${repHighlight === repOptions.length ? "bg-blue-50" : ""}`}
+            ref={(el) => { repItemRefs.current[repOptions.length] = el; }}
+            tabIndex={-1}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={openRepuestoCreate}
+          >
+            + Crear repuesto
+          </button>
+        ) : null}
       </div>
     );
   }
 
   useEffect(() => {
     if (!repListOpen) return;
-    if (!repOptions.length) {
+    if (!repOptionCount) {
       setRepHighlight(0);
       return;
     }
-    if (repHighlight < 0 || repHighlight >= repOptions.length) {
+    if (repHighlight < 0 || repHighlight >= repOptionCount) {
       setRepHighlight(0);
     }
-  }, [repListOpen, repOptions, repHighlight]);
+  }, [repListOpen, repOptionCount, repHighlight]);
 
   useEffect(() => {
-    if (!repListOpen || !repOptions.length) return;
+    if (!repListOpen || !repOptionCount) return;
     const listEl = repListRef.current;
     const el = repItemRefs.current[repHighlight];
     if (!listEl || !el) return;
@@ -607,7 +745,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     if (itemBottom > viewBottom) {
       listEl.scrollTop = itemBottom - listEl.clientHeight;
     }
-  }, [repListOpen, repHighlight, repOptions.length]);
+  }, [repListOpen, repHighlight, repOptionCount]);
 
   useEffect(() => {
     if (!repListOpen) return;
@@ -640,6 +778,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   async function emitirPresupuesto() {
     try {
       setEmitiendo(true);
+      await flushItemDrafts();
       const r = await postQuoteEmitir(id, {
         technical_revision: quote?.technical?.technical_revision,
         autorizado_por: autorizadoPor,
@@ -666,6 +805,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       setQErr("");
       setQuoteNotice("");
       setQuoteWarning("");
+      await flushItemDrafts();
       const r = await postQuoteAnular(id, payload);
       setSelectedQuoteId(null);
       setQuote(r);
@@ -686,6 +826,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       setRechazando(true);
       setRejectModalError("");
       setQErr("");
+      await flushItemDrafts();
       const r = await postQuoteRechazar(id, payload);
       setSelectedQuoteId(null);
       setQuote(r);
@@ -719,6 +860,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     try {
       setCreandoVersion(true);
       setQErr("");
+      await flushItemDrafts();
       const r = await postQuoteNuevaVersion(id);
       setSelectedQuoteId(null);
       setQuote(r);
@@ -734,13 +876,23 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     try {
       setAprobando(true);
       setQErr("");
+      setQuoteNotice("");
       setQuoteWarning("");
+      await flushItemDrafts();
       const r = await postQuoteAprobar(id);
       setSelectedQuoteId(null);
       setQuote(r);
-      if (typeof refreshIngreso === "function") await refreshIngreso();
-      if (RELEASE_AFTER_APPROVAL_STATES.has((data?.estado || "").toLowerCase())) {
-        onOpenReleaseModal?.({ ...data, presupuesto_estado: "aprobado" });
+      const ing = typeof refreshIngreso === "function" ? await refreshIngreso({ strong: 1 }) : null;
+      const currentData = ing || data;
+      const estadoNow = (currentData?.estado || "").toLowerCase();
+      if (RELEASE_AFTER_APPROVAL_STATES.has(estadoNow)) {
+        // Mismo corte que "No aplica": el equipo propio no se libera, vuelve a la
+        // estantería de alquiler.
+        if (!offersReleaseOrderOnApproval(currentData)) {
+          setQuoteNotice("Equipo propio: se aprobó el presupuesto. Los equipos de MG BIO no se liberan: vuelven a la Estantería de Alquiler.");
+        } else {
+          onOpenReleaseModal?.({ ...currentData, presupuesto_estado: "aprobado" });
+        }
       }
     } catch (e) {
       setQErr(e?.message || `No se pudo aprobar la ${tituloDoc}`);
@@ -755,14 +907,17 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       setQuoteNotice("");
       setQuoteWarning("");
       setEmitiendo(true);
+      await flushItemDrafts();
       const r = await postQuoteNoAplica(id);
       setSelectedQuoteId(null);
       setQuote(r);
       const ing = typeof refreshIngreso === "function" ? await refreshIngreso({ strong: 1 }) : null;
       const currentData = ing || data;
-      if ((currentData?.estado || "").toLowerCase() === "reparado") {
-        if (isMgOwned(currentData)) {
-          setQuoteNotice("Equipo propio reparado: se marcó presupuesto 'No aplica' y el equipo pasó a Estantería de Alquiler disponible para alquiler.");
+      const estadoNow = (currentData?.estado || "").toLowerCase();
+      if (RELEASE_AFTER_APPROVAL_STATES.has(estadoNow)) {
+        if (!offersReleaseOrderOnApproval(currentData)) {
+          const estadoTxt = estadoNow === "controlado_sin_defecto" ? "controlado sin defecto" : "reparado";
+          setQuoteNotice(`Equipo propio ${estadoTxt}: se marcó presupuesto 'No aplica' y el equipo pasó a Estantería de Alquiler disponible para alquiler.`);
         } else {
           onOpenReleaseModal?.({ ...currentData, presupuesto_estado: "no_aplica" });
         }
@@ -810,13 +965,14 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       repuesto_codigo: repCodigo || null,
       descripcion: nuevoRep.descripcion.trim(),
       qty, precio_u: pu,
+      stock_deposito: nuevoRep.stock_deposito || "VAL",
+      stock_partida: nuevoRep.stock_partida || null,
     };
     if (costo != null) payload.costo_u_neto = costo;
     try {
       setQErr("");
-      const updated = await postQuoteItem(id, payload);
-      setNuevoRep({ repuesto_id: "", repuesto_codigo: "", descripcion: "", qty: "1", costo_u_neto: "", multiplicador: null, precio_u: "" });
-      setQuote(updated);
+      await queueQuoteWrite(async () => setQuote(await postQuoteItem(id, payload)));
+      setNuevoRep({ repuesto_id: "", repuesto_codigo: "", descripcion: "", qty: "1", stock_deposito: "VAL", stock_partida: "", costo_u_neto: "", multiplicador: null, precio_u: "" });
     } catch (e) {
       setQErr(e?.message || "No se pudo agregar el artículo");
     }
@@ -825,8 +981,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   async function handleRemoveItem(it) {
     if (!confirm("Eliminar renglón?")) return;
     try {
-      const updated = await deleteQuoteItem(id, it.id);
-      setQuote(updated);
+      await queueQuoteWrite(async () => setQuote(await deleteQuoteItem(id, it.id)));
       clearItemDraft(it.id);
     } catch (e) {
       setQErr(e?.message || "No se pudo eliminar el renglón");
@@ -835,45 +990,39 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   async function saveManoObra() {
     const mo = parseOptionalNumber(manoObraStr);
     if (mo == null || Number.isNaN(mo) || mo < 0) { setQErr("Mano de obra inválida"); return; }
-    const updated = await patchQuoteResumen(id, { mano_obra: mo });
-    setQuote(updated);
-    setManoObraStr(String(updated?.mano_obra ?? mo));
+    await queueQuoteWrite(async () => {
+      const updated = await patchQuoteResumen(id, { mano_obra: mo });
+      setQuote(updated);
+      setManoObraStr(String(updated?.mano_obra ?? mo));
+    });
   }
 
   return (
     <div className="border rounded p-4">
 
       <div className="border rounded p-3 mb-4 bg-gray-50">
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className={`grid grid-cols-1 gap-3${quote?.technical ? "" : " md:grid-cols-2"}`}>
           <div>
             <div className="text-sm text-gray-600">Diagnóstico</div>
             <div className="whitespace-pre-wrap">{(quote?.technical?.technical_snapshot?.diagnostico ?? data?.descripcion_problema) || "-"}</div>
           </div>
-          {(!quote?.technical || data?.trabajos_realizados) && <div>
-            <div className="text-sm text-gray-600">{quote?.technical ? "Trabajos históricos" : "Trabajos realizados"}</div>
+          {!quote?.technical && <div>
+            <div className="text-sm text-gray-600">Trabajos realizados</div>
             <div className="whitespace-pre-wrap">{(data?.trabajos_realizados || "-")}</div>
           </div>}
         </div>
+        {quote?.technical && data?.trabajos_realizados?.trim() && (
+          <details className="mt-3 text-sm">
+            <summary className="cursor-pointer text-gray-600">Trabajos registrados anteriormente</summary>
+            <div className="mt-2 whitespace-pre-wrap">{data.trabajos_realizados}</div>
+          </details>
+        )}
       </div>
 
-      {(data?.garantia || data?.garantia_reparacion) && (
-        <div className="bg-yellow-100 border border-yellow-300 text-yellow-800 p-2 rounded mb-3" role="status" aria-label="Aviso de garantía">
-          <span className="font-medium">Aviso:</span>
-          <span> Equipo en {data?.garantia ? "garantía de fábrica" : ""}{data?.garantia && data?.garantia_reparacion ? " y " : ""}{data?.garantia_reparacion ? "garantía de reparación" : ""}.</span>
-          {data?.faja_garantia ? (
-            <span className="ml-2 text-xs text-yellow-700">Faja: {data.faja_garantia}</span>
-          ) : null}
-          {data?.garantia_reparacion ? (
-            <div className="mt-1 text-sm text-yellow-900">
-              <span className="font-medium">Trabajos realizados (último servicio):</span>{" "}
-              <span className="whitespace-pre-wrap">{garantiaTrabajos || "-"}</span>
-            </div>
-          ) : null}
-        </div>
-      )}
+      <GarantiaNotice data={data} />
 
       {canManagePresupuesto && <TechnicalCatalogAdmin onUpdated={async () => { await loadQuote(); await refreshIngreso?.(); }} />}
-      <TechnicalQuoteReview ingresoId={id} quote={quote} editable={!isReadOnlyQuote}
+      <TechnicalQuoteReview ingresoId={id} quote={quote} editable={!isReadOnlyQuote} money={money}
         onUpdated={setQuote} onError={setQErr} onVersion={crearNuevaVersion} canCreateVersion={canManagePresupuesto && Boolean(quote?.is_current)} />
       {qErr && (
         <div className="bg-red-100 border border-red-300 text-red-700 p-2 rounded mb-3">{qErr}</div>
@@ -913,7 +1062,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
           <input className="border rounded p-2" value={mantOfertaTxt} onChange={(e) => setMantOfertaTxt(e.target.value)} disabled={isReadOnlyQuote} />
         </label>
         {canManagePresupuesto && quote?.is_current && quoteEstado === "pendiente" && (
-          <button className="bg-blue-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={emitirPresupuesto} disabled={emitiendo || Boolean(quote?.technical && (quote.technical.labor_snapshot?.tarifa_pendiente || quote.technical.requiere_actualizacion || quote.technical.submitted_revision !== quote.technical.scope_revision))}>
+          <button className="bg-blue-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={emitirPresupuesto} disabled={emitiendo || Boolean(quote?.technical && (quote.technical.motivo_bloqueo || quote.technical.requiere_actualizacion || quote.technical.submitted_revision !== quote.technical.scope_revision))}>
             {emitiendo ? "Emitiendo..." : `Emitir ${tituloDoc}`}
           </button>
         )}
@@ -1043,15 +1192,32 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
             <div className="mb-3 text-sm text-emerald-700">{`${tituloDocCap} aprobada - los ítems y valores ya no son editables.`}</div>
           )}
 
-          <h3 className="font-medium mb-2">Repuestos</h3>
-          {quote.technical?.labor_snapshot?.modo_cobro === "precio_final" && <p className="text-sm text-blue-800 mb-2">Estos repuestos están incluidos en el precio final de la reparación. Conservan sus cantidades y costos para el control de stock.</p>}
+          <div className="mb-2 flex items-center justify-between gap-3">
+            <h3 className="font-medium">Repuestos</h3>
+            {canCreateRepuesto && !isReadOnlyQuote ? (
+              <button type="button" className="rounded border border-blue-600 px-3 py-1 text-sm text-blue-700 hover:bg-blue-50" onClick={openRepuestoCreate}>
+                + Crear repuesto
+              </button>
+            ) : null}
+          </div>
+          <p className="mb-3 text-xs text-slate-600" role="status">
+            {savingItems > 0 ? "Guardando cambios y actualizando reservas…" : "Los renglones guardados reservan stock mientras el presupuesto está pendiente o emitido. Al aprobar se registra el consumo."}
+            {" El disponible mostrado excluye la reserva de esta versión."}
+          </p>
+          {quote.stock_advertencias?.length > 0 ? (
+            <div className="mb-3 rounded border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900" role="status">
+              <p className="mb-1 font-medium">Revisar stock de repuestos</p>
+              <ul className="list-disc space-y-1 pl-5">{quote.stock_advertencias.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+            </div>
+          ) : null}
           {quote.technical && <p className="text-sm text-slate-600 mb-2">Los artículos y sus cantidades se modifican desde Diagnóstico y Reparación. Aquí podés revisar sus costos y precios.</p>}
           <table className="min-w-full text-sm mb-3">
             <thead>
               <tr className="text-left">
-                <th className="p-2 w-32">Codigo</th>
+                <th className="p-2 w-32">Código</th>
                 <th className="p-2">Descripción</th>
                 <th className="p-2 w-24">Cantidad</th>
+                <th className="p-2 w-44">Stock y depósito</th>
                 {canSeeCosts ? <th className="p-2 w-32">Costo unit.</th> : null}
                 {canSeeCosts ? <th className="p-2 w-28">Multip.</th> : null}
                 <th className="p-2 w-36">Precio unit.</th>
@@ -1133,6 +1299,12 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                         disabled={isReadOnlyQuote || Boolean(quote.technical)}
                       />
                     </td>
+                    <td className="p-2 w-44 align-top">
+                      <StockAssignment item={it} deposito={getItemValue(it, "stock_deposito") || "VAL"} partida={getItemValue(it, "stock_partida")} disabled={isReadOnlyQuote}
+                        onDepositChange={(event) => { updateItemDraft(it.id, { stock_deposito: event.target.value, stock_partida: "" }); void commitItemDraft(it); }}
+                        onPartidaChange={(event) => updateItemDraft(it.id, { stock_partida: event.target.value })}
+                        onBlur={() => { void commitItemDraft(it); }} />
+                    </td>
                     {canSeeCosts ? (
                       <td className="p-2">
                         <input
@@ -1149,7 +1321,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                               void commitItemDraft(it);
                             }
                           }}
-                          disabled={isReadOnlyQuote || it.incluido_precio_final}
+                          disabled={isReadOnlyQuote}
                         />
                       </td>
                     ) : null}
@@ -1169,7 +1341,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                               void commitItemDraft(it);
                             }
                           }}
-                          disabled={isReadOnlyQuote || it.incluido_precio_final}
+                          disabled={isReadOnlyQuote}
                         />
                       </td>
                     ) : null}
@@ -1187,7 +1359,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                             void commitItemDraft(it);
                           }
                         }}
-                        disabled={isReadOnlyQuote || it.incluido_precio_final}
+                        disabled={isReadOnlyQuote}
                       />
                     </td>
                     <td className="p-2 text-right">{money(it.subtotal)}</td>
@@ -1235,6 +1407,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                     <input
                       className="border rounded p-1 w-full"
                       placeholder="Descripción del repuesto"
+                      ref={newRepDescriptionRef}
                       value={nuevoRep.descripcion}
                       onFocus={(e) => openRepList("desc-new", nuevoRep.descripcion || "", e.currentTarget)}
                       onKeyDown={(e) => handleRepKeyDown(e, "desc-new", selectRepuestoForNew, e.currentTarget.value)}
@@ -1252,6 +1425,11 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                 </td>
                 <td className="p-2">
                   <input type="number" step="0.01" className="border rounded p-1 w-24 text-right" value={nuevoRep.qty} onChange={(e) => setNuevoRep((s) => ({ ...s, qty: e.target.value }))} disabled={isReadOnlyQuote} />
+                </td>
+                <td className="p-2 w-44 align-top">
+                  <StockAssignment item={nuevoRep} deposito={nuevoRep.stock_deposito || "VAL"} partida={nuevoRep.stock_partida} disabled={isReadOnlyQuote}
+                    onDepositChange={(event) => setNuevoRep((value) => ({ ...value, stock_deposito: event.target.value, stock_partida: "" }))}
+                    onPartidaChange={(event) => setNuevoRep((value) => ({ ...value, stock_partida: event.target.value }))} />
                 </td>
                 {canSeeCosts ? (
                   <td className="p-2">
@@ -1314,8 +1492,8 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
               <div className="text-lg font-semibold">{money(quote.tot_repuestos)}</div>
             </div>
             <div className="border rounded p-3">
-              <div className="text-gray-600 text-sm">{quote.technical?.labor_snapshot?.modo_cobro === "precio_final" ? "Precio final de la reparación" : "Mano de obra"}</div>
-              <div className="text-lg font-semibold">{money(quote.technical?.labor_snapshot?.modo_cobro === "precio_final" ? quote.technical.labor_snapshot.importe : quote.mano_obra)}</div>
+              <div className="text-gray-600 text-sm">{quote.technical?.labor_snapshot?.modo_cobro === "trabajos" ? "Trabajos" : "Mano de obra"}</div>
+              <div className="text-lg font-semibold">{money(quote.technical?.labor_snapshot?.modo_cobro === "trabajos" ? quote.tot_trabajos : quote.mano_obra)}</div>
             </div>
             <div className="border rounded p-3">
               <div className="text-gray-600 text-sm">IVA 21%</div>
@@ -1332,6 +1510,16 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
           </div>
         </>
       )}
+
+      {repuestoCreateContext && repuestoCreateContext.ingresoId === id && canCreateRepuesto && !isReadOnlyQuote ? (
+        <RepuestoCreateModal
+          canManage={canManageRepuestos}
+          canEditCost={canEditRepuestoCost}
+          initialName={repuestoCreateContext.initialName}
+          onCreated={handleRepuestoCreated}
+          onClose={closeRepuestoCreate}
+        />
+      ) : null}
 
       <RejectedBudgetChargeModal
         open={rejectModalOpen}

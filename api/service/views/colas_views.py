@@ -90,11 +90,8 @@ def _sql_pendientes_presupuesto() -> str:
 def _sql_listos_para_liberar() -> str:
     """El contador no puede contar una OS que la lista no muestra.
 
-    El corte de presupuesto se arma en `release_gate` -no está escrito acá- justamente
-    porque este SQL y el de `AprobadosYReparadosView` tienen que decir lo mismo. Se
-    resuelve por request y no en una constante de módulo porque el fragmento consulta el
-    esquema (`devices.mg_estado` puede no existir) y a la hora de importar todavía no hay
-    conexión.
+    El corte de presupuesto se arma en `release_gate` porque este SQL y el de
+    `AprobadosYReparadosView` tienen que exigir el mismo cierre explícito.
     """
     return f"""
     SELECT t.id
@@ -103,7 +100,7 @@ def _sql_listos_para_liberar() -> str:
       LEFT JOIN locations loc ON loc.id = t.ubicacion_id
      WHERE LOWER(loc.nombre) = LOWER(%s)
        AND t.estado IN ('reparado','controlado_sin_defecto','no_se_repara')
-       AND NOT {sql_presupuesto_bloquea_salida("t", "d")}
+       AND NOT {sql_presupuesto_bloquea_salida("t")}
 """
 
 

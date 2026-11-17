@@ -432,6 +432,37 @@ def _load_local_customers(columns: set[str]) -> list[dict[str, Any]]:
         return [dict(zip(names, row)) for row in cur.fetchall()]
 
 
+ABSORBED_CODES_TABLE = "customer_bejerman_absorbed_codes"
+
+
+def load_absorbed_codes() -> dict[str, list[dict[str, Any]]]:
+    """Códigos de Bejerman que quedaron de clientes unificados en otro, por código."""
+    # Antes de describirla se mira que exista: en PostgreSQL describir una tabla
+    # inexistente aborta la transacción en curso aunque se capture el error.
+    if ABSORBED_CODES_TABLE not in connection.introspection.table_names():
+        return {}
+    if "cod_empresa" not in table_columns(ABSORBED_CODES_TABLE):
+        return {}
+    with connection.cursor() as cur:
+        cur.execute(f"SELECT cod_empresa, company_key, customer_id FROM {ABSORBED_CODES_TABLE}")
+        rows = cur.fetchall()
+    absorbed: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for code, company_key, customer_id in rows:
+        absorbed[clean_upper(code)].append({"company_key": clean_upper(company_key), "customer_id": int(customer_id)})
+    return absorbed
+
+
+def absorbed_customer_id(absorbed: dict[str, list[dict[str, Any]]], code: Any, company_key: Any) -> int | None:
+    code_key = clean_upper(code)
+    company = clean_upper(company_key)
+    if not code_key:
+        return None
+    for row in absorbed.get(code_key, []):
+        if not company or not row["company_key"] or row["company_key"] == company:
+            return row["customer_id"]
+    return None
+
+
 def _row_company_key(row: dict[str, Any]) -> str:
     return clean_upper(row.get("bejerman_company_key"))
 
@@ -537,6 +568,7 @@ def sync_customers_from_bejerman_records(
     by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in local_rows:
         _register_index(row, by_code, by_cuit, by_name)
+    absorbed = load_absorbed_codes()
 
     summary = {
         "ok": True,
@@ -546,6 +578,7 @@ def sync_customers_from_bejerman_records(
         "skipped": 0,
         "identity_mismatch": 0,
         "linked_other_company": 0,
+        "absorbed": 0,
         "errors": [],
     }
     seen_codes: set[str] = set()
@@ -581,6 +614,12 @@ def sync_customers_from_bejerman_records(
                     summary["skipped"] += 1
                     summary["errors"].append({"customer": label, "reason": "duplicate_local_code"})
                     continue
+            if target is None and absorbed_customer_id(absorbed, code_key, record_company):
+                # Ficha de Bejerman de un cliente que se unificó en otro: no se recrea, y
+                # tampoco se buscan CUIT o nombre, que pisarían el cliente conservado con
+                # los datos (y el código) de la ficha duplicada.
+                summary["absorbed"] += 1
+                continue
             if target is None and cuit_key:
                 matches = [row for row in by_cuit.get(cuit_key, []) if _company_compatible(row, record_company)]
                 if len(matches) == 1:

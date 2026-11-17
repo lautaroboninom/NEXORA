@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { bejermanLookupErrorMessage, postDeliveryOrderPartidasMasivasValidar } from "../lib/api";
+import { bejermanLookupErrorMessage, postDeliveryOrderPartidasMasivasValidar, postLeerPlanillaXls } from "../lib/api";
+import { downloadXlsx, readSpreadsheetFile } from "../lib/spreadsheets.js";
 import {
   PARTIDAS_MASIVAS_MAX_FILAS,
   looksLikeScientificNotation,
@@ -154,11 +155,10 @@ export default function DeliveryOrderPartidasMasivas({
       setImportando(true);
       setError("");
       setMensajeCarga("");
-      const XLSX = await import("xlsx");
-      // `raw: true` deja el CSV como texto: si no, una partida "00123" pierde los ceros al leerse.
-      const workbook = XLSX.read(await file.arrayBuffer(), { type: "array", raw: true });
-      const sheet = workbook.Sheets[workbook.SheetNames[0]];
-      const cells = sheet ? XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false, defval: "" }) : [];
+      const cells = await readSpreadsheetFile(file, {
+        contexto: "partidas",
+        readXls: postLeerPlanillaXls,
+      });
       const text = partidasMasivasTextFromCells(cells);
       if (!text) {
         setError(`El archivo no tiene ${many}.`);
@@ -174,18 +174,11 @@ export default function DeliveryOrderPartidasMasivas({
 
   const descargarPlantilla = async () => {
     try {
-      const XLSX = await import("xlsx");
-      const sheet = XLSX.utils.aoa_to_sheet([[isRental ? "NS" : "Partida"]]);
-      // Columna en formato Texto: con formato General Excel se come los ceros a la izquierda y pasa
-      // las series largas a notación científica.
-      for (let row = 2; row <= PARTIDAS_MASIVAS_MAX_FILAS + 1; row += 1) {
-        sheet[`A${row}`] = { t: "s", v: "", z: "@" };
-      }
-      sheet["!ref"] = `A1:A${PARTIDAS_MASIVAS_MAX_FILAS + 1}`;
-      sheet["!cols"] = [{ wch: 28 }];
-      const workbook = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(workbook, sheet, isRental ? "NS" : "Partidas");
-      XLSX.writeFile(workbook, isRental ? "carga-masiva-ns.xlsx" : "carga-masiva-partidas.xlsx");
+      await downloadXlsx(
+        isRental ? "carga-masiva-ns.xlsx" : "carga-masiva-partidas.xlsx",
+        [[isRental ? "NS" : "Partida"]],
+        { sheetName: isRental ? "NS" : "Partidas", widths: [28], textRows: PARTIDAS_MASIVAS_MAX_FILAS }
+      );
     } catch (e) {
       setError(`No se pudo generar la plantilla: ${e?.message || e}`);
     }

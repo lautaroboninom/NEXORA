@@ -45,8 +45,23 @@ function blockedReasonForOrder(order, items) {
   return "";
 }
 
+// La corrección escribe en Bejerman y avisa a Cobranzas: se guarda sólo con el
+// botón, no con un Enter a mitad de la carga del plazo o del TC.
+function suppressEnterSubmit(event) {
+  if (event.key === "Enter") event.preventDefault();
+}
+
+function correctionErrorMessage(error) {
+  const detail = error?.data?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail;
+  const nestedMessage = error?.data?.error?.message;
+  if (typeof nestedMessage === "string" && nestedMessage.trim()) return nestedMessage;
+  return error?.message || "No se pudo guardar la corrección comercial.";
+}
+
 export default function DeliveryOrderCommercialCorrectionModal({ open, order, onClose, onSaved }) {
   const [deadline, setDeadline] = useState("");
+  const [exchangeRate, setExchangeRate] = useState("");
   const [rows, setRows] = useState([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -55,6 +70,7 @@ export default function DeliveryOrderCommercialCorrectionModal({ open, order, on
     if (!open || !order) return;
     const defaultCurrency = deliveryOrderPriceCurrency(order);
     setDeadline(String(order.commercialDeadline || ""));
+    setExchangeRate(String(order.commercialExchangeRate || ""));
     setRows(
       (Array.isArray(order.items) ? order.items : []).map((item) => ({
         id: item.id,
@@ -86,6 +102,7 @@ export default function DeliveryOrderCommercialCorrectionModal({ open, order, on
   const nextOrder = {
     ...order,
     commercialDeadline: deadline,
+    commercialExchangeRate: exchangeRate,
     items: rows.map((row) => ({
       ...(itemsById.get(row.id) || {}),
       unitPrice: row.unitPrice,
@@ -119,6 +136,7 @@ export default function DeliveryOrderCommercialCorrectionModal({ open, order, on
     try {
       const saved = await patchDeliveryOrderCommercialCorrection(order.id, {
         commercialDeadline: deadline,
+        commercialExchangeRate: exchangeRate,
         items: rows.map((row) => ({
           id: row.id,
           unitPrice: row.unitPrice,
@@ -128,7 +146,7 @@ export default function DeliveryOrderCommercialCorrectionModal({ open, order, on
       });
       onSaved(saved);
     } catch (err) {
-      setError(err?.message || "No se pudo guardar la corrección comercial.");
+      setError(correctionErrorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -170,21 +188,37 @@ export default function DeliveryOrderCommercialCorrectionModal({ open, order, on
               </div>
             )}
             <div className="mb-3 rounded border border-sky-200 bg-sky-50 px-3 py-2 text-sm text-sky-900">
-              Esta corrección actualiza únicamente NEXORA y notifica a Cobranzas. El RT emitido en Bejerman no se
-              modifica.
+              Los precios y descuentos se actualizan en NEXORA y en Bejerman. El plazo comercial y el TC se
+              actualizan en NEXORA, donde Cobranzas los ve al facturar. Cobranzas recibe el aviso cuando se
+              confirma la actualización.
             </div>
 
             <div className="grid grid-cols-1 gap-3 rounded border bg-gray-50 p-3 sm:grid-cols-3">
               <DetailField label="Remito" value={order.remitoNumber || "-"} />
               <DetailField label="Total anterior" value={formatOrderTotalsAmount(beforeTotals)} />
               <DetailField label="Total nuevo" value={formatOrderTotalsAmount(afterTotals)} />
-              <label className="text-sm sm:col-span-3">
+              <label className="text-sm sm:col-span-2">
                 <span className="mb-1 block text-[11px] font-semibold uppercase text-gray-500">Plazo comercial</span>
                 <input
                   value={deadline}
                   onChange={(event) => setDeadline(event.target.value)}
+                  onKeyDown={suppressEnterSubmit}
+                  placeholder="Ej.: 30/60/90ff"
                   className="h-9 w-full rounded border px-2"
                   maxLength={120}
+                  disabled={saving || Boolean(blockedReason)}
+                />
+              </label>
+              <label className="text-sm">
+                <span className="mb-1 block text-[11px] font-semibold uppercase text-gray-500">TC</span>
+                <input
+                  value={exchangeRate}
+                  onChange={(event) => setExchangeRate(event.target.value)}
+                  onKeyDown={suppressEnterSubmit}
+                  inputMode="decimal"
+                  placeholder="Ej.: 1570"
+                  className="h-9 w-full rounded border px-2"
+                  maxLength={40}
                   disabled={saving || Boolean(blockedReason)}
                 />
               </label>
@@ -214,6 +248,7 @@ export default function DeliveryOrderCommercialCorrectionModal({ open, order, on
                         <input
                           value={row.unitPrice}
                           onChange={updateRow(row.id, "unitPrice")}
+                          onKeyDown={suppressEnterSubmit}
                           inputMode="decimal"
                           className="h-9 w-32 rounded border px-2"
                           disabled={saving || Boolean(blockedReason)}
@@ -234,6 +269,7 @@ export default function DeliveryOrderCommercialCorrectionModal({ open, order, on
                         <input
                           value={row.discountPercent}
                           onChange={updateRow(row.id, "discountPercent")}
+                          onKeyDown={suppressEnterSubmit}
                           inputMode="decimal"
                           className="h-9 w-24 rounded border px-2"
                           disabled={saving || Boolean(blockedReason)}
@@ -265,7 +301,7 @@ export default function DeliveryOrderCommercialCorrectionModal({ open, order, on
               disabled={saving || Boolean(blockedReason)}
               className="rounded bg-slate-900 px-3 py-2 text-sm text-white disabled:opacity-50"
             >
-              {saving ? "Guardando..." : "Guardar corrección"}
+              {saving ? "Verificando en Bejerman…" : "Guardar corrección"}
             </button>
           </div>
         </form>

@@ -420,7 +420,7 @@ function NewDeliveryOrderModal({ open, onClose, onCreated, canEditItemDiscounts 
         <div className="flex items-center justify-between gap-3 border-b px-5 py-4">
           <div>
             <div className="text-lg font-semibold">Nueva orden de entrega</div>
-            <div className="text-sm text-gray-600">Clientes, artículos, partidas y detalle completo como en Portal.</div>
+            <div className="text-sm text-gray-600">Clientes, artículos, partidas y detalle completo.</div>
           </div>
           <button type="button" className="text-sm text-gray-500 hover:text-gray-900" onClick={onClose}>
             Cerrar

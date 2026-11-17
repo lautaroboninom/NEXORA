@@ -1,5 +1,9 @@
 # Control de presupuesto antes de liberar
 
+> Actualización del 19/10/2026: las excepciones descritas en este informe histórico
+> fueron reemplazadas por el requisito de presupuesto cerrado, también en garantía.
+> Ver [criterio vigente](listos-para-liberar-presupuesto-20261019.md).
+
 Se completó el cambio pendiente del chat de Claude sobre la OS 29639. El control
 anterior impedía liberar con presupuesto `presupuestado`, pero permitía una
 reparación de un cliente con presupuesto `pendiente` o vacío.

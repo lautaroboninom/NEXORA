@@ -15,6 +15,7 @@ from rest_framework.views import APIView
 from .helpers import q, exec_void, exec_returning, require_roles, money, _email_append_footer_text
 from ..permissions import user_has_permission
 from ..notifications import emit_notification, filter_email_recipients_by_preference
+from ..repuestos_stock import stock_lock
 from ..repuestos import (
     get_repuestos_config,
     calc_precio_venta,
@@ -121,6 +122,50 @@ def _parse_subrubro_codigo(val):
     if not (code.isdigit() and len(code) == 4):
         raise ValidationError("subrubro_codigo inválido")
     return code
+
+
+# Nuevo: stock legal en Bejerman (VAL y SAR). Usado: stock sólo en NEXORA, depósito TALLER.
+TIPOS_ARTICULO = ("nuevo", "usado")
+
+
+def _parse_tipo_articulo(val, *, default=None):
+    text = _clean_text(val)
+    if text is None:
+        if default is not None:
+            return default
+        raise ValidationError("Seleccione el tipo de artículo: nuevo o usado.")
+    tipo = text.lower()
+    if tipo not in TIPOS_ARTICULO:
+        raise ValidationError("Tipo de artículo inválido. Seleccione nuevo o usado.")
+    return tipo
+
+
+def _stock_taller(repuesto_id) -> Decimal:
+    row = q(
+        "SELECT cantidad FROM repuestos_stock_local WHERE repuesto_id=%s AND deposito='TALLER'",
+        [repuesto_id],
+        one=True,
+    )
+    return Decimal(str((row or {}).get("cantidad") or 0))
+
+
+def _validar_cambio_tipo(repuesto_id, row, tipo_new):
+    """Un vinculado es nuevo; un usado vuelve a nuevo sólo con el taller vacío y sin reservas."""
+    if tipo_new == "usado" and row.get("bejerman_codigo"):
+        raise ValidationError(
+            "La ficha está vinculada con Bejerman: es un repuesto nuevo. Para el usado, creá una ficha aparte."
+        )
+    if tipo_new == "nuevo":
+        if _stock_taller(repuesto_id) != 0:
+            raise ValidationError(
+                "El taller todavía tiene stock de este usado. Registrá un conteo en 0 antes de pasarlo a nuevo."
+            )
+        from ..repuestos_presupuestos import get_reservations
+
+        if get_reservations([repuesto_id]):
+            raise ValidationError(
+                "Hay presupuestos abiertos que reservan este repuesto. Resolvelos antes de cambiar el tipo."
+            )
 
 
 def _can_edit_costs(user) -> bool:
@@ -278,10 +323,10 @@ def _get_next_subrubro_num(code: str):
     row = q(
         """
         WITH used AS (
-          SELECT DISTINCT CAST(RIGHT(codigo,3) AS INTEGER) AS num
-          FROM catalogo_repuestos
-          WHERE codigo ~ '^[0-9]{7}$'
-            AND LEFT(codigo,4) = %s
+          SELECT DISTINCT CAST(RIGHT(code,3) AS INTEGER) AS num
+          FROM catalogo_repuestos, LATERAL (VALUES (codigo), (bejerman_codigo)) AS codes(code)
+          WHERE code ~ '^[0-9]{7}$'
+            AND LEFT(code,4) = %s
         )
         SELECT gs AS num
         FROM generate_series(1,999) gs
@@ -314,11 +359,21 @@ def _get_active_stock_perm(tecnico_id: int | None):
     )
 
 
-def _can_edit_stock(user) -> bool:
+def _can_manage_repuestos(user) -> bool:
+    """Jefatura, o el técnico que un jefe habilitó por 24 h desde la página de Repuestos
+    o sin vencimiento desde los permisos del usuario (action.spare_parts.manage_permanent).
+
+    Mientras dura ese permiso, el técnico edita la sección igual que jefatura: fichas,
+    altas, mínimos, multiplicadores, proveedores, subrubros, vínculo con Bejerman, compras,
+    sincronización y configuración comercial. Quedan afuera los costos, que siguen
+    atados a action.spare_parts.view_costs, y habilitar o revocar permisos de 24 h.
+    """
     if _is_manager(user):
         return True
     if _rol(user) != "tecnico":
         return False
+    if user_has_permission(user, "action.spare_parts.manage_permanent"):
+        return True
     uid = getattr(user, "id", None)
     if not uid:
         return False
@@ -522,9 +577,9 @@ def _load_repuesto_detail(repuesto_id: int, user):
         SELECT
           id, codigo, nombre, costo_neto, costo_usd, costo_moneda, multiplicador,
           stock_on_hand, stock_min,
-          tipo_articulo, categoria, unidad_medida, marca_fabricante, nro_parte,
-          ubicacion_deposito, estado, notas,
-          fecha_ultima_compra, fecha_ultimo_conteo, fecha_vencimiento
+          tipo_articulo, unidad_medida, marca_fabricante, nro_parte,
+          estado, notas,
+          fecha_ultima_compra, fecha_ultimo_conteo
         FROM catalogo_repuestos
         WHERE id=%s
         """,
@@ -545,7 +600,7 @@ def _load_repuesto_detail(repuesto_id: int, user):
     row["stock_alerta"] = stock_on_hand <= stock_min
     row["stock_negativo"] = stock_on_hand < 0
     row["stock_on_hand"] = _to_int_or_none(row.get("stock_on_hand"))
-    row["stock_min"] = _to_int_or_none(row.get("stock_min"))
+    row["stock_min"] = Decimal(str(row.get("stock_min") or 0))
 
     proveedores = q(
         """
@@ -566,7 +621,8 @@ def _load_repuesto_detail(repuesto_id: int, user):
         "activo": bool(perm),
         "expires_at": perm.get("expires_at") if perm else None,
     }
-    return row
+    from .repuestos_unificados_views import enrich_detail
+    return enrich_detail(row)
 
 
 class RepuestosSubrubrosView(APIView):
@@ -576,7 +632,7 @@ class RepuestosSubrubrosView(APIView):
         require_roles(request, ["jefe", "admin", "jefe_veedor", "tecnico"])
         rows = q(
             """
-            SELECT codigo, nombre
+            SELECT codigo, nombre, fuente
             FROM repuestos_subrubros
             WHERE activo
             ORDER BY codigo
@@ -586,9 +642,13 @@ class RepuestosSubrubrosView(APIView):
         return Response(rows)
 
     def post(self, request):
-        require_roles(request, ["jefe", "admin", "jefe_veedor"])
+        require_roles(request, ["jefe", "jefe_veedor", "tecnico"])
+        if not _can_manage_repuestos(request.user):
+            raise PermissionDenied("No autorizado")
         d = request.data or {}
         codigo = _parse_subrubro_codigo(d.get("codigo") or d.get("subrubro_codigo"))
+        if q("SELECT codigo FROM repuestos_subrubros WHERE codigo=%s AND fuente='bejerman'", [codigo], one=True):
+            raise ValidationError("El subrubro oficial se administra en Bejerman y se sincroniza con NEXORA.")
         nombre = _clean_text(d.get("nombre"))
         if not nombre:
             raise ValidationError("nombre requerido")
@@ -658,7 +718,11 @@ class RepuestosSubrubroDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def patch(self, request, subrubro_codigo: str):
-        require_roles(request, ["jefe", "admin", "jefe_veedor"])
+        require_roles(request, ["jefe", "jefe_veedor", "tecnico"])
+        if not _can_manage_repuestos(request.user):
+            raise PermissionDenied("No autorizado")
+        if q("SELECT codigo FROM repuestos_subrubros WHERE codigo=%s AND fuente='bejerman'", [subrubro_codigo], one=True):
+            raise ValidationError("El subrubro oficial se administra en Bejerman.")
         codigo = _parse_subrubro_codigo(subrubro_codigo)
         nombre = _clean_text((request.data or {}).get("nombre"))
         if not nombre:
@@ -713,7 +777,11 @@ class RepuestosSubrubroDetailView(APIView):
         return Response(updated or {"codigo": codigo, "nombre": nombre})
 
     def delete(self, request, subrubro_codigo: str):
-        require_roles(request, ["jefe", "admin", "jefe_veedor"])
+        require_roles(request, ["jefe", "jefe_veedor", "tecnico"])
+        if not _can_manage_repuestos(request.user):
+            raise PermissionDenied("No autorizado")
+        if q("SELECT codigo FROM repuestos_subrubros WHERE codigo=%s AND fuente='bejerman'", [subrubro_codigo], one=True):
+            raise ValidationError("El subrubro oficial se administra en Bejerman.")
         codigo = _parse_subrubro_codigo(subrubro_codigo)
         with transaction.atomic():
             row = q(
@@ -814,88 +882,20 @@ class RepuestosView(APIView):
 
     def get(self, request):
         require_roles(request, ["jefe", "admin", "jefe_veedor", "tecnico"])
-        qtxt = (request.GET.get("q") or "").strip()
-        limit_raw = (request.GET.get("limit") or "").strip()
-        offset_raw = (request.GET.get("offset") or "").strip()
-        order_raw = (request.GET.get("order") or "").strip().lower()
-        dir_raw = (request.GET.get("dir") or "").strip().lower()
-        try:
-            limit = int(limit_raw or 2000)
-        except ValueError:
-            limit = 2000
-        try:
-            offset = int(offset_raw or 0)
-        except ValueError:
-            offset = 0
-        limit = max(1, min(limit, 2000))
-        offset = max(0, offset)
-
-        where = ["activo"]
-        params = []
-        if qtxt:
-            like = f"%{qtxt}%"
-            where.append("(codigo ILIKE %s OR nombre ILIKE %s)")
-            params.extend([like, like])
-
-        where_sql = " WHERE " + " AND ".join(where) if where else ""
-        order_map = {
-            "codigo": "NULLIF(LOWER(BTRIM(COALESCE(codigo, ''))), '')",
-            "nombre": "NULLIF(LOWER(BTRIM(COALESCE(nombre, ''))), '')",
-            "multiplicador": "multiplicador",
-            "stock": "stock_on_hand",
-            "stock_on_hand": "stock_on_hand",
-            "stock_min": "stock_min",
-        }
-        dir_sql = "ASC" if dir_raw == "asc" else "DESC"
-        order_expr = order_map.get(order_raw or "")
-        if order_expr:
-            order_sql = f"ORDER BY {order_expr} {dir_sql} NULLS LAST, id {dir_sql}"
-        else:
-            order_sql = "ORDER BY codigo DESC, id DESC"
-        rows = q(
-            f"""
-            SELECT id, codigo, nombre, costo_neto, costo_usd, costo_moneda, multiplicador, stock_on_hand, stock_min, estado
-            FROM catalogo_repuestos
-            {where_sql}
-            {order_sql}
-            LIMIT %s OFFSET %s
-            """,
-            [*params, limit, offset],
-        ) or []
-
-        cfg = get_repuestos_config()
-        mult_general = cfg.get("multiplicador_general")
-        allow_costs = _can_view_costs(request.user)
-
-        for row in rows:
-            _serialize_repuesto_cost(row, cfg, allow_costs)
-            row["multiplicador_aplicado"] = (
-                row.get("multiplicador")
-                if row.get("multiplicador") is not None
-                else mult_general
-            )
-            stock_on_hand = row.get("stock_on_hand") or 0
-            stock_min = row.get("stock_min") or 0
-            row["stock_alerta"] = stock_on_hand <= stock_min
-            row["stock_negativo"] = stock_on_hand < 0
-            row["stock_on_hand"] = _to_int_or_none(row.get("stock_on_hand"))
-            row["stock_min"] = _to_int_or_none(row.get("stock_min"))
-
-        return Response(rows)
+        from .repuestos_unificados_views import inventory_rows
+        return Response(inventory_rows(request))
 
     def post(self, request):
         require_roles(request, ["jefe", "jefe_veedor", "tecnico"])
-        if not user_has_permission(request.user, "action.spare_parts.create"):
+        can_manage = _can_manage_repuestos(request.user)
+        # El técnico pide el alta desde la intervención técnica, salvo que jefatura lo haya
+        # habilitado para gestionar Repuestos (por 24 h o sin vencimiento).
+        enabled_tech = can_manage and _rol(request.user) == "tecnico"
+        if not (enabled_tech or user_has_permission(request.user, "action.spare_parts.create")):
             raise PermissionDenied("Solicitá el alta del repuesto desde la intervención técnica.")
         d = request.data or {}
-        is_manager = _is_manager(request.user)
-        is_tech = _rol(request.user) == "tecnico"
-        if not is_manager:
-            if d.get('stock_on_hand') not in (None, '', 0, '0') and not _can_edit_stock(request.user):
-                raise PermissionDenied("No autorizado para definir stock inicial.")
-            forbidden = set(d.keys()) - {"subrubro_codigo", "nombre", "stock_on_hand"}
-            if forbidden:
-                raise PermissionDenied("No autorizado para editar detalles")
+        if not can_manage:
+            raise PermissionDenied("No autorizado")
         if _clean_text(d.get("codigo")):
             raise ValidationError("código no permitido; use subrubro_codigo")
         subrubro_codigo = _parse_subrubro_codigo(d.get("subrubro_codigo"))
@@ -904,21 +904,19 @@ class RepuestosView(APIView):
             raise ValidationError("nombre requerido")
 
         stock_on_hand = _parse_int_decimal_field(d.get("stock_on_hand"), "stock_on_hand", allow_none=True)
-        stock_on_hand = stock_on_hand if stock_on_hand is not None else Decimal("0")
-        stock_min = Decimal("0")
-        if is_manager:
-            stock_min = _parse_int_decimal_field(d.get("stock_min"), "stock_min", allow_none=True)
-            stock_min = stock_min if stock_min is not None else Decimal("0")
-            if stock_min < 0:
-                raise ValidationError("stock_min no puede ser negativo")
+        if stock_on_hand not in (None, Decimal("0")):
+            raise ValidationError("La ficha provisoria no admite stock inicial. Vincule un artículo y registre su compra.")
+        stock_on_hand = Decimal("0")
+        stock_min = _parse_decimal_field(d.get("stock_min"), "stock_min", allow_none=True)
+        stock_min = stock_min if stock_min is not None else Decimal("0")
+        if stock_min < 0:
+            raise ValidationError("stock_min no puede ser negativo")
 
-        mult = None
-        if is_manager:
-            mult = _parse_decimal_field(d.get("multiplicador"), "multiplicador", allow_none=True)
-            if mult is not None and mult <= 0:
-                raise ValidationError("multiplicador inválido")
-            if mult is not None:
-                mult = mult.quantize(FOUR_DEC)
+        mult = _parse_decimal_field(d.get("multiplicador"), "multiplicador", allow_none=True)
+        if mult is not None and mult <= 0:
+            raise ValidationError("multiplicador inválido")
+        if mult is not None:
+            mult = mult.quantize(FOUR_DEC)
 
         costo_usd = None
         if "costo_usd" in d and _can_edit_costs(request.user):
@@ -937,53 +935,39 @@ class RepuestosView(APIView):
             costo_neto = Decimal("0.00")
             costo_moneda = "USD"
 
+        # La fecha del último conteo la pone el conteo y el vencimiento sale de cada
+        # lote en Bejerman: ninguna de las dos se carga a mano.
+        tipo_articulo = _parse_tipo_articulo(d.get("tipo_articulo"), default="nuevo")
         detail_text_fields = [
-            "tipo_articulo",
-            "categoria",
             "unidad_medida",
             "marca_fabricante",
             "nro_parte",
-            "ubicacion_deposito",
             "estado",
             "notas",
         ]
         detail_date_fields = [
             "fecha_ultima_compra",
-            "fecha_ultimo_conteo",
-            "fecha_vencimiento",
         ]
-        if is_manager:
-            text_values = {field: _clean_text(d.get(field)) for field in detail_text_fields}
-            date_values = {field: _parse_date_field(d.get(field), field) for field in detail_date_fields}
-        else:
-            text_values = {field: None for field in detail_text_fields}
-            date_values = {field: None for field in detail_date_fields}
+        text_values = {field: _clean_text(d.get(field)) for field in detail_text_fields}
+        date_values = {field: _parse_date_field(d.get(field), field) for field in detail_date_fields}
 
-        with transaction.atomic():
+        with stock_lock(), transaction.atomic():
             subrubro = _lock_subrubro(subrubro_codigo)
             if not subrubro:
                 raise ValidationError("subrubro inválido")
-            next_num = _get_next_subrubro_num(subrubro_codigo)
-            if not next_num:
-                raise ValidationError("Sin codigos disponibles para el subrubro")
-            codigo = f"{subrubro_codigo}{int(next_num):03d}"
-            exists = q(
-                "SELECT id FROM catalogo_repuestos WHERE codigo=%s",
-                [codigo],
-                one=True,
-            )
-            if exists:
-                raise ValidationError("código ya existe")
+            numero = _get_next_subrubro_num(subrubro_codigo)
+            if numero is None:
+                raise ValidationError("No quedan códigos disponibles para este subrubro.")
+            codigo = f"{subrubro_codigo}{numero:03d}"
             new_id = exec_returning(
                 """
                 INSERT INTO catalogo_repuestos
                   (codigo, nombre, costo_neto, costo_usd, costo_moneda, multiplicador,
                    stock_on_hand, stock_min,
-                   tipo_articulo, categoria, unidad_medida, marca_fabricante, nro_parte,
-                   ubicacion_deposito, estado, notas,
-                   fecha_ultima_compra, fecha_ultimo_conteo, fecha_vencimiento,
+                   tipo_articulo, unidad_medida, marca_fabricante, nro_parte,
+                   estado, notas, fecha_ultima_compra,
                    updated_at)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
                 RETURNING id
                 """,
                 [
@@ -995,20 +979,28 @@ class RepuestosView(APIView):
                     mult,
                     stock_on_hand,
                     stock_min,
-                    text_values.get("tipo_articulo"),
-                    text_values.get("categoria"),
+                    tipo_articulo,
                     text_values.get("unidad_medida"),
                     text_values.get("marca_fabricante"),
                     text_values.get("nro_parte"),
-                    text_values.get("ubicacion_deposito"),
                     text_values.get("estado"),
                     text_values.get("notas"),
                     date_values.get("fecha_ultima_compra"),
-                    date_values.get("fecha_ultimo_conteo"),
-                    date_values.get("fecha_vencimiento"),
                 ],
             )
-            if is_manager and "proveedores" in d:
+            exec_void("UPDATE catalogo_repuestos SET subrubro_codigo=%s WHERE id=%s", [subrubro_codigo, new_id])
+            _log_repuesto_cambio(
+                new_id, codigo, "alta_provisoria", None, nombre, request.user.id,
+                nota="Código local provisional; requiere vinculación explícita con Bejerman.",
+            )
+            if tipo_articulo == "usado":
+                # El stock del usado arranca en 0 y se carga con un conteo en el taller.
+                exec_void(
+                    "INSERT INTO repuestos_stock_local(repuesto_id, deposito, cantidad) VALUES (%s,'TALLER',0) "
+                    "ON CONFLICT DO NOTHING",
+                    [new_id],
+                )
+            if "proveedores" in d:
                 _sync_repuesto_proveedores(new_id, d.get("proveedores") or [])
         row = _load_repuesto_detail(new_id, request.user)
         return Response(row or {"id": new_id}, status=201)
@@ -1027,8 +1019,7 @@ class RepuestoDetailView(APIView):
     def patch(self, request, repuesto_id: int):
         require_roles(request, ["jefe", "jefe_veedor", "tecnico"])
         d = request.data or {}
-        is_manager = _is_manager(request.user)
-        can_edit_stock = _can_edit_stock(request.user)
+        can_manage = _can_manage_repuestos(request.user)
         sets = []
         params = []
         nota = _clean_text(d.get("nota"))
@@ -1038,7 +1029,7 @@ class RepuestoDetailView(APIView):
         stock_new = None
         stock_min_new = None
         if "nombre" in d:
-            if not can_edit_stock:
+            if not can_manage:
                 raise PermissionDenied("No autorizado para editar nombre")
             nombre_new = _clean_text(d.get("nombre"))
             if not nombre_new:
@@ -1046,22 +1037,19 @@ class RepuestoDetailView(APIView):
             sets.append("nombre=%s"); params.append(nombre_new)
 
         if "stock_on_hand" in d:
-            if not can_edit_stock:
-                raise PermissionDenied("No autorizado para editar stock")
-            stock_new = _parse_int_decimal_field(d.get("stock_on_hand"), "stock_on_hand")
-            sets.append("stock_on_hand=%s"); params.append(stock_new)
+            raise ValidationError("El stock legal se sincroniza desde Bejerman. Use Registrar conteo para informar diferencias.")
 
         if "stock_min" in d:
-            if not is_manager:
+            if not can_manage:
                 raise PermissionDenied("No autorizado para editar stock_min")
-            stock_min = _parse_int_decimal_field(d.get("stock_min"), "stock_min")
+            stock_min = _parse_decimal_field(d.get("stock_min"), "stock_min")
             if stock_min < 0:
                 raise ValidationError("stock_min no puede ser negativo")
             stock_min_new = stock_min
             sets.append("stock_min=%s"); params.append(stock_min_new)
 
         if "multiplicador" in d:
-            if not is_manager:
+            if not can_manage:
                 raise PermissionDenied("No autorizado para editar multiplicador")
             raw = d.get("multiplicador")
             mult = _parse_decimal_field(raw, "multiplicador", allow_none=True)
@@ -1081,47 +1069,51 @@ class RepuestoDetailView(APIView):
                 costo = money(costo)
             sets.append("costo_usd=%s"); params.append(costo)
 
+        # Categoría y ubicación ya no se usan; la fecha del último conteo la pone el
+        # conteo y el vencimiento sale de cada lote en Bejerman.
         detail_text_fields = [
-            "tipo_articulo",
-            "categoria",
             "unidad_medida",
             "marca_fabricante",
             "nro_parte",
-            "ubicacion_deposito",
             "estado",
             "notas",
         ]
         for field in detail_text_fields:
             if field in d:
-                if not can_edit_stock:
+                if not can_manage:
                     raise PermissionDenied("No autorizado para editar detalles")
                 sets.append(f"{field}=%s"); params.append(_clean_text(d.get(field)))
 
         detail_date_fields = [
             "fecha_ultima_compra",
-            "fecha_ultimo_conteo",
-            "fecha_vencimiento",
         ]
         for field in detail_date_fields:
             if field in d:
-                if not can_edit_stock:
+                if not can_manage:
                     raise PermissionDenied("No autorizado para editar detalles")
                 sets.append(f"{field}=%s"); params.append(_parse_date_field(d.get(field), field))
 
+        tipo_new = None
+        if "tipo_articulo" in d:
+            if not can_manage:
+                raise PermissionDenied("No autorizado para editar detalles")
+            tipo_new = _parse_tipo_articulo(d.get("tipo_articulo"))
+
         update_proveedores = "proveedores" in d
-        if update_proveedores and not is_manager:
+        if update_proveedores and not can_manage:
             raise PermissionDenied("No autorizado para editar proveedores")
         update_costs = any(key in d for key in ("costo_valor", "costo_moneda", "costo_usd"))
 
-        if not sets and not update_proveedores and not update_costs:
+        if not sets and not update_proveedores and not update_costs and tipo_new is None:
             raise ValidationError("Sin cambios")
 
         updated_row = None
         with transaction.atomic():
             row = q(
                 """
-                SELECT id, codigo, nombre, stock_on_hand, stock_min, ubicacion_deposito,
-                       costo_neto, costo_usd, costo_moneda
+                SELECT id, codigo, nombre, stock_on_hand, stock_min,
+                       costo_neto, costo_usd, costo_moneda,
+                       COALESCE(tipo_articulo, 'nuevo') AS tipo_articulo, bejerman_codigo
                 FROM catalogo_repuestos
                 WHERE id=%s
                 FOR UPDATE
@@ -1137,6 +1129,26 @@ class RepuestoDetailView(APIView):
                 stock_new = stock_prev
             if stock_min_new is None:
                 stock_min_new = stock_min_prev
+
+            tipo_prev = row.get("tipo_articulo") or "nuevo"
+            if tipo_new is not None and tipo_new != tipo_prev:
+                _validar_cambio_tipo(repuesto_id, row, tipo_new)
+                sets.append("tipo_articulo=%s"); params.append(tipo_new)
+                if tipo_new == "usado":
+                    exec_void(
+                        "INSERT INTO repuestos_stock_local(repuesto_id, deposito, cantidad) VALUES (%s,'TALLER',0) "
+                        "ON CONFLICT DO NOTHING",
+                        [repuesto_id],
+                    )
+                _log_repuesto_cambio(
+                    repuesto_id,
+                    row.get("codigo"),
+                    "tipo_articulo",
+                    tipo_prev,
+                    tipo_new,
+                    getattr(request.user, "id", None),
+                    nota,
+                )
 
             if update_costs:
                 costo_payload = _parse_repuesto_cost_input(d, request.user, current=row)
@@ -1201,15 +1213,11 @@ class RepuestoDetailView(APIView):
                 and stock_prev > stock_min_prev
                 and stock_new <= stock_min_new
             ):
-                ubicacion = row.get("ubicacion_deposito")
-                if "ubicacion_deposito" in d:
-                    ubicacion = _clean_text(d.get("ubicacion_deposito"))
                 item = {
                     "codigo": row.get("codigo"),
                     "nombre": row.get("nombre"),
                     "stock_on_hand": stock_new,
                     "stock_min": stock_min_new,
-                    "ubicacion_deposito": ubicacion,
                 }
                 transaction.on_commit(lambda item=item: _send_stock_min_alerts([item]))
 
@@ -1220,12 +1228,12 @@ class RepuestoDetailView(APIView):
 
     def delete(self, request, repuesto_id: int):
         require_roles(request, ["jefe", "jefe_veedor", "tecnico"])
-        if not _can_edit_stock(request.user):
+        if not _can_manage_repuestos(request.user):
             raise PermissionDenied("No autorizado")
         with transaction.atomic():
             row = q(
                 """
-                SELECT id, codigo, nombre, activo
+                SELECT id, codigo, nombre, activo, bejerman_codigo
                 FROM catalogo_repuestos
                 WHERE id=%s
                 FOR UPDATE
@@ -1235,6 +1243,10 @@ class RepuestoDetailView(APIView):
             )
             if not row:
                 raise ValidationError("Repuesto no encontrado")
+            if row.get('bejerman_codigo'):
+                raise ValidationError("El artículo está vinculado con Bejerman. Su ficha se conserva para mantener el stock y el historial.")
+            if _stock_taller(repuesto_id) != 0:
+                raise ValidationError("El usado todavía tiene stock en el taller. Registrá un conteo en 0 antes de desactivarlo.")
             _log_repuesto_cambio(
                 repuesto_id,
                 row.get("codigo"),
@@ -1245,7 +1257,7 @@ class RepuestoDetailView(APIView):
                 None,
             )
             exec_void(
-                "DELETE FROM catalogo_repuestos WHERE id=%s",
+                "UPDATE catalogo_repuestos SET activo=FALSE,updated_at=NOW() WHERE id=%s",
                 [repuesto_id],
             )
         return Response({"ok": True})
@@ -1297,7 +1309,9 @@ class RepuestosConfigView(APIView):
         return Response({"config": row, "history": history})
 
     def patch(self, request):
-        require_roles(request, ["jefe", "jefe_veedor"])
+        require_roles(request, ["jefe", "jefe_veedor", "tecnico"])
+        if not _can_manage_repuestos(request.user):
+            raise PermissionDenied("No autorizado")
         d = request.data or {}
 
         row = q(
@@ -1472,162 +1486,9 @@ class RepuestosCompraMovimientoView(APIView):
 
     def post(self, request):
         require_roles(request, ["jefe", "jefe_veedor", "tecnico"])
-        if not _can_edit_stock(request.user):
-            raise PermissionDenied("No autorizado para editar stock")
-
-        d = request.data or {}
-        repuesto_id = _parse_int_field(d.get("repuesto_id"), "repuesto_id")
-        if not repuesto_id:
-            raise ValidationError("repuesto_id requerido")
-        if repuesto_id <= 0:
-            raise ValidationError("repuesto_id inválido")
-
-        cantidad = _parse_int_decimal_field(d.get("cantidad"), "cantidad")
-        if cantidad <= 0:
-            raise ValidationError("cantidad debe ser mayor a 0")
-
-        fecha_compra = _parse_date_field(d.get("fecha_compra"), "fecha_compra")
-        if not fecha_compra:
-            raise ValidationError("fecha_compra requerido")
-
-        proveedor_raw = d.get("proveedor_id")
-        proveedor_id = _parse_int_field(proveedor_raw, "proveedor_id")
-        if proveedor_raw not in (None, "") and (not proveedor_id or proveedor_id <= 0):
-            raise ValidationError("proveedor_id inválido")
-        proveedor_nombre = _clean_text(d.get("proveedor_nombre"))
-        if proveedor_id and proveedor_nombre:
-            raise ValidationError("proveedor_id y proveedor_nombre son excluyentes")
-
-        nota = _clean_text(d.get("nota"))
-        ref_tipo = None
-        ref_id = None
-        proveedor_row = None
-
-        with transaction.atomic():
-            repuesto_row = q(
-                """
-                SELECT id, stock_on_hand, fecha_ultima_compra
-                FROM catalogo_repuestos
-                WHERE id=%s
-                FOR UPDATE
-                """,
-                [repuesto_id],
-                one=True,
-            )
-            if not repuesto_row:
-                raise ValidationError("Repuesto no encontrado")
-
-            if proveedor_id:
-                proveedor_row = q(
-                    "SELECT id, nombre FROM proveedores_externos WHERE id=%s",
-                    [proveedor_id],
-                    one=True,
-                )
-                if not proveedor_row:
-                    raise ValidationError("proveedor_id inválido")
-            elif proveedor_nombre:
-                proveedor_id = _get_or_create_proveedor(proveedor_nombre)
-                proveedor_row = q(
-                    "SELECT id, nombre FROM proveedores_externos WHERE id=%s",
-                    [proveedor_id],
-                    one=True,
-                )
-                if not proveedor_row:
-                    raise ValidationError("No se pudo resolver proveedor")
-
-            stock_prev = _as_int_decimal(repuesto_row.get("stock_on_hand") or 0)
-            stock_new = _as_int_decimal(stock_prev + cantidad)
-            fecha_ultima_compra_new = _max_date(
-                repuesto_row.get("fecha_ultima_compra"),
-                fecha_compra,
-            )
-
-            exec_void(
-                """
-                UPDATE catalogo_repuestos
-                   SET stock_on_hand=%s,
-                       fecha_ultima_compra=%s,
-                       updated_at=NOW()
-                 WHERE id=%s
-                """,
-                [stock_new, fecha_ultima_compra_new, repuesto_id],
-            )
-
-            if proveedor_row and proveedor_row.get("id"):
-                ref_tipo = "proveedor_externo"
-                ref_id = int(proveedor_row.get("id"))
-                rel = q(
-                    """
-                    SELECT id, ultima_compra
-                    FROM repuestos_proveedores
-                    WHERE repuesto_id=%s AND proveedor_id=%s
-                    """,
-                    [repuesto_id, ref_id],
-                    one=True,
-                )
-                if rel and rel.get("id"):
-                    ultima_compra_new = _max_date(rel.get("ultima_compra"), fecha_compra)
-                    exec_void(
-                        """
-                        UPDATE repuestos_proveedores
-                           SET ultima_compra=%s,
-                               updated_at=NOW()
-                         WHERE id=%s
-                        """,
-                        [ultima_compra_new, rel.get("id")],
-                    )
-                else:
-                    exec_void(
-                        """
-                        INSERT INTO repuestos_proveedores
-                          (repuesto_id, proveedor_id, ultima_compra, created_at, updated_at)
-                        VALUES (%s,%s,%s,NOW(),NOW())
-                        """,
-                        [repuesto_id, ref_id, fecha_compra],
-                    )
-
-            mov_id = exec_returning(
-                """
-                INSERT INTO repuestos_movimientos
-                  (repuesto_id, tipo, qty, stock_prev, stock_new, ref_tipo, ref_id, nota, fecha_compra, created_by)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                RETURNING id
-                """,
-                [
-                    repuesto_id,
-                    "ingreso_compra",
-                    cantidad,
-                    stock_prev,
-                    stock_new,
-                    ref_tipo,
-                    ref_id,
-                    nota,
-                    fecha_compra,
-                    getattr(request.user, "id", None),
-                ],
-            )
-
-        repuesto = _load_repuesto_detail(repuesto_id, request.user)
-        movimiento = q(
-            """
-            SELECT
-              m.id, m.repuesto_id, cr.codigo, cr.nombre,
-              m.tipo, m.qty, m.stock_prev, m.stock_new, m.ref_tipo, m.ref_id,
-              m.nota, m.fecha_compra, m.created_at, m.created_by,
-              u.nombre AS created_by_nombre,
-              pe.nombre AS proveedor_nombre
-            FROM repuestos_movimientos m
-            JOIN catalogo_repuestos cr ON cr.id = m.repuesto_id
-            LEFT JOIN users u ON u.id = m.created_by
-            LEFT JOIN proveedores_externos pe
-              ON m.ref_tipo = 'proveedor_externo'
-             AND pe.id = m.ref_id
-            WHERE m.id=%s
-            """,
-            [mov_id],
-            one=True,
-        )
-        return Response({"ok": True, "repuesto": repuesto, "movimiento": movimiento}, status=201)
+        if not _can_manage_repuestos(request.user):
+            raise PermissionDenied("No autorizado para registrar compras.")
+        raise ValidationError("Registre el comprobante desde Registrar compra para actualizar Bejerman y NEXORA sin duplicados.")
 
 
 class RepuestosMovimientosView(APIView):
@@ -1635,53 +1496,15 @@ class RepuestosMovimientosView(APIView):
 
     def get(self, request):
         require_roles(request, ["jefe", "admin", "jefe_veedor", "tecnico"])
-        rep_id_raw = (request.GET.get("repuesto_id") or "").strip()
-        limit_raw = (request.GET.get("limit") or "").strip()
-        try:
-            limit = int(limit_raw or 100)
-        except ValueError:
-            limit = 100
-        limit = max(1, min(limit, 500))
-
-        where = []
-        params = []
-        if rep_id_raw:
-            try:
-                rep_id = int(rep_id_raw)
-            except ValueError:
-                raise ValidationError("repuesto_id inválido")
-            where.append("m.repuesto_id=%s")
-            params.append(rep_id)
-
-        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
-        rows = q(
-            f"""
-            SELECT
-              m.id, m.repuesto_id, cr.codigo, cr.nombre,
-              m.tipo, m.qty, m.stock_prev, m.stock_new, m.ref_tipo, m.ref_id,
-              m.nota, m.fecha_compra, m.created_at, m.created_by,
-              u.nombre AS created_by_nombre,
-              pe.nombre AS proveedor_nombre
-            FROM repuestos_movimientos m
-            JOIN catalogo_repuestos cr ON cr.id = m.repuesto_id
-            LEFT JOIN users u ON u.id = m.created_by
-            LEFT JOIN proveedores_externos pe
-              ON m.ref_tipo = 'proveedor_externo'
-             AND pe.id = m.ref_id
-            {where_sql}
-            ORDER BY m.created_at DESC, m.id DESC
-            LIMIT %s
-            """,
-            [*params, limit],
-        ) or []
-        return Response(rows)
+        from ..repuestos_historial import list_repuestos_inventory_movements
+        return Response(list_repuestos_inventory_movements(request.GET))
 
 
 class RepuestosCambiosView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        require_roles(request, ["jefe", "admin", "jefe_veedor"])
+        require_roles(request, ["jefe", "admin", "jefe_veedor", "tecnico"])
         qtxt = (request.GET.get("q") or "").strip()
         limit_raw = (request.GET.get("limit") or "").strip()
         offset_raw = (request.GET.get("offset") or "").strip()

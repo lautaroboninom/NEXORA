@@ -522,45 +522,14 @@ def _sql_in_clause(values):
     return ",".join(["%s"] * len(seq)), seq
 
 
-def _has_column_local(table_name: str, column_name: str) -> bool:
-    if connection.vendor != "postgresql":
-        return False
-    with connection.cursor() as cur:
-        cur.execute(
-            "SELECT 1 FROM information_schema.columns WHERE table_name=%s AND column_name=%s LIMIT 1",
-            [table_name, column_name],
-        )
-        return cur.fetchone() is not None
-
-
 def _revenue_sql(kind, alias="qi"):
     """Importe y filtro de mano de obra o de repuestos de los ítems de presupuesto.
 
-    Con precio final, la reparación es un ítem servicio y los repuestos quedan en $0 con
-    su precio de lista aparte: los repuestos cuentan a ese precio y la mano de obra es lo
-    que resta hasta el precio final. Si el precio final no cubre los repuestos, todo el
-    importe cuenta como repuestos.
+    Un presupuesto cobrado por trabajos realizados lleva el precio de cada trabajo en sus
+    ítems de servicio: ese importe es mano de obra, igual que el que se cobra por horas.
     """
-    plain = f"{alias}.qty*{alias}.precio_u"
-    if not _has_column_local("quote_items", "technical_final_price"):
-        return f"CASE WHEN {alias}.tipo='{kind}' THEN {plain} ELSE 0 END", f"{alias}.tipo='{kind}'"
-    parts = (
-        "(SELECT COALESCE(SUM(p.qty*p.precio_u_fuera_precio_final),0) FROM quote_items p "
-        f"WHERE p.quote_id={alias}.quote_id AND p.tipo='repuesto')"
-    )
-    if kind == "mano_obra":
-        return (
-            f"CASE WHEN {alias}.tipo='mano_obra' THEN {plain} "
-            f"WHEN {alias}.technical_final_price THEN GREATEST({plain}-{parts},0) ELSE 0 END",
-            f"({alias}.tipo='mano_obra' OR {alias}.technical_final_price)",
-        )
-    final = f"(SELECT SUM(f.qty*f.precio_u) FROM quote_items f WHERE f.quote_id={alias}.quote_id AND f.technical_final_price)"
-    return (
-        f"CASE WHEN {alias}.tipo<>'repuesto' THEN 0 "
-        f"WHEN {alias}.precio_u_fuera_precio_final IS NULL OR {final} IS NULL THEN {plain} "
-        f"ELSE ROUND({alias}.qty*{alias}.precio_u_fuera_precio_final*LEAST(1,{final}/NULLIF({parts},0)),2) END",
-        f"{alias}.tipo='repuesto'",
-    )
+    types = "('mano_obra','servicio')" if kind == "mano_obra" else f"('{kind}')"
+    return f"CASE WHEN {alias}.tipo IN {types} THEN {alias}.qty*{alias}.precio_u ELSE 0 END", f"{alias}.tipo IN {types}"
 
 
 def _load_ingreso_context(ingreso_ids):
@@ -1430,7 +1399,7 @@ class MetricasSeriesView(APIView):
         rep_rows = q((
             f"SELECT {ym_rep} AS ym, r.reparar_ts, d.reparado_ts\n"
             "FROM (SELECT ingreso_id, MIN(ts) AS reparar_ts FROM ingreso_events WHERE a_estado='reparar' GROUP BY ingreso_id) r\n"
-            "JOIN (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado='reparado' GROUP BY ingreso_id) d\n"
+            "JOIN (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado IN ('reparado', 'controlado_sin_defecto') GROUP BY ingreso_id) d\n"
             "  ON d.ingreso_id=r.ingreso_id\n"
             "JOIN ingresos i ON i.id=d.ingreso_id\n"
             f"{join_dm}\n"
@@ -2232,7 +2201,7 @@ class MetricasCalibracionView(APIView):
         t_rep_rows = q((
             "SELECT q.fecha_aprobado, r.reparado_ts\n"
             "FROM quotes q\n"
-            "JOIN (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado='reparado' GROUP BY ingreso_id) r\n"
+            "JOIN (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado IN ('reparado', 'controlado_sin_defecto') GROUP BY ingreso_id) r\n"
             "  ON r.ingreso_id=q.ingreso_id\n"
             "JOIN ingresos i ON i.id=q.ingreso_id\n"
             f"{join_dm}\n"
@@ -2243,7 +2212,7 @@ class MetricasCalibracionView(APIView):
 
         rep_ent_rows = q((
             "SELECT r.reparado_ts, i.fecha_entrega AS entregado_ts\n"
-            "FROM (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado='reparado' GROUP BY ingreso_id) r\n"
+            "FROM (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado IN ('reparado', 'controlado_sin_defecto') GROUP BY ingreso_id) r\n"
             "JOIN ingresos i ON i.id=r.ingreso_id\n"
             f"{join_dm}\n"
             "WHERE i.fecha_entrega BETWEEN %s AND %s"
@@ -2354,7 +2323,7 @@ class MetricasResumenView(APIView):
         reparado_rows = q((
             "SELECT r.ingreso_id, r.reparar_ts, d.reparado_ts\n"
             "FROM (SELECT ingreso_id, MIN(ts) AS reparar_ts FROM ingreso_events WHERE a_estado='reparar' GROUP BY ingreso_id) r\n"
-            "JOIN (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado='reparado' GROUP BY ingreso_id) d\n"
+            "JOIN (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado IN ('reparado', 'controlado_sin_defecto') GROUP BY ingreso_id) d\n"
             "  ON d.ingreso_id = r.ingreso_id\n"
             "JOIN ingresos i ON i.id=d.ingreso_id\n"
             f"{join_dm}\n"
@@ -2446,7 +2415,7 @@ class MetricasResumenView(APIView):
         t_rep_rows = q((
             "SELECT q.fecha_aprobado, r.reparado_ts\n"
             "FROM quotes q\n"
-            "JOIN (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado='reparado' GROUP BY ingreso_id) r\n"
+            "JOIN (SELECT ingreso_id, MIN(ts) AS reparado_ts FROM ingreso_events WHERE a_estado IN ('reparado', 'controlado_sin_defecto') GROUP BY ingreso_id) r\n"
             "  ON r.ingreso_id=q.ingreso_id\n"
             "JOIN ingresos i ON i.id=q.ingreso_id\n"
             f"{join_dm}\n"

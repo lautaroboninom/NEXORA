@@ -29,7 +29,7 @@ class RemitosSalidaBulkTests(SimpleTestCase):
         self.factory = RequestFactory()
         self.view = RemitosSalidaBulkPdfView()
 
-    def _get(self, query: str, single_side_effect, derivacion=None):
+    def _get(self, query: str, single_side_effect, derivacion=None, merge_pdf=None):
         request = self.factory.get(f"/api/ingresos/remitos-salida/?{query}")
         with (
             patch("service.views.reportes_views.require_roles", return_value=None),
@@ -44,8 +44,8 @@ class RemitosSalidaBulkTests(SimpleTestCase):
                 side_effect=single_side_effect,
             ),
             patch(
-                "service.views.reportes_views._merge_pdf_documents",
-                side_effect=lambda docs: b"|".join(docs),
+                "service.views.reportes_views.combine_exit_order_pdfs",
+                side_effect=merge_pdf or (lambda docs: b"|".join(docs)),
             ),
         ):
             return self.view.get(request)
@@ -141,3 +141,30 @@ class RemitosSalidaBulkTests(SimpleTestCase):
         self.assertEqual(response.data["code"], "INGRESO_DERIVACION_ACTIVA")
         self.assertEqual(response.data["ingresos_derivados"], [4, 5])
         self.assertEqual(emitidas, [])
+
+
+    def test_lote_real_con_fallo_intermedio_conserva_una_hoja_y_dos_copias_por_os(self):
+        import fitz
+
+        from service.pdf import combine_exit_order_pdfs
+        from service.tests.test_exit_order_pdf import ExitOrderCopiesTests
+
+        response = self._get(
+            "ids=30001,30002,30003,30004&skip_errors=1",
+            [
+                _pdf(ExitOrderCopiesTests.render_order(30001)),
+                _error("Falta la resolución"),
+                _pdf(ExitOrderCopiesTests.render_order(30003)),
+                _pdf(ExitOrderCopiesTests.render_order(30004)),
+            ],
+            merge_pdf=combine_exit_order_pdfs,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["X-Nexora-Remitos-Emitidos"], "30001,30003,30004")
+        self.assertEqual(json.loads(response["X-Nexora-Remitos-Fallidos"])[0]["id"], 30002)
+        with fitz.open(stream=response.content, filetype="pdf") as document:
+            self.assertEqual(document.page_count, 3)
+            for page, ingreso_id in zip(document, (30001, 30003, 30004)):
+                self.assertEqual(page.get_text().count(f"OS {ingreso_id}"), 2)
+                self.assertNotIn("OS 30002", page.get_text())

@@ -16,6 +16,12 @@ from ..customer_bejerman_sync import (
     load_bejerman_customer_records_for_companies,
     sync_customers_from_bejerman_records,
 )
+from ..customer_merge import (
+    load_customer_codes,
+    merge_conflicts,
+    move_customer_references,
+    record_absorbed_codes,
+)
 from ..permissions import require_any_permission
 from .helpers import exec_void, q, require_roles, _set_audit_user
 
@@ -709,7 +715,11 @@ class ClienteDeleteView(APIView):
 
 
 class ClienteMergeView(APIView):
-    """Mover referencias de un cliente duplicado a otro y eliminar el source."""
+    """Mover referencias de un cliente duplicado a otro y eliminar el source.
+
+    Los códigos de Bejerman del source quedan registrados como absorbidos por el target,
+    para que la sincronización con Bejerman no vuelva a crear el duplicado.
+    """
 
     permission_classes = [permissions.IsAuthenticated]
 
@@ -755,14 +765,13 @@ class ClienteMergeView(APIView):
         }
         if "alias_interno" in columns:
             _validate_alias_unique(updated_target.get("alias_interno"), customer_id=target_id)
+        conflicts = merge_conflicts(source_id, target_id)
+        if conflicts:
+            return Response({"detail": " ".join(conflicts)}, status=409)
 
-        moved_devices = q(
-            "SELECT COUNT(*) AS cnt FROM devices WHERE customer_id=%s",
-            [source_id],
-            one=True,
-        ) or {"cnt": 0}
-
+        user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
         with transaction.atomic():
+            previous_codes = [load_customer_codes(source_id), load_customer_codes(target_id)]
             alias_update = "alias_interno = %(alias)s," if "alias_interno" in columns else ""
             exec_void(
                 f"""
@@ -783,10 +792,8 @@ class ClienteMergeView(APIView):
                     "id": target_id,
                 },
             )
-            exec_void(
-                "UPDATE devices SET customer_id=%(target)s WHERE customer_id=%(source)s",
-                {"target": target_id, "source": source_id},
-            )
+            moved = move_customer_references(source_id, target_id)
+            absorbed_codes = record_absorbed_codes(target_id, previous_codes, user_id=user_id)
             exec_void(
                 "DELETE FROM customers WHERE id=%(id)s",
                 {"id": source_id},
@@ -797,7 +804,9 @@ class ClienteMergeView(APIView):
                 "ok": True,
                 "source_id": source_id,
                 "target_id": target_id,
-                "moved_devices": int(moved_devices.get("cnt") or 0),
+                "moved_devices": moved.get("devices_customer", 0),
+                "moved": moved,
+                "absorbed_codes": absorbed_codes,
             }
         )
 

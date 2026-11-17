@@ -255,102 +255,43 @@ class RepuestosCompraMovimientoAPITest(TestCase):
         self.client.force_authenticate(user=user)
         return self.client.post(self._url_compra(), payload, format="json")
 
-    def test_jefe_compra_con_proveedor_existente_registra_movimiento_y_stock(self):
-        payload = {
-            "repuesto_id": self.repuesto_id,
-            "cantidad": 5,
-            "fecha_compra": "2026-02-13",
-            "proveedor_id": self.proveedor_id,
-            "nota": "Factura A-0001",
-        }
-        resp = self._post_compra(self.jefe_user, payload)
-        self.assertEqual(resp.status_code, 201)
-        self.assertTrue(resp.data.get("ok"))
-        self.assertEqual(int(resp.data["repuesto"]["stock_on_hand"]), 15)
-        self.assertEqual(resp.data["movimiento"]["tipo"], "ingreso_compra")
-        self.assertEqual(int(resp.data["movimiento"]["qty"]), 5)
-        self.assertEqual(resp.data["movimiento"]["proveedor_nombre"], "Proveedor Base")
-        self.assertEqual(resp.data["movimiento"]["created_by"], self.jefe_user.id)
-
+    def _snapshot_compra(self):
         with connection.cursor() as cur:
-            cur.execute(
-                """
-                SELECT stock_on_hand, fecha_ultima_compra
-                FROM catalogo_repuestos
-                WHERE id=%s
-                """,
-                [self.repuesto_id],
-            )
-            stock, fecha = cur.fetchone()
-            self.assertEqual(int(stock), 15)
-            self.assertEqual(str(fecha), "2026-02-13")
-            cur.execute(
-                """
-                SELECT ref_tipo, ref_id, created_by
-                FROM repuestos_movimientos
-                WHERE repuesto_id=%s
-                ORDER BY id DESC
-                LIMIT 1
-                """,
-                [self.repuesto_id],
-            )
-            ref_tipo, ref_id, created_by = cur.fetchone()
-            self.assertEqual(ref_tipo, "proveedor_externo")
-            self.assertEqual(int(ref_id), self.proveedor_id)
-            self.assertEqual(int(created_by), self.jefe_user.id)
-            cur.execute(
-                """
-                SELECT ultima_compra
-                FROM repuestos_proveedores
-                WHERE repuesto_id=%s AND proveedor_id=%s
-                """,
-                [self.repuesto_id, self.proveedor_id],
-            )
-            ultima = cur.fetchone()[0]
-            self.assertEqual(str(ultima), "2026-02-13")
+            cur.execute("SELECT stock_on_hand,fecha_ultima_compra,updated_at FROM catalogo_repuestos WHERE id=%s", [self.repuesto_id])
+            state = cur.fetchone()
+            counts = []
+            for table in ("repuestos_movimientos", "repuestos_proveedores", "proveedores_externos"):
+                cur.execute(f"SELECT COUNT(*) FROM {table}")
+                counts.append(cur.fetchone()[0])
+            cur.execute("SELECT proveedor_id,ultima_compra FROM repuestos_proveedores WHERE repuesto_id=%s ORDER BY proveedor_id", [self.repuesto_id])
+            return state, tuple(counts), cur.fetchall()
+
+    def _assert_compra_legacy_rechazada(self, user, payload, expected_status=400):
+        previous = self._snapshot_compra()
+        response = self._post_compra(user, payload)
+        self.assertEqual(response.status_code, expected_status)
+        if expected_status == 400:
+            self.assertIn("Registrar compra", str(response.data))
+        self.assertEqual(self._snapshot_compra(), previous)
+        return response
+
+    def test_compra_local_con_proveedor_existente_se_rechaza_sin_mutar_stock(self):
+        self._assert_compra_legacy_rechazada(self.jefe_user, {
+            "repuesto_id": self.repuesto_id, "cantidad": 5,
+            "fecha_compra": "2026-02-13", "proveedor_id": self.proveedor_id,
+            "nota": "Factura A-0001",
+        })
 
     def test_tecnico_sin_permiso_no_puede_registrar_compra(self):
-        resp = self._post_compra(
-            self.tech_no_perm_user,
-            {
-                "repuesto_id": self.repuesto_id,
-                "cantidad": 2,
-                "fecha_compra": "2026-02-13",
-            },
-        )
-        self.assertEqual(resp.status_code, 403)
+        self._assert_compra_legacy_rechazada(self.tech_no_perm_user, {
+            "repuesto_id": self.repuesto_id, "cantidad": 2, "fecha_compra": "2026-02-13",
+        }, expected_status=403)
 
-    def test_tecnico_con_permiso_puede_crear_proveedor_y_vincular(self):
-        payload = {
-            "repuesto_id": self.repuesto_id,
-            "cantidad": 3,
-            "fecha_compra": "2026-02-10",
-            "proveedor_nombre": "Proveedor Nuevo Test",
-        }
-        resp = self._post_compra(self.tech_perm_user, payload)
-        self.assertEqual(resp.status_code, 201)
-        self.assertEqual(int(resp.data["repuesto"]["stock_on_hand"]), 13)
-        self.assertEqual(resp.data["movimiento"]["proveedor_nombre"], "Proveedor Nuevo Test")
-
-        with connection.cursor() as cur:
-            cur.execute(
-                "SELECT id FROM proveedores_externos WHERE LOWER(nombre)=LOWER(%s)",
-                ["Proveedor Nuevo Test"],
-            )
-            row = cur.fetchone()
-            self.assertIsNotNone(row)
-            new_pid = int(row[0])
-            cur.execute(
-                """
-                SELECT ultima_compra
-                FROM repuestos_proveedores
-                WHERE repuesto_id=%s AND proveedor_id=%s
-                """,
-                [self.repuesto_id, new_pid],
-            )
-            rel = cur.fetchone()
-            self.assertIsNotNone(rel)
-            self.assertEqual(str(rel[0]), "2026-02-10")
+    def test_permiso_temporal_no_habilita_compras_locales_ni_crea_proveedor(self):
+        self._assert_compra_legacy_rechazada(self.tech_perm_user, {
+            "repuesto_id": self.repuesto_id, "cantidad": 3,
+            "fecha_compra": "2026-02-10", "proveedor_nombre": "Proveedor Nuevo Test",
+        })
 
     @skipUnless(connection.vendor == "postgresql", "La carrera afecta transacciones PostgreSQL")
     def test_carrera_al_crear_proveedor_recupera_el_existente_sin_abortar(self):
@@ -374,94 +315,36 @@ class RepuestosCompraMovimientoAPITest(TestCase):
                 cur.execute("SELECT 1")
                 self.assertEqual(cur.fetchone()[0], 1)
 
-    def test_compra_sin_proveedor_es_valida(self):
-        resp = self._post_compra(
-            self.jefe_user,
-            {
-                "repuesto_id": self.repuesto_id,
-                "cantidad": 1,
-                "fecha_compra": "2026-02-11",
-            },
-        )
-        self.assertEqual(resp.status_code, 201)
-        self.assertEqual(resp.data["movimiento"].get("proveedor_nombre"), None)
+    def test_compra_local_sin_proveedor_tambien_se_rechaza_sin_mutaciones(self):
+        self._assert_compra_legacy_rechazada(self.jefe_user, {
+            "repuesto_id": self.repuesto_id, "cantidad": 1, "fecha_compra": "2026-02-11",
+        })
+
+    def test_rechazo_conserva_fecha_ultima_compra_y_relacion_historica(self):
         with connection.cursor() as cur:
-            cur.execute(
-                """
-                SELECT ref_tipo, ref_id
-                FROM repuestos_movimientos
-                WHERE id=%s
-                """,
-                [resp.data["movimiento"]["id"]],
-            )
-            ref_tipo, ref_id = cur.fetchone()
-            self.assertIsNone(ref_tipo)
-            self.assertIsNone(ref_id)
+            cur.execute("UPDATE catalogo_repuestos SET fecha_ultima_compra=%s WHERE id=%s", ["2026-02-12", self.repuesto_id])
+            cur.execute("INSERT INTO repuestos_proveedores (repuesto_id,proveedor_id,ultima_compra) VALUES (%s,%s,%s)",
+                        [self.repuesto_id,self.proveedor_id,"2026-02-11"])
+        self._assert_compra_legacy_rechazada(self.jefe_user, {
+            "repuesto_id": self.repuesto_id, "cantidad": 2,
+            "fecha_compra": "2026-02-10", "proveedor_id": self.proveedor_id,
+        })
 
-    def test_fecha_ultima_compra_no_retrocede(self):
+    def test_get_movimientos_conserva_proveedor_y_fecha_de_compra_historica(self):
+        # Un movimiento previo a la conciliación sigue siendo consultable; el
+        # fixture no utiliza el endpoint retirado ni cambia el saldo legal.
         with connection.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE catalogo_repuestos
-                   SET fecha_ultima_compra=%s
-                 WHERE id=%s
-                """,
-                ["2026-02-12", self.repuesto_id],
-            )
-            cur.execute(
-                """
-                INSERT INTO repuestos_proveedores
-                  (repuesto_id, proveedor_id, ultima_compra, created_at, updated_at)
-                VALUES (%s,%s,%s,%s,%s)
-                """,
-                [self.repuesto_id, self.proveedor_id, "2026-02-11", timezone.now(), timezone.now()],
-            )
-
-        resp = self._post_compra(
-            self.jefe_user,
-            {
-                "repuesto_id": self.repuesto_id,
-                "cantidad": 2,
-                "fecha_compra": "2026-02-10",
-                "proveedor_id": self.proveedor_id,
-            },
-        )
-        self.assertEqual(resp.status_code, 201)
-
-        with connection.cursor() as cur:
-            cur.execute(
-                "SELECT fecha_ultima_compra FROM catalogo_repuestos WHERE id=%s",
-                [self.repuesto_id],
-            )
-            self.assertEqual(str(cur.fetchone()[0]), "2026-02-12")
-            cur.execute(
-                """
-                SELECT ultima_compra
-                FROM repuestos_proveedores
-                WHERE repuesto_id=%s AND proveedor_id=%s
-                """,
-                [self.repuesto_id, self.proveedor_id],
-            )
-            self.assertEqual(str(cur.fetchone()[0]), "2026-02-11")
-
-    def test_get_movimientos_devuelve_proveedor_y_fecha_compra(self):
-        create = self._post_compra(
-            self.jefe_user,
-            {
-                "repuesto_id": self.repuesto_id,
-                "cantidad": 4,
-                "fecha_compra": "2026-02-09",
-                "proveedor_id": self.proveedor_id,
-                "nota": "ingreso test",
-            },
-        )
-        self.assertEqual(create.status_code, 201)
-
+            cur.execute("""
+                INSERT INTO repuestos_movimientos
+                  (repuesto_id,tipo,qty,stock_prev,stock_new,ref_tipo,ref_id,nota,fecha_compra,created_by)
+                VALUES (%s,'ingreso_compra',4,6,10,'proveedor_externo',%s,'ingreso histórico',%s,%s)
+            """, [self.repuesto_id,self.proveedor_id,"2026-02-09",self.jefe_user.id])
         self.client.force_authenticate(user=self.jefe_user)
-        resp = self.client.get(f"{self._url_movimientos()}?repuesto_id={self.repuesto_id}&limit=10")
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(len(resp.data) >= 1)
-        first = resp.data[0]
+        response = self.client.get(f"{self._url_movimientos()}?repuesto_id={self.repuesto_id}&limit=10")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 1)
+        first = response.data[0]
         self.assertEqual(first.get("tipo"), "ingreso_compra")
-        self.assertEqual(resp.json()[0].get("fecha_compra"), "2026-02-09")
+        self.assertEqual(response.json()[0].get("fecha_compra"), "2026-02-09")
         self.assertEqual(first.get("proveedor_nombre"), "Proveedor Base")
+        self.assertEqual(first.get("created_by"), self.jefe_user.id)

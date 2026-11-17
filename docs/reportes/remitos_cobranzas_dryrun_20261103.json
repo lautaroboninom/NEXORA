@@ -1,0 +1,68 @@
+{
+  "checks": [
+    {
+      "database": "SBDPSEP",
+      "apply": false,
+      "persistentWrites": false,
+      "document": "RT R 00004-00004418",
+      "rowCount": 1,
+      "status": "ok",
+      "rows": [
+        {
+          "estado": "DRY_RUN",
+          "backup_name": "NEXORA_BKP_REMITOS_PRECIO_20261103_123059",
+          "group_id": "test-copy-dryrun",
+          "remito_number": "RT R 00004-00004418",
+          "order_number": "TEST-DRY-RUN",
+          "item_id": "test-copy-item",
+          "article_code": "1102001",
+          "partida": "F1121504010",
+          "quantity": "1,0000",
+          "current_unit_price": "0",
+          "target_unit_price": "0,0000",
+          "discount_percent": "0,0000",
+          "current_line_net": "0",
+          "target_line_net": "0,0000",
+          "sdv_ID": "96346",
+          "sdv_NReng": "1",
+          "verified_unit_price": "0",
+          "verified_discount_percent": "0",
+          "verified_line_amount": "0",
+          "price_factor": "1"
+        }
+      ]
+    },
+    {
+      "database": "SBDPMGBI",
+      "apply": false,
+      "persistentWrites": false,
+      "document": "RT R 00007-00000352",
+      "rowCount": 1,
+      "status": "ok",
+      "rows": [
+        {
+          "estado": "DRY_RUN",
+          "backup_name": "NEXORA_BKP_REMITOS_PRECIO_20261103_123101",
+          "group_id": "test-copy-dryrun",
+          "remito_number": "RT R 00007-00000352",
+          "order_number": "TEST-DRY-RUN",
+          "item_id": "test-copy-item",
+          "article_code": "NXTNPRT",
+          "partida": "",
+          "quantity": "2,0000",
+          "current_unit_price": "121",
+          "target_unit_price": "100,0000",
+          "discount_percent": "10,0000",
+          "current_line_net": "217,8",
+          "target_line_net": "180,0000",
+          "sdv_ID": "54656",
+          "sdv_NReng": "1",
+          "verified_unit_price": "121",
+          "verified_discount_percent": "10",
+          "verified_line_amount": "217,8",
+          "price_factor": "1,21"
+        }
+      ]
+    }
+  ]
+}

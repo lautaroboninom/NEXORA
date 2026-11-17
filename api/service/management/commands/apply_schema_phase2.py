@@ -52,8 +52,8 @@ class Command(BaseCommand):
                 cur.execute(
                     """
                     UPDATE devices d
-                       SET numero_interno = UPPER(REGEXP_REPLACE(d.numero_serie, '^(MG|NM|NV|CE)\s*(\d{1,4})$', '\1 ' || LPAD('\2',4,'0')))
-                     WHERE d.numero_serie ~* '^(MG|NM|NV|CE)\s*\d{1,4}$'
+                       SET numero_interno = UPPER(REGEXP_REPLACE(d.numero_serie, '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\1 ' || LPAD('\2',4,'0')))
+                     WHERE d.numero_serie ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$'
                        AND (d.numero_interno IS NULL OR d.numero_interno = '')
                     """
                 )

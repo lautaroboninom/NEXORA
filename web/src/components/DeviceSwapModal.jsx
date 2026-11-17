@@ -1,81 +1,28 @@
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 
 import { useAuth } from "../context/AuthContext";
 import { can, PERMISSION_CODES } from "../lib/permissions";
-import {
-  deleteCambioEquipo,
-  getCambioEquipoCandidatos,
-  postCambioEquipo,
-} from "../lib/api";
+import { deleteCambioEquipo, postCambioEquipo } from "../lib/api";
 import {
   SWAP_DESTINO,
   SWAP_DESTINO_OPTIONS,
+  deliveryOrderHref,
   getDeviceSwapState,
+  newSwapOrderHref,
 } from "../lib/device-swap.js";
 import { describeBejermanStockJob } from "../lib/device-actions.js";
 import { patrimonialEmailMessage, watchPatrimonialEmail } from "../lib/patrimonialEmail";
 import { deviceCustomerTitle, ingresoIdOf, tipoEquipoOf } from "../lib/ui-helpers";
 import DeviceIdentifier from "./DeviceIdentifier.jsx";
 
-// Cambio de equipo (permuta / parte de pago).
-//
-// El cliente trae su equipo, se le entrega otro y el suyo queda para SEPID. El equipo que
-// sale se ELIGE de una lista: antes era un campo de texto libre que no vinculaba nada, y
-// por eso el stock y el remito terminaban con la serie del equipo equivocado.
-//
-// La segunda modalidad es la parte de pago **sin** entregar otro equipo: mismo movimiento
-// patrimonial, sin nada que salga. Se elige arriba de todo porque decide el resto del form.
-//
-// El destino NO es un detalle administrativo: es lo que decide si el equipo pasa a
-// **propiedad de SEPID** y a qué depósito de Bejerman va (VAL si se vende, DES si se
-// desguaza). Con "se decide después" el equipo sigue siendo del cliente, que es
-// exactamente el malentendido que hubo que aclarar en la pantalla.
-//
-// El resumen "Sale / Queda" de abajo no es decoración: es lo único que separa registrar
-// bien el cambio de cargar las dos series al revés.
-
-const DEBOUNCE_MS = 300;
+// La parte de pago sin entrega se registra desde la OS. Si se entrega otro equipo,
+// el cambio se gestiona desde una orden de entrega. Los cambios anteriores se conservan
+// para consulta y, cuando corresponde, para deshacerlos.
 
 function errorMessage(error, fallback) {
   const raw = error?.data?.detail || error?.message || String(error || "");
   return raw || fallback;
-}
-
-const candidateKey = (item) => `${item?.deposito || ""}|${item?.article_code || ""}|${item?.partida || ""}`;
-
-function CandidateRow({ item, selected, onPick, disabled }) {
-  const bloqueado = item.disponible === false;
-  return (
-    <button
-      type="button"
-      onClick={() => onPick(item)}
-      disabled={disabled || bloqueado}
-      title={item.motivo_no_disponible || ""}
-      className={`w-full border-b px-3 py-2 text-left text-sm last:border-b-0 disabled:cursor-not-allowed disabled:opacity-60 ${
-        selected ? "bg-blue-50" : "hover:bg-gray-50"
-      }`}
-    >
-      <div className="font-medium">
-        {item.partida}
-        {item.numero_interno ? ` | ${item.numero_interno}` : ""}
-      </div>
-      <div className="text-xs text-gray-600">
-        {[item.marca, item.modelo].filter(Boolean).join(" ") || item.descripcion || "-"}
-      </div>
-      <div className="text-xs text-gray-500">
-        {`Art. ${item.article_code} · Depósito ${item.deposito}`}
-        {Number(item.cantidad) > 1 ? ` · ${item.cantidad} disponibles` : ""}
-      </div>
-      {bloqueado ? (
-        <div className="mt-0.5 text-xs font-medium text-amber-700">{item.motivo_no_disponible}</div>
-      ) : null}
-      {!item.mapeado ? (
-        <div className="mt-0.5 text-xs text-amber-700">
-          El artículo no está mapeado a un modelo: la ficha va a quedar sin marca ni modelo.
-        </div>
-      ) : null}
-    </button>
-  );
 }
 
 /**
@@ -101,18 +48,12 @@ export default function DeviceSwapModal({
   const ingresoId = Number(ingresoIdProp || 0) || Number(ingresoIdOf(row) || 0);
   const { user } = useAuth();
   // 'pasa a MG BIO' y 'desguace' mueven patrimonio (y stock real, en desguace). El backend
-  // los exige con estos mismos dos permisos; recepción registra el cambio pero no el destino.
+  // los exige con estos mismos dos permisos; recepción registra la parte de pago, sin destino.
   const canSetDestino =
     can(user, PERMISSION_CODES.ACTION_INGRESO_BAJA_ALTA) ||
     can(user, PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_MANAGE);
+  const canCreateOrder = can(user, PERMISSION_CODES.ACTION_DELIVERY_ORDER_CREATE);
 
-  const [term, setTerm] = useState("");
-  const [candidatos, setCandidatos] = useState([]);
-  const [depositos, setDepositos] = useState([]);
-  const [deposito, setDeposito] = useState("");
-  const [buscando, setBuscando] = useState(false);
-  const [elegido, setElegido] = useState(null);
-  const [conEntrega, setConEntrega] = useState(true);
   const [destino, setDestino] = useState(SWAP_DESTINO.PENDIENTE);
   const [numeroMg, setNumeroMg] = useState("");
   const [saving, setSaving] = useState(false);
@@ -125,14 +66,6 @@ export default function DeviceSwapModal({
 
   useEffect(() => {
     if (!open) return;
-    setTerm("");
-    setCandidatos([]);
-    // Los depósitos también: son de la empresa Bejerman de la OS, y sin esto el selector
-    // arrancaba con la lista de la OS anterior hasta que volviera el primer fetch.
-    setDepositos([]);
-    setDeposito("");
-    setElegido(null);
-    setConEntrega(!state.sinEntrega);
     setDestino(state.destino || SWAP_DESTINO.PENDIENTE);
     setNumeroMg("");
     setErr("");
@@ -149,46 +82,16 @@ export default function DeviceSwapModal({
     []
   );
 
-  // Debounce: el catálogo de equipos es grande y sin esto se dispara una consulta por tecla.
-  // Sin entrega no hay nada que buscar: se evita el viaje a Bejerman.
-  useEffect(() => {
-    if (!open || !ingresoId || !state.canRegister || !conEntrega) return undefined;
-    let cancelado = false;
-    const timer = setTimeout(async () => {
-      try {
-        setBuscando(true);
-        const data = await getCambioEquipoCandidatos(ingresoId, term, deposito);
-        if (cancelado) return;
-        const items = Array.isArray(data?.items) ? data.items : [];
-        setCandidatos(items);
-        if (Array.isArray(data?.depositos)) setDepositos(data.depositos);
-        // La unidad elegida sólo sobrevive si sigue estando en el resultado: si no, se
-        // confirmaba una partida que ya no estaba en la lista que el operador ve.
-        setElegido((prev) =>
-          prev && items.some((item) => candidateKey(item) === candidateKey(prev)) ? prev : null
-        );
-        setErr("");
-      } catch (e) {
-        if (!cancelado) setErr(errorMessage(e, "No se pudo consultar el stock de Bejerman."));
-      } finally {
-        if (!cancelado) setBuscando(false);
-      }
-    }, DEBOUNCE_MS);
-    return () => {
-      cancelado = true;
-      clearTimeout(timer);
-    };
-  }, [open, ingresoId, term, deposito, state.canRegister, conEntrega]);
-
   if (!open || !row) return null;
 
-  const anunciarPatrimonial = (base, info) => {
+  // El evento lo decide el destino: el desguace avisa una baja, los otros un alta en MG BIO.
+  const anunciarPatrimonial = (base, info, evento = "alta_mg") => {
     if (!info) {
       setNotice(base);
       return;
     }
     setEmailStatus(String(info?.status || ""));
-    setNotice(`${base} ${patrimonialEmailMessage(info, { evento: "alta_mg" })}`.trim());
+    setNotice(`${base} ${patrimonialEmailMessage(info, { evento })}`.trim());
     if (emailWatchRef.current) emailWatchRef.current();
     emailWatchRef.current = watchPatrimonialEmail(
       info,
@@ -196,61 +99,53 @@ export default function DeviceSwapModal({
         setEmailStatus(String(next?.status || ""));
         setNotice(`${base} ${msg}`.trim());
       },
-      { evento: "alta_mg" }
+      { evento }
     );
   };
 
   const necesitaMg = destino === SWAP_DESTINO.MG;
   // El número interno es opcional: lo que hace propio al equipo es pasarlo al cliente
   // MG BIO, no el código. Sin MG igual habilita el circuito de baja a Desguace.
-  const puedeConfirmar = Boolean(state.canRegister && (elegido || !conEntrega) && !saving);
+  const puedeConfirmar = Boolean(state.canRegister && !saving);
 
   async function confirmar() {
     if (!puedeConfirmar) return;
     try {
       setSaving(true);
       setErr("");
-      // Si la unidad ya tiene ficha en NEXORA se manda su id; si no, la partida y el
-      // artículo, y el backend la ficha. Sin entrega no viaja ningún equipo.
-      let payload;
-      if (!conEntrega) {
-        payload = { sin_entrega: true, destino_viejo: destino };
-      } else if (elegido.device_id) {
-        payload = { device_id: elegido.device_id, destino_viejo: destino };
-      } else {
-        payload = {
-          partida: elegido.partida,
-          article_code: elegido.article_code,
-          destino_viejo: destino,
-        };
-      }
+      const payload = { sin_entrega: true, destino_viejo: destino };
       if (necesitaMg && numeroMg.trim()) payload.numero_interno_mg = numeroMg.trim();
       let resp;
       try {
         resp = await postCambioEquipo(ingresoId, payload);
       } catch (e) {
-        setErr(errorMessage(e, "No se pudo registrar el cambio de equipo."));
+        setErr(errorMessage(e, "No se pudo registrar la parte de pago."));
         return;
       }
-      // A partir de acá el cambio YA está registrado en el backend. Si algo de lo que sigue
+      // A partir de acá la parte de pago ya está registrada en el backend. Si lo que sigue
       // falla no se puede decir "no se pudo registrar": eso mandaba a reintentar un registro
       // hecho, y se perdían los avisos del pase a Desguace y del mail patrimonial.
       try {
         // Si fue a Desguace hay un movimiento de stock real detrás: se reporta su estado,
         // igual que en la baja, para que nadie lo dé por hecho si quedó trabado.
-        const titulo = conEntrega ? "Cambio de equipo registrado." : "Parte de pago registrada.";
+        const titulo =
+          destino === SWAP_DESTINO.PENDIENTE
+            ? "Parte de pago registrada. Falta definir el destino del equipo."
+            : resp?.pase_estanteria
+              ? "Parte de pago registrada. El taller ya había terminado la OS: el equipo pasó a la Estantería de Alquiler y se pidió el pase de su stock a STL."
+              : "Parte de pago registrada.";
         const base = resp?.bejerman_sync_job
           ? `${titulo} ${describeBejermanStockJob(
               resp.bejerman_sync_job,
               resp?.bejerman_sync_label || "Movimiento de stock"
             )}`
           : titulo;
-        anunciarPatrimonial(base, resp?.patrimonial_email);
+        anunciarPatrimonial(base, resp?.patrimonial_email, resp?.patrimonial_evento || "alta_mg");
         // Se pasa el cambio ya registrado para que quien abrió el modal pueda reflejarlo sin
         // esperar a que vuelva el refresco (el modal de salida lo usa para no quedar viejo).
-        await onDone?.({ cambio: resp?.cambio ?? null });
+        await onDone?.({ cambio: resp?.cambio ?? null, estado: resp?.estado });
       } catch {
-        setErr("El cambio quedó registrado, pero no se pudo refrescar la pantalla.");
+        setErr("La parte de pago quedó registrada, pero no se pudo refrescar la pantalla.");
       }
     } finally {
       setSaving(false);
@@ -264,11 +159,7 @@ export default function DeviceSwapModal({
       setErr("");
       await deleteCambioEquipo(ingresoId);
       await onDone?.({ cambio: null });
-      setNotice(
-        "Cambio de equipo deshecho. La resolución quedó sin definir. Si el equipo ya había " +
-          "pasado a propiedad de SEPID, o ya se movió a Ventas o a Desguace en Bejerman, eso " +
-          "se revierte desde Equipos."
-      );
+      setNotice("Registro deshecho. El equipo sigue siendo del cliente y la OS quedó como antes.");
     } catch (e) {
       setErr(errorMessage(e, "No se pudo deshacer el cambio."));
     } finally {
@@ -289,7 +180,9 @@ export default function DeviceSwapModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4">
       <div className="flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded bg-white shadow-lg">
         <div className="border-b px-4 py-3">
-          <div className="text-lg font-semibold">Cambio de equipo / parte de pago</div>
+          <div className="text-lg font-semibold">
+            {state.hasSwap && !state.sinEntrega ? "Cambio de equipo registrado" : "Parte de pago sin entrega"}
+          </div>
           <div className="text-sm text-gray-600">
             {ingresoId ? `OS #${ingresoId}` : "Sin OS"} · {deviceCustomerTitle(row)}
           </div>
@@ -313,18 +206,24 @@ export default function DeviceSwapModal({
                   ? "Esta OS ya tiene una parte de pago registrada."
                   : "Esta OS ya tiene un cambio registrado."}
               </div>
-              <div className="mt-0.5">
-                {state.sinEntrega
-                  ? "No se entrega ningún equipo a cambio."
-                  : `Se entrega: ${state.deliveredLabel}`}
-              </div>
+              {state.sinEntrega || state.deliveredLabel ? (
+                <div className="mt-0.5">
+                  {state.sinEntrega
+                    ? "No se entrega ningún equipo a cambio."
+                    : `Se entrega: ${state.deliveredLabel}`}
+                </div>
+              ) : null}
+              {state.orden ? (
+                <Link className="mt-1 inline-block underline" to={deliveryOrderHref(state.orden.id)}>
+                  Ver orden de cambio {state.orden.numero}
+                </Link>
+              ) : null}
               {state.destinoResumen ? (
                 <div className="text-xs">Equipo recibido: {state.destinoResumen}.</div>
               ) : null}
-              {!state.isLinked && !state.sinEntrega ? (
+              {!state.isLinked && !state.sinEntrega && !state.orden ? (
                 <div className="mt-1 text-xs text-amber-800">
-                  Es un cambio viejo, cargado como texto: no está vinculado a un equipo. Elegí el
-                  equipo abajo para vincularlo.
+                  Es un cambio del circuito anterior, cargado como texto y sin equipo vinculado.
                 </div>
               ) : null}
             </div>
@@ -338,99 +237,23 @@ export default function DeviceSwapModal({
 
           {state.canRegister ? (
             <>
-              {/* Dos operaciones con el mismo movimiento patrimonial: lo que cambia es si
-                  el cliente se lleva algo. Se elige primero porque decide el resto del form. */}
               <div className="mb-3 rounded border p-3 text-sm">
-                <div className="mb-2 text-xs font-semibold uppercase text-gray-500">
-                  Qué se está registrando
+                <div className="font-medium">Tomamos el equipo del cliente como parte de pago.</div>
+                <div className="mt-1 text-xs text-gray-600">
+                  Si el cliente se lleva otro equipo, armá una orden de cambio de equipos: el RT
+                  deja registrado lo que se le vende y este equipo como recibido en parte de pago,
+                  y la OS se cierra sola al emitirlo.
                 </div>
-                <label className="flex items-start gap-2">
-                  <input
-                    type="radio"
-                    className="mt-1"
-                    checked={conEntrega}
-                    onChange={() => setConEntrega(true)}
-                    disabled={saving}
-                  />
-                  <span>
-                    <span className="font-medium">Cambio de equipo</span>
-                    <span className="block text-xs text-gray-600">
-                      El cliente se lleva otro equipo, que se elige del stock.
-                    </span>
-                  </span>
-                </label>
-                <label className="mt-2 flex items-start gap-2">
-                  <input
-                    type="radio"
-                    className="mt-1"
-                    checked={!conEntrega}
-                    onChange={() => setConEntrega(false)}
-                    disabled={saving}
-                  />
-                  <span>
-                    <span className="font-medium">Parte de pago, sin entregar otro equipo</span>
-                    <span className="block text-xs text-gray-600">
-                      Tomamos el equipo del cliente y no sale ninguno a cambio.
-                    </span>
-                  </span>
-                </label>
-              </div>
-
-              {conEntrega ? (
-              <>
-              <div className="mb-2 flex flex-col gap-2 sm:flex-row">
-                <label className="block flex-1">
-                  <div className="mb-1 text-sm text-gray-700">Equipo que se entrega</div>
-                  <input
-                    className="w-full rounded border p-2 text-sm"
-                    value={term}
-                    onChange={(e) => setTerm(e.target.value)}
-                    disabled={saving}
-                    placeholder="Buscar por serie, artículo o modelo"
-                  />
-                </label>
-                {depositos.length ? (
-                  <label className="block sm:w-40">
-                    <div className="mb-1 text-sm text-gray-700">Depósito</div>
-                    <select
-                      className="w-full rounded border p-2 text-sm"
-                      value={deposito}
-                      onChange={(e) => setDeposito(e.target.value)}
-                      disabled={saving}
-                    >
-                      <option value="">{depositos.join(" + ")}</option>
-                      {depositos.map((d) => (
-                        <option key={d} value={d}>
-                          {d}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                {canCreateOrder && !state.hasSwap ? (
+                  <Link
+                    className="mt-2 inline-block rounded border px-3 py-1.5 text-sm hover:bg-gray-50"
+                    to={newSwapOrderHref(ingresoId)}
+                    onClick={() => onClose?.()}
+                  >
+                    Crear orden de cambio con esta OS
+                  </Link>
                 ) : null}
               </div>
-
-              <div className="mb-3 max-h-56 overflow-y-auto rounded border">
-                {buscando && !candidatos.length ? (
-                  <div className="px-3 py-2 text-sm text-gray-500">Consultando stock...</div>
-                ) : candidatos.length ? (
-                  candidatos.map((item) => (
-                    <CandidateRow
-                      key={candidateKey(item)}
-                      item={item}
-                      selected={candidateKey(elegido) === candidateKey(item)}
-                      onPick={setElegido}
-                      disabled={saving}
-                    />
-                  ))
-                ) : (
-                  <div className="px-3 py-2 text-sm text-gray-500">
-                    No hay unidades con stock disponible que coincidan. Se listan sólo artículos de
-                    equipo en los depósitos de venta.
-                  </div>
-                )}
-              </div>
-              </>
-              ) : null}
 
               <label className="mb-2 block">
                 <div className="mb-1 text-sm text-gray-700">
@@ -458,7 +281,7 @@ export default function DeviceSwapModal({
                 </div>
                 {!canSetDestino ? (
                   <div className="mt-1 text-xs text-gray-500">
-                    El destino del equipo recibido lo define jefatura: vos registrás el cambio y
+                    El destino del equipo recibido lo define jefatura: vos registrás la parte de pago y
                     queda como “se decide después”.
                   </div>
                 ) : null}
@@ -483,56 +306,45 @@ export default function DeviceSwapModal({
                 </label>
               ) : null}
 
-              {elegido || !conEntrega ? (
-                <div className="mt-3 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900">
-                  <div className="font-semibold">Revisá antes de confirmar</div>
-                  {conEntrega ? (
-                    <div className="mt-1">
-                      <span className="font-medium">Sale al cliente:</span> {elegido.partida}
-                      {[elegido.marca, elegido.modelo].filter(Boolean).length
-                        ? ` (${[elegido.marca, elegido.modelo].filter(Boolean).join(" ")})`
-                        : ""}
-                    </div>
-                  ) : (
-                    <div className="mt-1">
-                      <span className="font-medium">Sale al cliente:</span> nada. Es una parte de
-                      pago sin entrega de equipo.
-                    </div>
-                  )}
-                  <div>
-                    <span className="font-medium">Queda en SEPID:</span> {recibido}
-                  </div>
-                  {destino === SWAP_DESTINO.DESGUACE ? (
-                    <div className="mt-1 text-xs font-medium text-amber-800">
-                      Pasa a propiedad de SEPID y se mueve al depósito de Desguace (DES) en
-                      Bejerman, igual que una baja.
-                    </div>
-                  ) : null}
-                  {destino === SWAP_DESTINO.VENTA ? (
-                    <div className="mt-1 text-xs font-medium text-amber-800">
-                      Pasa a propiedad de SEPID y se transfiere al depósito de ventas (VAL) en
-                      Bejerman, para poder venderlo.
-                    </div>
-                  ) : null}
-                  {destino === SWAP_DESTINO.MG ? (
-                    <div className="mt-1 text-xs">
-                      Pasa a propiedad de SEPID y queda en el parque propio
-                      {numeroMg.trim() ? ` como ${numeroMg.trim()}` : ""}. No se mueve de depósito.
-                    </div>
-                  ) : null}
-                  {destino === SWAP_DESTINO.PENDIENTE ? (
-                    <div className="mt-1 text-xs font-medium text-amber-800">
-                      Ojo: sin destino el equipo NO pasa a propiedad de SEPID. Sigue figurando
-                      como del cliente y no se mueve el stock hasta que alguien lo defina.
-                    </div>
-                  ) : null}
-                  <div className="mt-1 text-xs">
-                    {conEntrega
-                      ? "El equipo que sale se factura por su propia orden de entrega (remito RT). Esta OS no genera remito ni mueve stock al cliente."
-                      : "Esta OS no genera remito ni mueve stock al cliente: el equipo se queda acá."}
-                  </div>
+              <div className="mt-3 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900">
+                <div className="font-semibold">Revisá antes de confirmar</div>
+                <div className="mt-1">
+                  <span className="font-medium">Sale al cliente:</span> nada. Es una parte de
+                  pago sin entrega de equipo.
                 </div>
-              ) : null}
+                <div>
+                  <span className="font-medium">Queda en SEPID:</span> {recibido}
+                </div>
+                {destino === SWAP_DESTINO.DESGUACE ? (
+                  <div className="mt-1 text-xs font-medium text-amber-800">
+                    Pasa a propiedad de SEPID, la OS queda en baja y el equipo se mueve al depósito
+                    de Desguace (DES) en Bejerman.
+                  </div>
+                ) : null}
+                {destino === SWAP_DESTINO.VENTA ? (
+                  <div className="mt-1 text-xs font-medium text-amber-800">
+                    Pasa a propiedad de SEPID, la OS se cierra y el equipo se transfiere al depósito
+                    de ventas (VAL) en Bejerman, para poder venderlo.
+                  </div>
+                ) : null}
+                {destino === SWAP_DESTINO.MG ? (
+                  <div className="mt-1 text-xs">
+                    Pasa a propiedad de SEPID para el parque propio
+                    {numeroMg.trim() ? ` como ${numeroMg.trim()}` : ""}. Si el taller ya terminó la
+                    OS, el equipo pasa en el momento a la estantería de alquiler (STL); si no, sigue
+                    en el taller como reparación interna y pasa cuando se la termine.
+                  </div>
+                ) : null}
+                {destino === SWAP_DESTINO.PENDIENTE ? (
+                  <div className="mt-1 text-xs font-medium text-amber-800">
+                    Ojo: sin destino el equipo NO pasa a propiedad de SEPID, no se mueve el stock y
+                    la OS no se puede liberar ni entregar hasta que alguien lo defina.
+                  </div>
+                ) : null}
+                <div className="mt-1 text-xs">
+                  Esta OS no genera remito ni mueve stock al cliente: el equipo se queda acá.
+                </div>
+              </div>
             </>
           ) : null}
 
@@ -564,16 +376,16 @@ export default function DeviceSwapModal({
             onClick={onClose}
             disabled={saving}
           >
-            {notice ? "Cerrar" : "Cancelar"}
+            {notice || !state.canRegister ? "Cerrar" : "Cancelar"}
           </button>
-          {!notice ? (
+          {!notice && state.canRegister ? (
             <button
               type="button"
               className="rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700 disabled:opacity-50"
               onClick={confirmar}
               disabled={!puedeConfirmar}
             >
-              {saving ? "Guardando..." : conEntrega ? "Registrar cambio" : "Registrar parte de pago"}
+              {saving ? "Guardando..." : "Registrar parte de pago"}
             </button>
           ) : null}
         </div>

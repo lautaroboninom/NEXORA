@@ -4,7 +4,23 @@ CREATE TABLE IF NOT EXISTS technical_work_catalog (
   activo BOOLEAN NOT NULL DEFAULT TRUE
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_technical_work_name ON technical_work_catalog (LOWER(BTRIM(nombre)));
-ALTER TABLE technical_work_catalog ADD COLUMN IF NOT EXISTS precio_final NUMERIC(12,2) NULL CHECK (precio_final >= 0);
+-- Precio de cada trabajo para cobrar por trabajos realizados; los repuestos se cobran aparte.
+-- Reemplaza al precio final que cubría toda la reparación y conserva los importes cargados.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+             AND table_name='technical_work_catalog' AND column_name='precio_final') THEN
+    ALTER TABLE technical_work_catalog RENAME COLUMN precio_final TO precio;
+  END IF;
+END $$;
+ALTER TABLE technical_work_catalog ADD COLUMN IF NOT EXISTS precio NUMERIC(12,2) NULL;
+-- Un precio en cero no es un precio: el trabajo queda sin precio y se completa en el presupuesto.
+UPDATE technical_work_catalog SET precio=NULL WHERE precio=0;
+ALTER TABLE technical_work_catalog DROP CONSTRAINT IF EXISTS technical_work_catalog_precio_final_check;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='ck_technical_work_price') THEN
+    ALTER TABLE technical_work_catalog ADD CONSTRAINT ck_technical_work_price CHECK (precio IS NULL OR precio > 0);
+  END IF;
+END $$;
 -- Equipos donde se usó cada trabajo, una línea «Marca | Modelo» por equipo, como los repuestos.
 ALTER TABLE technical_work_catalog ADD COLUMN IF NOT EXISTS equipos TEXT NOT NULL DEFAULT '';
 INSERT INTO technical_work_catalog(nombre) VALUES
@@ -80,8 +96,9 @@ CREATE TABLE IF NOT EXISTS technical_quote_documents (
 );
 ALTER TABLE quotes ADD COLUMN IF NOT EXISTS stock_applied BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE quote_items ADD COLUMN IF NOT EXISTS technical_item_id INTEGER NULL;
-ALTER TABLE quote_items ADD COLUMN IF NOT EXISTS technical_final_price BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE quote_items ADD COLUMN IF NOT EXISTS precio_u_fuera_precio_final NUMERIC(12,2) NULL CHECK (precio_u_fuera_precio_final >= 0);
+-- Las columnas del precio final que cubría toda la reparación (technical_final_price y
+-- precio_u_fuera_precio_final) las retira apply_technical_interventions_schema después de
+-- convertir los borradores que las usaban.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_quote_technical_item ON quote_items(quote_id,technical_item_id)
   WHERE technical_item_id IS NOT NULL;
 
@@ -157,16 +174,16 @@ DO $$ BEGIN
   CROSS JOIN LATERAL UNNEST(rates.aliases) AS item(nombre)
   ON CONFLICT DO NOTHING;
 
-  -- Precios completos confirmados, sin el aumento de la tabla de horas.
+  -- Precios de trabajos confirmados, sin el aumento de la tabla de horas.
   -- Una configuración monetaria existente tiene prioridad sobre este valor inicial.
-  INSERT INTO technical_work_catalog(nombre,precio_final) VALUES
+  INSERT INTO technical_work_catalog(nombre,precio) VALUES
     ('Polywatch: cambio de cánula nasal',35000.00),
     ('Polywatch: cambio de pila',30000.00),
     ('Polywatch: cambio de pila y actualización de software',40000.00),
     ('Reparación de compresores en general',140000.00)
   ON CONFLICT (LOWER(BTRIM(nombre))) DO UPDATE
-    SET precio_final=EXCLUDED.precio_final
-    WHERE technical_work_catalog.precio_final IS NULL;
+    SET precio=EXCLUDED.precio
+    WHERE technical_work_catalog.precio IS NULL;
 
   INSERT INTO technical_data_seeds(nombre) VALUES ('technical_pricing_20261016_v1');
 END $$;

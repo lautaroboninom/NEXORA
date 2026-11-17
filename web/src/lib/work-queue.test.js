@@ -8,7 +8,7 @@ import {
 } from "./work-queue.js";
 import { workQueueFilterOptions } from "./work-queue-filter-options.js";
 
-test("distingue las tres categorías de propiedad", () => {
+test("unifica los equipos del cliente y los MG vendidos bajo la misma propiedad", () => {
   assert.equal(
     workQueueProperty({ es_propietario_mg: true, tiene_codigo_mg: true, numero_interno: "MG 0001" }),
     "MG BIO",
@@ -19,8 +19,17 @@ test("distingue las tres categorías de propiedad", () => {
   );
   assert.equal(
     workQueueProperty({ tiene_codigo_mg: true, mg_inactivo_venta: true, numero_interno: "MG 0002" }),
-    "Cliente (MG histórico)",
+    "Cliente",
   );
+  const cliente = { numero_serie: "SERIE-1" };
+  const vendido = { tiene_codigo_mg: true, mg_inactivo_venta: true, numero_interno: "MG 0002" };
+  assert.equal(matchesWorkQueueFilters(cliente, { propiedad: "Cliente" }), true);
+  assert.equal(matchesWorkQueueFilters(vendido, { propiedad: "Cliente" }), true);
+  assert.equal(matchesWorkQueueFilters(vendido, { propiedad: "MG BIO" }), false);
+  assert.deepEqual(workQueueFilterOptions([cliente, vendido]).propiedad, [
+    { value: "MG BIO", label: "MG BIO" },
+    { value: "Cliente", label: "Cliente" },
+  ]);
 });
 
 test("intersecta filtros y reconoce técnico y presupuesto vacíos", () => {

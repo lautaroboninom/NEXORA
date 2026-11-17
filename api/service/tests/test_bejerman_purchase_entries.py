@@ -144,7 +144,7 @@ class FakePurchaseClient:
     def obtener_depositos(self):
         return {
             "DatosJSON": json.dumps(
-                [{"Deposito_Codigo": "VAL", "Deposito_Habilitado": True}]
+                [{"Deposito_Codigo": code, "Deposito_Habilitado": True} for code in ("VAL", "SAR")]
             )
         }
 
@@ -1853,7 +1853,7 @@ class BejermanPurchaseServiceTests(TestCase):
 
     def test_provider_article_and_deposit_contract_fail_closed(self):
         with self.assertRaises(BejermanPurchaseError) as deposit:
-            create_purchase_entry({"depositCode": "SAR"}, None)
+            create_purchase_entry({"depositCode": "DES"}, None)
         self.assertEqual(deposit.exception.code, "PURCHASE_DEPOSIT_NOT_ALLOWED")
 
         entry, line = self._draft_with_line()
@@ -1870,6 +1870,64 @@ class BejermanPurchaseServiceTests(TestCase):
         )
         self.assertFalse(result["ok"])
         self.assertEqual(result["errors"][0]["code"], "PURCHASE_ARTICLE_DISABLED")
+
+    def test_inline_purchase_retries_keep_one_draft_and_reject_changed_request(self):
+        payload = {
+            "clientRequestId": "sar-inline-retry", "depositCode": "SAR",
+            "supplierCode": "1", "comprobantePtoVenta": "00001", "comprobanteNumero": "1234",
+            "lines": [{"articleCode": "INS-010", "quantity": 2, "unitValue": 10}],
+        }
+        first = create_purchase_entry(payload, None)
+        repeated = create_purchase_entry(dict(payload), None)
+        self.assertEqual(first["id"], repeated["id"])
+        self.assertEqual(len(repeated["lines"]), 1)
+        self.assertEqual(repeated["lines"][0]["scans"][0]["conversionFactor"], 2)
+        with self.assertRaises(BejermanPurchaseError) as changed:
+            create_purchase_entry({**payload, "notes": "Otro ingreso"}, None)
+        self.assertEqual(changed.exception.code, "PURCHASE_REQUEST_CHANGED")
+        updated = update_purchase_entry(first["id"], {
+            "depositCode": "VAL", "lines": [{"articleCode": "INS-010", "quantity": 3, "unitValue": 11}],
+        }, None)
+        self.assertEqual(updated["id"], first["id"])
+        self.assertEqual(updated["lines"][0]["depositCode"], "VAL")
+        self.assertEqual(updated["totalQuantity"], 3)
+        self.assertEqual(updated["totalValue"], 33)
+
+    @override_settings(BEJERMAN_PURCHASE_CURRENCY="1", BEJERMAN_PURCHASE_EXCHANGE_TYPE="UNI", BEJERMAN_PURCHASE_EXCHANGE_RATE="1")
+    def test_sar_preflight_claim_payload_and_readback_use_sar(self):
+        entry = create_purchase_entry({
+            "depositCode": "SAR", "supplierCode": "1", "supplierCodeRaw": "     1",
+            "comprobantePtoVenta": "00001", "comprobanteNumero": "1234", "issueDate": "2026-06-12",
+            "lines": [{"articleCode": "INS-010", "quantity": 2, "unitValue": 10}],
+        }, None)
+        client = FakePurchaseClient(remote_total=24.2, stock_records=[
+            {"Art_Codigo": "INS-010", "Art_CodDeposito": "SAR", "Art_RealUM1": 1},
+            {"Art_Codigo": "INS-010", "Art_CodDeposito": "VAL", "Art_RealUM1": 100},
+        ])
+        preflight = validate_purchase_entry(entry["id"], check_remote=True, client=client)
+        self.assertTrue(preflight["ok"], preflight["errors"])
+        emitted = emit_purchase_entry(entry["id"], None, {
+            "confirmed": True, "preflightFingerprint": preflight["preflightFingerprint"],
+        }, client=client)
+        self.assertEqual(emitted["status"], "verifying")
+        baseline = emitted["requestPayload"]["VerificationBaseline"]
+        self.assertEqual(baseline["depositCode"], "SAR")
+        self.assertEqual(baseline["articles"][0]["baselineRealQuantity"], 1)
+        payload = client.ingresar_calls[0][0][0]
+        self.assertEqual(payload["Comprobante_Items"][0]["Item_Deposito"], "SAR")
+        client.remote_items = payload["Comprobante_Items"]
+        client.stock_records[0]["Art_RealUM1"] = 3
+        result = verify_purchase_entry(entry["id"], None, client=client)
+        self.assertTrue(result["postconditions"]["confirmed"])
+        self.assertEqual(result["entry"]["status"], "generated")
+        self.assertTrue(all(deposit == "SAR" for deposit in client.stock_calls))
+
+    def test_purchase_rejects_mixed_line_deposits(self):
+        with self.assertRaises(BejermanPurchaseError) as mixed:
+            create_purchase_entry({"depositCode": "SAR", "lines": [
+                {"articleCode": "INS-010", "depositCode": "VAL", "quantity": 1, "unitValue": 10},
+            ]}, None)
+        self.assertEqual(mixed.exception.code, "PURCHASE_MIXED_DEPOSITS")
 
     @override_settings(BEJERMAN_PURCHASE_MAX_BULK_SCANS=9999)
     def test_bulk_load_accepts_5000_codes_and_rejects_5001(self):

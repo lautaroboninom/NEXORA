@@ -11,6 +11,7 @@ TABLES = [
     "delivery_order_remito_item_allocations",
     "delivery_order_events",
     "bejerman_integration_attempts",
+    "delivery_order_received_devices",
 ]
 
 REQUIRED_COLUMNS = {
@@ -88,6 +89,27 @@ REQUIRED_COLUMNS = {
         "updated_at",
     },
     "delivery_order_events": {"id", "order_id", "event_type", "metadata"},
+    "delivery_order_received_devices": {
+        "id",
+        "order_id",
+        "ingreso_id",
+        "device_id",
+        "equipment_label",
+        "equipment_serial",
+        "equipment_internal_number",
+        "destino",
+        "numero_interno_mg",
+        "destino_definido_por",
+        "destino_definido_at",
+        "sort_order",
+        "applied_at",
+        "applied_remito_number",
+        "apply_error",
+        "apply_attempts",
+        "discarded_at",
+        "created_at",
+        "updated_at",
+    },
     "bejerman_integration_attempts": {
         "id",
         "group_id",
@@ -211,7 +233,7 @@ class Command(BaseCommand):
                       invoiced_at                     TIMESTAMPTZ NULL,
                       cancelled_at                    TIMESTAMPTZ NULL,
                       remito_general_legend           TEXT NULL,
-                      CONSTRAINT chk_delivery_orders_type CHECK (delivery_type IN ('sale','service_release','rental','demo')),
+                      CONSTRAINT chk_delivery_orders_type CHECK (delivery_type IN ('sale','service_release','rental','demo','swap')),
                       CONSTRAINT chk_delivery_orders_company_key CHECK (company_key IS NULL OR company_key IN ('SEPID','MGBIO')),
                       CONSTRAINT chk_delivery_orders_price_currency CHECK (price_currency IN ('ARS','USD')),
                       CONSTRAINT chk_delivery_orders_status CHECK (status IN ('pendiente_stock','pendiente_armado','armado_pendiente_entrega','entregado_pendiente_facturacion','entregado_no_facturable','facturado','cancelado')),
@@ -293,11 +315,12 @@ class Command(BaseCommand):
                     DROP CONSTRAINT IF EXISTS chk_delivery_orders_type
                     """
                 )
+                # 'swap' es el cambio de equipos: una venta con equipos en parte de pago.
                 cur.execute(
                     """
                     ALTER TABLE delivery_orders
                     ADD CONSTRAINT chk_delivery_orders_type
-                    CHECK (delivery_type IN ('sale','service_release','rental','demo'))
+                    CHECK (delivery_type IN ('sale','service_release','rental','demo','swap'))
                     """
                 )
                 cur.execute(
@@ -865,6 +888,41 @@ class Command(BaseCommand):
                     """
                 )
 
+                # Equipos que el cliente deja en parte de pago en una orden de cambio. La fila
+                # reserva la OS mientras la orden está abierta y registra cuándo se aplicó la
+                # toma al confirmarse el RT. Ver la nota en sql/schema.sql.
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS delivery_order_received_devices (
+                      id                         TEXT PRIMARY KEY,
+                      order_id                   TEXT NOT NULL REFERENCES delivery_orders(id) ON DELETE CASCADE,
+                      ingreso_id                 INTEGER NOT NULL REFERENCES ingresos(id) ON DELETE RESTRICT,
+                      device_id                  INTEGER NOT NULL REFERENCES devices(id) ON DELETE RESTRICT,
+                      equipment_label            TEXT NOT NULL DEFAULT '',
+                      equipment_serial           TEXT NOT NULL DEFAULT '',
+                      equipment_internal_number  TEXT NULL,
+                      destino                    TEXT NULL,
+                      numero_interno_mg          TEXT NULL,
+                      destino_definido_por       INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+                      destino_definido_at        TIMESTAMPTZ NULL,
+                      sort_order                 INTEGER NOT NULL DEFAULT 0,
+                      applied_at                 TIMESTAMPTZ NULL,
+                      applied_remito_number      TEXT NULL,
+                      apply_error                TEXT NULL,
+                      apply_attempts             INTEGER NOT NULL DEFAULT 0,
+                      discarded_at               TIMESTAMPTZ NULL,
+                      created_at                 TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                      updated_at                 TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                      CONSTRAINT chk_delivery_order_received_devices_destino
+                        CHECK (destino IS NULL OR destino IN ('mg','venta','desguace')),
+                      CONSTRAINT chk_delivery_order_received_devices_applied_destino
+                        CHECK (applied_at IS NULL OR destino IS NOT NULL),
+                      CONSTRAINT chk_delivery_order_received_devices_attempts
+                        CHECK (apply_attempts >= 0)
+                    )
+                    """
+                )
+
                 cur.execute(
                     """
                     DO $$ BEGIN
@@ -916,6 +974,8 @@ class Command(BaseCommand):
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_order_remito_allocations_partida ON delivery_order_remito_item_allocations(link_id, order_item_id, order_item_partida_id) WHERE order_item_partida_id IS NOT NULL",
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_order_remito_allocations_item_without_partida ON delivery_order_remito_item_allocations(link_id, order_item_id) WHERE order_item_partida_id IS NULL",
                     "CREATE INDEX IF NOT EXISTS ix_delivery_order_events_order ON delivery_order_events(order_id, created_at)",
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_order_received_devices_active_ingreso ON delivery_order_received_devices(ingreso_id) WHERE discarded_at IS NULL",
+                    "CREATE INDEX IF NOT EXISTS ix_delivery_order_received_devices_order ON delivery_order_received_devices(order_id, sort_order)",
                     "CREATE INDEX IF NOT EXISTS ix_bejerman_remito_groups_status ON bejerman_remito_groups(status, created_at DESC)",
                     "CREATE INDEX IF NOT EXISTS ix_bejerman_remito_groups_company_key ON bejerman_remito_groups(company_key, created_at DESC)",
                     "CREATE INDEX IF NOT EXISTS ix_bejerman_remito_groups_customer ON bejerman_remito_groups(customer_code, created_at DESC)",
@@ -953,6 +1013,11 @@ class Command(BaseCommand):
                       IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='trg_delivery_order_remito_allocations_set_updated_at') THEN
                         CREATE TRIGGER trg_delivery_order_remito_allocations_set_updated_at
                         BEFORE UPDATE ON delivery_order_remito_item_allocations
+                        FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+                      END IF;
+                      IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='trg_delivery_order_received_devices_set_updated_at') THEN
+                        CREATE TRIGGER trg_delivery_order_received_devices_set_updated_at
+                        BEFORE UPDATE ON delivery_order_received_devices
                         FOR EACH ROW EXECUTE FUNCTION set_updated_at();
                       END IF;
                     END $$;
@@ -1016,6 +1081,40 @@ class Command(BaseCommand):
                 if missing_statuses:
                     raise RuntimeError(
                         "El constraint chk_bejerman_remito_groups_status no contempla: " + ", ".join(missing_statuses)
+                    )
+
+                cur.execute(
+                    """
+                    SELECT pg_get_constraintdef(oid)
+                      FROM pg_constraint
+                     WHERE conrelid = 'delivery_orders'::regclass
+                       AND conname = 'chk_delivery_orders_type'
+                    """
+                )
+                type_constraint = str((cur.fetchone() or [""])[0] or "").lower()
+                missing_types = sorted(
+                    delivery_type
+                    for delivery_type in ("sale", "service_release", "rental", "demo", "swap")
+                    if f"'{delivery_type}'" not in type_constraint
+                )
+                if missing_types:
+                    raise RuntimeError(
+                        "El constraint chk_delivery_orders_type no contempla: " + ", ".join(missing_types)
+                    )
+
+                cur.execute(
+                    """
+                    SELECT 1
+                      FROM pg_class idx
+                      JOIN pg_namespace ns ON ns.oid = idx.relnamespace
+                     WHERE idx.relkind = 'i'
+                       AND idx.relname = 'uq_delivery_order_received_devices_active_ingreso'
+                       AND ns.nspname = ANY(current_schemas(true))
+                    """
+                )
+                if not cur.fetchone():
+                    raise RuntimeError(
+                        "No se aplicó el índice uq_delivery_order_received_devices_active_ingreso"
                     )
 
                 required_remito_constraints = {

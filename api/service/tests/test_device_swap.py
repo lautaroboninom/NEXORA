@@ -1,941 +1,473 @@
-"""Cambio de equipo (permuta / parte de pago).
+"""Parte de pago vigente y compatibilidad con registros históricos.
 
-El caso que protegen estos tests: el cliente trae su equipo, se le entrega otro y el
-suyo queda para SEPID. Bajo esa OS no sale nada para el cliente, así que NO se mueve el
-stock a STC ni se emite el remito RSS. Antes se hacían las dos cosas, y encima con la
-serie del equipo equivocado (el que se quedaba en el taller).
-
-La segunda modalidad —`sin_entrega`— es la parte de pago sin permuta: tomamos el equipo
-del cliente y no le entregamos ninguno. Mismo movimiento patrimonial y mismo corte de
-stock, sin equipo de salida y por lo tanto sin serie que verificar al entregar.
+Las nuevas entregas de reemplazo usan órdenes de cambio. Los registros anteriores se
+preparan como fixtures explícitos; nunca mediante un POST que hoy se rechaza.
 """
-
 from unittest import skipUnless
 from unittest.mock import patch
+from uuid import uuid4
 
-from django.core.management import call_command
 from django.db import connection
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APIClient
 
 from service.auth import issue_token
 from service.models import User
 from service.permission_catalog import get_role_defaults
+from service.tests.schema_helpers import apply_application_schema
 
 
-class DeviceSwapPermissionDefaultsTest(TestCase):
-    """La matriz de roles, sin tocar la base."""
+class DeviceSwapPermissionDefaultsTest(SimpleTestCase):
+    def test_recepcion_registra_sin_poder_cerrar_la_reparacion(self):
+        defaults = get_role_defaults('recepcion')
+        self.assertTrue(defaults['action.ingreso.device_swap'])
+        self.assertFalse(defaults['action.ingreso.repair_transitions'])
+        self.assertFalse(defaults['action.ingreso.edit_diagnosis'])
 
-    def test_recepcion_registra_el_cambio_sin_poder_cerrar_la_reparacion(self):
-        recepcion = get_role_defaults("recepcion")
-        self.assertTrue(recepcion["action.ingreso.device_swap"])
-        # El punto del permiso propio: recepción NO recibe la pestaña de diagnóstico.
-        self.assertFalse(recepcion["action.ingreso.repair_transitions"])
-        self.assertFalse(recepcion["action.ingreso.edit_diagnosis"])
-
-    def test_administracion_y_jefatura_tambien_lo_tienen(self):
-        for rol in ("admin", "jefe", "jefe_veedor", "supervisor"):
-            with self.subTest(rol=rol):
-                self.assertTrue(get_role_defaults(rol)["action.ingreso.device_swap"])
-
-    def test_los_roles_que_no_atienden_el_mostrador_no_lo_tienen(self):
-        for rol in ("tecnico", "cobranzas", "logistica"):
-            with self.subTest(rol=rol):
-                self.assertFalse(get_role_defaults(rol)["action.ingreso.device_swap"])
+    def test_solo_los_roles_del_mostrador_tienen_el_permiso(self):
+        for role in ('admin', 'jefe', 'jefe_veedor', 'supervisor', 'tecnico', 'cobranzas', 'logistica'):
+            with self.subTest(role=role):
+                self.assertEqual(get_role_defaults(role)['action.ingreso.device_swap'],
+                                 role in ('admin', 'jefe', 'jefe_veedor', 'supervisor'))
 
 
-class DeviceSwapSetupMixin:
-    """Esquema y datos compartidos por los dos casos de prueba."""
-
+@skipUnless(connection.vendor == 'postgresql', 'Requiere PostgreSQL')
+@override_settings(PERMISSIONS_V2_ENABLED=True)
+class DeviceSwapApiTest(TestCase):
     @classmethod
     def setUpClass(cls):
-        # Las tablas base las siembra `test_bejerman_sync` (los modelos son managed=False y
-        # Django no crea nada). Acá sólo se agregan las columnas propias del cambio, igual
-        # que hacen los demás módulos. Ver la receta de tests del proyecto.
-        #
-        # El outbox de notificaciones no lo crea ningún fixture y cerrar la OS dispara los
-        # avisos: sin esta tabla, 11 tests revientan con un error de esquema que parece del
-        # código. (`equipos_derivados` sigue faltando, pero su comando sólo crea el índice:
-        # la tabla vive en `sql/schema.sql` y arrastra `proveedores_externos` y el enum.)
-        call_command("apply_notifications_schema", verbosity=0)
-        with connection.cursor() as cur:
-            cur.execute(
-                "ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS device_cambio_id "
-                "INTEGER NULL REFERENCES devices(id) ON DELETE SET NULL"
-            )
-            cur.execute("ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cambio_destino_viejo TEXT NULL")
-            cur.execute("ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cambio_fecha TIMESTAMPTZ NULL")
-            cur.execute(
-                "ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cambio_registrado_por "
-                "INTEGER NULL REFERENCES users(id) ON DELETE SET NULL"
-            )
-            cur.execute("ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS serial_cambio TEXT")
-            cur.execute(
-                "ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cambio_sin_entrega "
-                "BOOLEAN NOT NULL DEFAULT FALSE"
-            )
-            # Quién era el dueño antes de que el equipo pasara a MG BIO.
-            cur.execute(
-                "ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS cliente_original_id "
-                "INTEGER NULL REFERENCES customers(id) ON DELETE SET NULL"
-            )
-            cur.execute("ALTER TABLE ingresos ADD COLUMN IF NOT EXISTS resolucion TEXT")
-            cur.execute("ALTER TABLE devices ADD COLUMN IF NOT EXISTS tipo_equipo TEXT")
-            cur.execute("ALTER TABLE devices ADD COLUMN IF NOT EXISTS alquilado BOOLEAN NOT NULL DEFAULT FALSE")
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS bejerman_article_mappings (
-                    id BIGSERIAL PRIMARY KEY,
-                    model_id INTEGER NOT NULL,
-                    variante TEXT NOT NULL DEFAULT '',
-                    article_code TEXT NOT NULL
-                )
-                """
-            )
+        # Los modelos operativos son unmanaged. El helper exige una base test_.
+        apply_application_schema()
         super().setUpClass()
 
     @classmethod
     def setUpTestData(cls):
-        User.objects.all().delete()
-        cls.recepcion = User.objects.create(
-            nombre="Recepcion Mostrador",
-            email="recepcion-swap@example.com",
-            hash_pw="",
-            rol="recepcion",
-            activo=True,
-        )
-        cls.tecnico = User.objects.create(
-            nombre="Tecnico Taller",
-            email="tecnico-swap@example.com",
-            hash_pw="",
-            rol="tecnico",
-            activo=True,
-        )
-        # Entregar exige `action.ingreso.edit_delivery`, que recepción NO tiene: los
-        # tests de entrega usan administración. (Que recepción no pueda marcar entregado
-        # es un hueco previo a este trabajo, ajeno al cambio de equipo.)
-        cls.admin = User.objects.create(
-            nombre="Admin Entrega",
-            email="admin-swap@example.com",
-            hash_pw="",
-            rol="admin",
-            activo=True,
-        )
-        cls.tokens = {
-            "recepcion": issue_token(cls.recepcion),
-            "tecnico": issue_token(cls.tecnico),
-            "admin": issue_token(cls.admin),
-        }
+        suffix = uuid4().hex
+        cls.tokens = {}
+        for role in ('recepcion', 'tecnico', 'jefe'):
+            user = User.objects.create(nombre=role, email=f'{role}-{suffix}@example.com',
+                                       hash_pw='', rol=role, activo=True)
+            cls.tokens[role] = issue_token(user)
+        with connection.cursor() as cur:
+            cur.execute('INSERT INTO customers (razon_social) VALUES (%s) RETURNING id',
+                        [f'Cliente de pruebas {suffix}'])
+            cls.customer_id = cur.fetchone()[0]
+            cur.execute('SELECT id FROM customers WHERE LOWER(razon_social) LIKE %s ORDER BY id LIMIT 1',
+                        ['%mg%bio%'])
+            mg = cur.fetchone()
+            if mg:
+                cls.mg_owner_id = mg[0]
+            else:
+                cur.execute("INSERT INTO customers (razon_social) VALUES ('MG BIO SRL') RETURNING id")
+                cls.mg_owner_id = cur.fetchone()[0]
+            cur.execute("""INSERT INTO devices (customer_id, numero_serie, tipo_equipo)
+                           VALUES (%s, %s, 'CPAP') RETURNING id""", [cls.customer_id, f'VIEJO-{suffix}'])
+            cls.device_viejo = cur.fetchone()[0]
+            cur.execute("""INSERT INTO devices (customer_id, numero_serie, numero_interno, tipo_equipo)
+                           VALUES (%s, %s, 'MG 0500', 'CPAP') RETURNING id""",
+                        [cls.mg_owner_id, f'NUEVO-{suffix}'])
+            cls.device_nuevo = cur.fetchone()[0]
+            cls.serial_nuevo = f'NUEVO-{suffix}'
+            cur.execute("""INSERT INTO ingresos (device_id, estado, motivo, presupuesto_estado)
+                           VALUES (%s, 'reparado', 'reparación', 'no_aplica') RETURNING id""", [cls.device_viejo])
+            cls.ingreso_id = cur.fetchone()[0]
 
     def setUp(self):
-        super().setUp()
         self.client = APIClient()
+        self.url = f'/api/ingresos/{self.ingreso_id}/cambio-equipo/'
+        self._auth('jefe')
+        for target in ('service.views.ingresos_views._notify_estado_patrimonial',
+                       'service.bejerman_sync.enqueue_stock_venta_for_ingreso',
+                       'service.bejerman_sync.enqueue_stock_baja_for_ingreso'):
+            patcher = patch(target, return_value={'status': 'pending'})
+            self.addCleanup(patcher.stop)
+            mocked = patcher.start()
+            if 'venta' in target:
+                self.mock_venta = mocked
+            elif 'baja' in target:
+                self.mock_baja = mocked
+
+    def _auth(self, role):
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {self.tokens[role]}')
+
+    def _row(self):
         with connection.cursor() as cur:
-            cur.execute("DELETE FROM ingreso_events")
-            cur.execute("DELETE FROM ingresos")
-            cur.execute("DELETE FROM devices")
-            cur.execute("DELETE FROM customers")
+            cur.execute('''SELECT i.estado::text, i.resolucion, i.serial_cambio, i.device_cambio_id,
+                                  i.cambio_destino_viejo, i.cambio_sin_entrega, i.cliente_original_id,
+                                  d.customer_id, d.numero_interno
+                             FROM ingresos i JOIN devices d ON d.id=i.device_id WHERE i.id=%s''',
+                        [self.ingreso_id])
+            return dict(zip([col[0] for col in cur.description], cur.fetchone()))
 
-            cur.execute("INSERT INTO customers (razon_social) VALUES ('Cliente Final') RETURNING id")
-            self.customer_id = cur.fetchone()[0]
+    def _post(self, *, status=200, **body):
+        response = self.client.post(self.url, {'sin_entrega': True, **body}, format='json')
+        self.assertEqual(response.status_code, status, response.data)
+        return response
 
-            # `_mg_owner_customer_id()` lo busca por razón social con LIKE '%mg%bio%'.
-            cur.execute("INSERT INTO customers (razon_social) VALUES ('MG BIO SRL') RETURNING id")
-            self.mg_owner_id = cur.fetchone()[0]
-
-            # El equipo que trae el cliente.
-            cur.execute(
-                """
-                INSERT INTO devices (customer_id, numero_serie, tipo_equipo)
-                VALUES (%s, 'VIEJO-001', 'CPAP') RETURNING id
-                """,
-                [self.customer_id],
-            )
-            self.device_viejo = cur.fetchone()[0]
-
-            # El que se le entrega: nuestro, libre, sin ingreso abierto.
-            cur.execute(
-                """
-                INSERT INTO devices (customer_id, numero_serie, numero_interno, tipo_equipo)
-                VALUES (%s, 'NUEVO-002', 'MG 0500', 'CPAP') RETURNING id
-                """,
-                [self.customer_id],
-            )
-            self.device_nuevo = cur.fetchone()[0]
-
-            cur.execute(
-                """
-                INSERT INTO ingresos (device_id, estado, motivo, resolucion)
-                VALUES (%s, 'reparado', 'reparación', NULL) RETURNING id
-                """,
-                [self.device_viejo],
-            )
-            self.ingreso_id = cur.fetchone()[0]
-
-            # Artículo 110001 mapeado a un modelo: es el camino feliz del fichado.
-            cur.execute("DELETE FROM bejerman_article_mappings")
-            cur.execute("INSERT INTO marcas (nombre) VALUES ('Longfian') RETURNING id")
-            marca_id = cur.fetchone()[0]
-            cur.execute(
-                "INSERT INTO models (marca_id, nombre, tipo_equipo) VALUES (%s,'JAY-5','CPAP') RETURNING id",
-                [marca_id],
-            )
-            self.model_id = cur.fetchone()[0]
-            cur.execute(
-                "INSERT INTO bejerman_article_mappings (model_id, article_code) VALUES (%s,'110001')",
-                [self.model_id],
-            )
-
-    def _auth(self, rol):
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {self.tokens[rol]}")
-
-    def _ingreso(self):
+    def _legacy(self, *, destino='pendiente', sin_entrega=False, resolucion='cambio'):
         with connection.cursor() as cur:
-            cur.execute(
-                """
-                SELECT resolucion, serial_cambio, device_cambio_id, cambio_destino_viejo,
-                       cambio_sin_entrega
-                  FROM ingresos WHERE id=%s
-                """,
-                [self.ingreso_id],
-            )
-            cols = [c[0] for c in cur.description]
-            return dict(zip(cols, cur.fetchone()))
+            cur.execute('''UPDATE ingresos SET resolucion=%s, device_cambio_id=%s, serial_cambio=%s,
+                            cambio_destino_viejo=%s, cambio_sin_entrega=%s, cambio_fecha=now() WHERE id=%s''',
+                        [resolucion, None if sin_entrega else self.device_nuevo,
+                         None if sin_entrega else f'{self.serial_nuevo} | MG 0500',
+                         destino, sin_entrega, self.ingreso_id])
 
-
-@skipUnless(connection.vendor == "postgresql", "Requiere PostgreSQL")
-class DeviceSwapApiTest(DeviceSwapSetupMixin, TestCase):
-    # ---- permisos ----
-
-    def test_recepcion_puede_registrar_el_cambio(self):
-        self._auth("recepcion")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "pendiente"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-
-    def test_el_tecnico_no_puede_registrar_el_cambio(self):
-        self._auth("tecnico")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 403, resp.data)
-
-    def test_recepcion_no_decide_el_destino_del_equipo_recibido(self):
-        # 'mg' y 'desguace' pasan el equipo al patrimonio de MG BIO (y desguace mueve stock
-        # real): la misma conversión, por su endpoint propio, exige `baja_alta` o
-        # `devices_preventivos.manage`, que recepción no tiene. Sin este corte el cambio de
-        # equipo era la puerta de atrás. Recepción registra y jefatura define el destino.
-        for destino in ("mg", "desguace"):
-            with self.subTest(destino=destino):
-                self._auth("recepcion")
-                resp = self.client.post(
-                    f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                    {"device_id": self.device_nuevo, "destino_viejo": destino},
-                    format="json",
-                )
-                self.assertEqual(resp.status_code, 403, resp.data)
-                # Y no dejó nada a medio registrar.
-                self.assertIsNone(self._ingreso()["resolucion"])
-
-    def test_con_el_permiso_patrimonial_el_destino_firme_se_registra(self):
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "mg"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        self.assertEqual(self._ingreso()["cambio_destino_viejo"], "mg")
-
-    # ---- efectos ----
-
-    def test_el_cambio_vincula_el_equipo_entregado_y_deja_la_resolucion(self):
-        self._auth("admin")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "desguace"},
-            format="json",
-        )
-        row = self._ingreso()
-        self.assertEqual(row["resolucion"], "cambio")
-        self.assertEqual(row["device_cambio_id"], self.device_nuevo)
-        self.assertEqual(row["cambio_destino_viejo"], "desguace")
-        # El snapshot de texto se mantiene sincronizado para el PDF y la verificación.
-        self.assertIn("NUEVO-002", row["serial_cambio"])
-        self.assertIn("MG 0500", row["serial_cambio"])
-
-    def test_deja_traza_en_los_eventos_del_ingreso(self):
-        self._auth("recepcion")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo},
-            format="json",
-        )
+    def _order(self, *, aplicada=False):
+        order_id = uuid4().hex
         with connection.cursor() as cur:
-            cur.execute(
-                "SELECT comentario FROM ingreso_events WHERE ticket_id=%s", [self.ingreso_id]
-            )
-            comentarios = [r[0] for r in cur.fetchall()]
-        self.assertTrue(any("Cambio de equipo" in (c or "") for c in comentarios), comentarios)
-
-    def test_deshacer_limpia_el_cambio_y_la_resolucion(self):
-        self._auth("recepcion")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo},
-            format="json",
-        )
-        resp = self.client.delete(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/")
-        self.assertEqual(resp.status_code, 200, resp.data)
-        row = self._ingreso()
-        self.assertIsNone(row["resolucion"])
-        self.assertIsNone(row["device_cambio_id"])
-        self.assertIsNone(row["serial_cambio"])
-
-    # ---- el equipo tomado en parte de pago pasa a ser de MG BIO ----
-
-    def _device_viejo(self):
-        with connection.cursor() as cur:
-            cur.execute(
-                "SELECT customer_id, COALESCE(numero_interno,'') AS ni FROM devices WHERE id=%s",
-                [self.device_viejo],
-            )
-            cols = [c[0] for c in cur.description]
-            return dict(zip(cols, cur.fetchone()))
-
-    def test_destino_mg_sin_numero_interno_igual_lo_hace_propio(self):
-        # Lo que define el patrimonio es el cliente, no el código MG.
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "mg"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        device = self._device_viejo()
-        self.assertEqual(device["customer_id"], self.mg_owner_id)
-        self.assertEqual(device["ni"], "")
-
-    def test_el_pase_a_mg_guarda_quien_era_el_dueno(self):
-        # Los papeles de la OS resuelven el cliente por `devices.customer_id`, que acá pasa a
-        # MG BIO: sin este snapshot la orden de salida que firma el cliente salía a nombre de
-        # MG BIO. Ver `test_pdf_cliente_original` para el lado de la lectura.
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "mg"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-
-        with connection.cursor() as cur:
-            cur.execute("SELECT cliente_original_id FROM ingresos WHERE id=%s", [self.ingreso_id])
-            self.assertEqual(cur.fetchone()[0], self.customer_id)
-
-    def test_con_destino_pendiente_no_hay_dueno_que_guardar(self):
-        # 'pendiente' no cambia la propiedad, así que no hay snapshot que tomar.
-        self._auth("recepcion")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "pendiente"},
-            format="json",
-        )
-        with connection.cursor() as cur:
-            cur.execute("SELECT cliente_original_id FROM ingresos WHERE id=%s", [self.ingreso_id])
-            self.assertIsNone(cur.fetchone()[0])
-
-    def test_destino_mg_con_numero_interno_lo_asigna(self):
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "mg", "numero_interno_mg": "MG 12"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        device = self._device_viejo()
-        self.assertEqual(device["customer_id"], self.mg_owner_id)
-        self.assertEqual(device["ni"], "MG 0012")
-
-    def test_un_numero_interno_invalido_se_sigue_rechazando(self):
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "mg", "numero_interno_mg": "XX"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 400, resp.data)
-
-    def test_destino_desguace_lo_hace_propio_y_lo_manda_a_des(self):
-        self._auth("admin")
-        with patch(
-            "service.views.ingresos_views.enqueue_stock_baja_for_ingreso",
-            return_value={"status": "pending"},
-        ) as mock_baja:
-            resp = self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                {"device_id": self.device_nuevo, "destino_viejo": "desguace"},
-                format="json",
-            )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        mock_baja.assert_called_once()
-        self.assertEqual(mock_baja.call_args.args[0], self.ingreso_id)
-        # Sin pasar a MG BIO, el circuito de baja rechazaría el equipo por no ser propio.
-        self.assertEqual(self._device_viejo()["customer_id"], self.mg_owner_id)
-        self.assertEqual(resp.data["bejerman_sync_job"], {"status": "pending"})
-
-    def test_desguace_no_cierra_la_orden(self):
-        # La OS tiene que poder liberarse igual: el cliente se lleva el equipo del cambio y
-        # necesita su orden de salida.
-        self._auth("admin")
-        with patch(
-            "service.views.ingresos_views.enqueue_stock_baja_for_ingreso",
-            return_value={"status": "pending"},
-        ):
-            self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                {"device_id": self.device_nuevo, "destino_viejo": "desguace"},
-                format="json",
-            )
-        with connection.cursor() as cur:
-            cur.execute("SELECT estado::text FROM ingresos WHERE id=%s", [self.ingreso_id])
-            self.assertEqual(cur.fetchone()[0], "reparado")
-
-    # ---- "va para venta": propio de SEPID y al depósito de ventas ----
-
-    def test_destino_venta_lo_hace_propio_y_lo_manda_a_val(self):
-        self._auth("admin")
-        with patch(
-            "service.views.ingresos_views.enqueue_stock_venta_for_ingreso",
-            return_value={"status": "pending"},
-        ) as mock_venta:
-            resp = self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                {"device_id": self.device_nuevo, "destino_viejo": "venta"},
-                format="json",
-            )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        mock_venta.assert_called_once()
-        self.assertEqual(mock_venta.call_args.args[0], self.ingreso_id)
-        self.assertEqual(self._ingreso()["cambio_destino_viejo"], "venta")
-        # El movimiento a VAL sólo tiene sentido si el equipo ya es nuestro: si no,
-        # estaríamos poniendo a la venta la unidad de un cliente.
-        self.assertEqual(self._device_viejo()["customer_id"], self.mg_owner_id)
-        self.assertEqual(resp.data["bejerman_sync_job"], {"status": "pending"})
-        self.assertIn("VAL", resp.data["bejerman_sync_label"])
-
-    def test_venta_no_manda_el_equipo_a_desguace(self):
-        self._auth("admin")
-        with (
-            patch(
-                "service.views.ingresos_views.enqueue_stock_venta_for_ingreso",
-                return_value={"status": "pending"},
-            ),
-            patch("service.views.ingresos_views.enqueue_stock_baja_for_ingreso") as mock_baja,
-        ):
-            self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                {"device_id": self.device_nuevo, "destino_viejo": "venta"},
-                format="json",
-            )
-        mock_baja.assert_not_called()
-
-    def test_venta_no_cierra_la_orden(self):
-        self._auth("admin")
-        with patch(
-            "service.views.ingresos_views.enqueue_stock_venta_for_ingreso",
-            return_value={"status": "pending"},
-        ):
-            self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                {"device_id": self.device_nuevo, "destino_viejo": "venta"},
-                format="json",
-            )
-        with connection.cursor() as cur:
-            cur.execute("SELECT estado::text FROM ingresos WHERE id=%s", [self.ingreso_id])
-            self.assertEqual(cur.fetchone()[0], "reparado")
-
-    def test_recepcion_no_puede_poner_el_equipo_a_la_venta(self):
-        # Mismo gate que 'mg' y 'desguace': pasar el equipo a nuestro nombre lo decide
-        # jefatura, no el mostrador.
-        self._auth("recepcion")
-        with patch(
-            "service.views.ingresos_views.enqueue_stock_venta_for_ingreso"
-        ) as mock_venta:
-            resp = self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                {"device_id": self.device_nuevo, "destino_viejo": "venta"},
-                format="json",
-            )
-        self.assertEqual(resp.status_code, 403, resp.data)
-        mock_venta.assert_not_called()
-        self.assertEqual(self._device_viejo()["customer_id"], self.customer_id)
-
-    def test_parte_de_pago_sin_entrega_puede_ir_para_venta(self):
-        self._auth("admin")
-        with patch(
-            "service.views.ingresos_views.enqueue_stock_venta_for_ingreso",
-            return_value={"status": "pending"},
-        ) as mock_venta:
-            resp = self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                {"sin_entrega": True, "destino_viejo": "venta"},
-                format="json",
-            )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        mock_venta.assert_called_once()
-        row = self._ingreso()
-        self.assertTrue(row["cambio_sin_entrega"])
-        self.assertEqual(row["cambio_destino_viejo"], "venta")
-        self.assertEqual(self._device_viejo()["customer_id"], self.mg_owner_id)
-
-    def test_destino_pendiente_no_cambia_el_dueno_ni_mueve_stock(self):
-        self._auth("recepcion")
-        with patch(
-            "service.views.ingresos_views.enqueue_stock_baja_for_ingreso"
-        ) as mock_baja:
-            self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                {"device_id": self.device_nuevo, "destino_viejo": "pendiente"},
-                format="json",
-            )
-        mock_baja.assert_not_called()
-        self.assertEqual(self._device_viejo()["customer_id"], self.customer_id)
-
-    # ---- parte de pago sin entregar otro equipo ----
-    #
-    # Pasa seguido: tomamos el equipo del cliente a cuenta y no sale ninguno a cambio.
-    # Es el mismo movimiento patrimonial del cambio, sin equipo de salida.
-
-    def test_parte_de_pago_sin_entrega_lo_hace_propio_sin_vincular_ningun_equipo(self):
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "destino_viejo": "mg"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        row = self._ingreso()
-        self.assertEqual(row["resolucion"], "cambio")
-        self.assertTrue(row["cambio_sin_entrega"])
-        # Nada sale: ni vínculo ni snapshot de texto, que es lo que la entrega verifica.
-        self.assertIsNone(row["device_cambio_id"])
-        self.assertIsNone(row["serial_cambio"])
-        self.assertEqual(self._device_viejo()["customer_id"], self.mg_owner_id)
-
-    def test_la_parte_de_pago_admite_numero_mg(self):
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "destino_viejo": "mg", "numero_interno_mg": "MG 77"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        self.assertEqual(self._device_viejo()["ni"], "MG 0077")
-
-    def test_la_parte_de_pago_tambien_puede_ir_a_desguace(self):
-        self._auth("admin")
-        with patch(
-            "service.views.ingresos_views.enqueue_stock_baja_for_ingreso",
-            return_value={"status": "pending"},
-        ) as mock_baja:
-            resp = self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-                {"sin_entrega": True, "destino_viejo": "desguace"},
-                format="json",
-            )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        mock_baja.assert_called_once()
-        self.assertEqual(self._device_viejo()["customer_id"], self.mg_owner_id)
-
-    def test_no_se_puede_pedir_sin_entrega_y_mandar_un_equipo(self):
-        # Las dos cosas juntas son una contradicción: o se entrega algo o no.
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "device_id": self.device_nuevo, "destino_viejo": "mg"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIsNone(self._ingreso()["resolucion"])
-
-    def test_sin_la_marca_explicita_se_sigue_exigiendo_el_equipo(self):
-        # Que la pantalla se olvide de mandar el equipo no puede registrar una parte de pago.
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"destino_viejo": "mg"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("Elegí el equipo", resp.data["detail"])
-
-    def test_la_traza_de_la_parte_de_pago_no_habla_de_ninguna_entrega(self):
-        self._auth("admin")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "destino_viejo": "mg"},
-            format="json",
-        )
-        with connection.cursor() as cur:
-            cur.execute(
-                "SELECT comentario FROM ingreso_events WHERE ticket_id=%s", [self.ingreso_id]
-            )
-            comentarios = [r[0] or "" for r in cur.fetchall()]
-        self.assertTrue(any("Parte de pago" in c for c in comentarios), comentarios)
-        self.assertFalse(any("se entrega" in c.lower() for c in comentarios), comentarios)
-
-    def test_deshacer_tambien_limpia_la_marca_de_sin_entrega(self):
-        self._auth("admin")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "destino_viejo": "mg"},
-            format="json",
-        )
-        resp = self.client.delete(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/")
-        self.assertEqual(resp.status_code, 200, resp.data)
-        row = self._ingreso()
-        self.assertIsNone(row["resolucion"])
-        self.assertFalse(row["cambio_sin_entrega"])
-
-    def test_el_get_devuelve_la_parte_de_pago_como_registrada(self):
-        # La pantalla la reconoce por esta marca: sin ella parecería una OS sin cambio.
-        self._auth("admin")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "destino_viejo": "mg"},
-            format="json",
-        )
-        resp = self.client.get(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/")
-        self.assertEqual(resp.status_code, 200, resp.data)
-        self.assertTrue(resp.data["sin_entrega"])
-        self.assertEqual(resp.data["equipo_entregado"], "")
-        self.assertEqual(resp.data["destino_viejo"], "mg")
-
-    def test_deshacer_no_toca_una_orden_resuelta_de_otra_forma(self):
-        with connection.cursor() as cur:
-            cur.execute(
-                "UPDATE ingresos SET resolucion='reparado' WHERE id=%s", [self.ingreso_id]
-            )
-        self._auth("recepcion")
-        resp = self.client.delete(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/")
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertEqual(self._ingreso()["resolucion"], "reparado")
-
-    # ---- validaciones ----
-
-    def test_no_se_puede_entregar_el_mismo_equipo_que_ingreso(self):
-        self._auth("recepcion")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_viejo},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("distinto", str(resp.data.get("detail", "")).lower())
-
-    def test_no_se_puede_entregar_un_equipo_alquilado(self):
-        with connection.cursor() as cur:
-            cur.execute("UPDATE devices SET alquilado=TRUE WHERE id=%s", [self.device_nuevo])
-        self._auth("recepcion")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("alquilado", str(resp.data.get("detail", "")).lower())
-
-    def test_no_se_puede_entregar_un_equipo_con_un_ingreso_abierto(self):
-        with connection.cursor() as cur:
-            cur.execute(
-                "INSERT INTO ingresos (device_id, estado, motivo) VALUES (%s, 'reparar', 'reparación')",
-                [self.device_nuevo],
-            )
-        self._auth("recepcion")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 400, resp.data)
-        self.assertIn("reparar", str(resp.data.get("detail", "")).lower())
-
-    def test_una_orden_ya_entregada_no_admite_registrar_el_cambio(self):
-        with connection.cursor() as cur:
-            cur.execute("UPDATE ingresos SET estado='entregado' WHERE id=%s", [self.ingreso_id])
-        self._auth("recepcion")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 400, resp.data)
-
-    def test_destino_invalido_se_rechaza(self):
-        self._auth("recepcion")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "al_tacho"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 400, resp.data)
-
-    # ---- candidatos: salen del stock real de Bejerman ----
-
-    def _stock(self, *filas):
-        """Parchea el volcado de stock cacheado del depósito."""
-        return patch(
-            "service.views.ingresos_views.cached_stock_rows",
-            return_value=list(filas),
-        )
-
-    @staticmethod
-    def _fila_stock(article_code, partida, deposito="VAL", disponible=1):
-        return {
-            "articleCode": article_code,
-            "depositCode": deposito,
-            "partida": partida,
-            "availableQuantity": disponible,
-            "realQuantity": disponible,
-        }
-
-    def test_los_candidatos_solo_traen_articulos_de_equipo(self):
-        # En Bejerman los equipos arrancan con 11; el resto son repuestos e insumos.
-        self._auth("recepcion")
-        with self._stock(
-            self._fila_stock("110001", "SERIE-EQUIPO"),
-            self._fila_stock("220002", "SERIE-REPUESTO"),
-        ):
-            resp = self.client.get(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/candidatos/")
-        self.assertEqual(resp.status_code, 200, resp.data)
-        partidas = [i["partida"] for i in resp.data["items"]]
-        self.assertEqual(partidas, ["SERIE-EQUIPO"])
-
-    def test_los_candidatos_descartan_lo_que_no_tiene_stock(self):
-        self._auth("recepcion")
-        with self._stock(
-            self._fila_stock("110001", "CON-STOCK", disponible=2),
-            self._fila_stock("110002", "SIN-STOCK", disponible=0),
-        ):
-            resp = self.client.get(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/candidatos/")
-        self.assertEqual([i["partida"] for i in resp.data["items"]], ["CON-STOCK"])
-
-    def test_los_candidatos_reusan_la_ficha_existente_si_la_serie_ya_esta_cargada(self):
-        self._auth("recepcion")
-        with self._stock(self._fila_stock("110001", "NUEVO-002")):
-            resp = self.client.get(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/candidatos/")
-        fila = resp.data["items"][0]
-        self.assertEqual(fila["device_id"], self.device_nuevo)
-
-    def test_el_candidato_con_una_os_abierta_en_nexora_se_marca_no_disponible(self):
-        # Bejerman puede tener stock de algo que acá está dentro de otra reparación.
-        with connection.cursor() as cur:
-            cur.execute(
-                "INSERT INTO ingresos (device_id, estado, motivo) VALUES (%s,'reparar','reparación')",
-                [self.device_nuevo],
-            )
-        self._auth("recepcion")
-        with self._stock(self._fila_stock("110001", "NUEVO-002")):
-            resp = self.client.get(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/candidatos/")
-        fila = resp.data["items"][0]
-        self.assertFalse(fila["disponible"])
-        self.assertIn("reparar", fila["motivo_no_disponible"].lower())
-
-    def test_el_candidato_sin_mapeo_se_ofrece_igual_pero_avisado(self):
-        self._auth("recepcion")
-        with self._stock(self._fila_stock("119999", "SIN-MAPEO")):
-            resp = self.client.get(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/candidatos/")
-        fila = resp.data["items"][0]
-        self.assertFalse(fila["mapeado"])
-        self.assertEqual(fila["marca"], "")
-
-    def test_registrar_con_una_partida_nueva_ficha_el_equipo(self):
-        self._auth("recepcion")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"partida": "PARTIDA-NUEVA", "article_code": "110001"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        with connection.cursor() as cur:
-            cur.execute("SELECT id FROM devices WHERE numero_serie='PARTIDA-NUEVA'")
-            creado = cur.fetchone()
-        self.assertIsNotNone(creado)
-        self.assertEqual(self._ingreso()["device_cambio_id"], creado[0])
-
-    def test_registrar_con_una_partida_ya_fichada_no_duplica_el_equipo(self):
-        self._auth("recepcion")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"partida": "NUEVO-002", "article_code": "110001"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-        self.assertEqual(self._ingreso()["device_cambio_id"], self.device_nuevo)
-        with connection.cursor() as cur:
-            cur.execute("SELECT COUNT(*) FROM devices WHERE numero_serie='NUEVO-002'")
-            self.assertEqual(cur.fetchone()[0], 1)
-
-
-@skipUnless(connection.vendor == "postgresql", "Requiere PostgreSQL")
-class DeviceSwapCortaStockYRemitoTest(DeviceSwapSetupMixin, TestCase):
-    """Lo que realmente estaba roto: la OS con cambio no debe mover stock ni emitir RSS."""
-
-    def _registrar_cambio(self):
-        self._auth("recepcion")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
-
-    def test_ingreso_tiene_cambio_de_equipo_detecta_la_resolucion(self):
-        from service.views.ingresos_views import ingreso_tiene_cambio_de_equipo
-
-        self.assertFalse(ingreso_tiene_cambio_de_equipo(self.ingreso_id))
-        self._registrar_cambio()
-        self.assertTrue(ingreso_tiene_cambio_de_equipo(self.ingreso_id))
-
-    def test_la_entrega_no_encola_el_traslado_al_cliente(self):
-        self._registrar_cambio()
-        self._auth("admin")
-        with patch(
-            "service.views.ingresos_views.enqueue_client_ready_transfer_for_ingreso"
-        ) as mock_transfer:
-            self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/entregar/",
-                {"remito_salida": "0004-00001234", "serial_confirm": "NUEVO-002"},
-                format="json",
-            )
-        mock_transfer.assert_not_called()
-
-    def test_la_entrega_rechaza_una_serie_que_no_es_la_del_cambio(self):
-        self._registrar_cambio()
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/entregar/",
-            {"remito_salida": "0004-00001234", "serial_confirm": "OTRA-SERIE"},
-            format="json",
-        )
-        # Antes esto vivía dentro de un `except: pass` y la entrega pasaba igual.
-        self.assertEqual(resp.status_code, 409, resp.data)
-
-    def test_la_entrega_pide_confirmar_la_serie(self):
-        self._registrar_cambio()
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/entregar/",
-            {"remito_salida": "0004-00001234"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 400, resp.data)
-
-    def test_la_entrega_acepta_cualquiera_de_las_dos_partes_del_identificador(self):
-        self._registrar_cambio()
-        self._auth("admin")
-        resp = self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/entregar/",
-            {"remito_salida": "0004-00001234", "serial_confirm": "MG 0500"},
-            format="json",
-        )
-        self.assertEqual(resp.status_code, 200, resp.data)
+            cur.execute('''INSERT INTO delivery_orders
+                           (id, order_number, customer_id, delivery_type, company_key)
+                           VALUES (%s,%s,%s,'swap','SEPID')''',
+                        [order_id, f'CE-{order_id}', self.customer_id])
+            cur.execute('''INSERT INTO delivery_order_received_devices
+                           (id,order_id,ingreso_id,device_id,destino,applied_at,applied_remito_number)
+                           VALUES (%s,%s,%s,%s,'venta',CASE WHEN %s THEN now() ELSE NULL END,%s)''',
+                        [uuid4().hex, order_id, self.ingreso_id, self.device_viejo,
+                         aplicada, 'RT-123' if aplicada else None])
+        return order_id
 
     def _marcar_reparado(self):
-        """El técnico repara el equipo tomado: es lo esperable, ya es nuestro.
+        self._auth('jefe')
+        with patch('service.views.ingresos_views.enqueue_stock_transfer_for_ingreso'):
+            response = self.client.post(f'/api/ingresos/{self.ingreso_id}/reparado/', {}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
 
-        Se mockea el pase a STL porque un equipo que acaba de pasar a MG BIO dispara el
-        movimiento a la estantería de alquiler, ajeno a lo que se prueba acá.
-        """
-        self._auth("admin")
-        with patch("service.views.ingresos_views.enqueue_stock_transfer_for_ingreso"):
-            resp = self.client.post(f"/api/ingresos/{self.ingreso_id}/reparado/", {}, format="json")
-        self.assertEqual(resp.status_code, 200, resp.data)
+    def test_recepcion_registra_pendiente_sin_cambiar_el_dueno(self):
+        self._auth('recepcion')
+        response = self._post(destino_viejo='pendiente')
+        self.assertTrue(response.data['cambio']['sin_entrega'])
+        self.assertEqual(response.data['cambio']['origen'], 'parte_de_pago')
+        self.assertEqual(self._row()['customer_id'], self.customer_id)
+        self.assertIsNone(self._row()['device_cambio_id'])
+        self.mock_venta.assert_not_called()
+        self.mock_baja.assert_not_called()
 
-    def test_marcar_reparado_no_borra_la_parte_de_pago(self):
-        # La secuencia real: recepción toma el equipo, el técnico lo repara. Antes, marcar
-        # reparado pisaba la resolución y limpiaba las columnas del cambio, dejando sueltos
-        # el pase a MG BIO y el movimiento a Desguace, que no se revierten.
-        self._auth("admin")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "destino_viejo": "mg"},
-            format="json",
-        )
+    def test_sin_autenticacion_o_sin_permiso_no_se_registra(self):
+        self.client.credentials()
+        self._post(status=401)
+        self._auth('tecnico')
+        self._post(status=403)
+        self.assertFalse(self._row()['cambio_sin_entrega'])
+
+    def test_recepcion_no_define_un_destino_patrimonial(self):
+        self._auth('recepcion')
+        for destino in ('mg', 'venta', 'desguace'):
+            with self.subTest(destino=destino):
+                self._post(destino_viejo=destino, status=403)
+        self.assertEqual(self._row()['customer_id'], self.customer_id)
+
+    def test_destino_mg_lo_hace_propio_sin_cerrar_su_reparacion(self):
+        self._post(destino_viejo='mg')
+        row = self._row()
+        self.assertEqual(row['customer_id'], self.mg_owner_id)
+        self.assertEqual(row['cliente_original_id'], self.customer_id)
+        self.assertEqual(row['estado'], 'reparado')
+        self.assertIsNone(row['resolucion'])
+        self.assertTrue(row['cambio_sin_entrega'])
+        self.assertIsNone(row['serial_cambio'])
+        self.mock_venta.assert_not_called()
+        self.mock_baja.assert_not_called()
+
+    def _ubicacion(self):
+        with connection.cursor() as cur:
+            cur.execute('''SELECT l.nombre FROM ingresos i LEFT JOIN locations l ON l.id = i.ubicacion_id
+                            WHERE i.id=%s''', [self.ingreso_id])
+            return cur.fetchone()[0]
+
+    def test_destino_mg_con_la_os_reparada_pasa_a_la_estanteria(self):
+        # La OS ya está reparada: nada más la iba a llevar a la estantería (OS 29312).
+        with (
+            patch('service.rental_shelf.enqueue_stock_transfer_for_ingreso',
+                  return_value={'status': 'pending'}) as stl,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = self._post(destino_viejo='mg')
+        self.assertTrue(response.data['pase_estanteria'])
+        stl.assert_called_once()
+        self.assertEqual(self._ubicacion(), 'Estantería de Alquiler')
+
+    def test_destino_mg_con_la_os_sin_terminar_sigue_en_el_taller(self):
+        with connection.cursor() as cur:
+            cur.execute("UPDATE ingresos SET estado='diagnosticado' WHERE id=%s", [self.ingreso_id])
+        with (
+            patch('service.rental_shelf.enqueue_stock_transfer_for_ingreso') as stl,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = self._post(destino_viejo='mg')
+        self.assertFalse(response.data['pase_estanteria'])
+        stl.assert_not_called()
+
+    def test_se_define_el_destino_de_una_toma_pendiente(self):
+        self._auth('recepcion')
+        self._post(destino_viejo='pendiente')
+        self._auth('jefe')
+        self._post(destino_viejo='mg')
+        self.assertEqual(self._row()['customer_id'], self.mg_owner_id)
+        self.assertIsNone(self._row()['resolucion'])
+
+    def test_numero_mg_opcional_se_normaliza_cuando_se_informa(self):
+        self._post(destino_viejo='mg', numero_interno_mg='mg 77')
+        self.assertEqual(self._row()['numero_interno'], 'MG 0077')
+
+    def test_numero_mg_invalido_no_aplica_la_toma(self):
+        response = self._post(destino_viejo='mg', numero_interno_mg='cualquiera', status=400)
+        self.assertEqual(response.data['conflict_type'], 'MG_NUMERO_INTERNO_INVALIDO')
+        self.assertEqual(self._row()['customer_id'], self.customer_id)
+
+    def test_numero_mg_duplicado_no_aplica_la_toma(self):
+        response = self._post(destino_viejo='mg', numero_interno_mg='MG 0500', status=409)
+        self.assertEqual(response.data['conflict_type'], 'MG_DUPLICATE')
+        self.assertFalse(self._row()['cambio_sin_entrega'])
+
+    def test_venta_cierra_la_os_y_encola_solo_venta(self):
+        self._post(destino_viejo='venta')
+        self.assertEqual(self._row()['estado'], 'entregado')
+        self.assertEqual(self._row()['customer_id'], self.mg_owner_id)
+        self.mock_venta.assert_called_once()
+        self.mock_baja.assert_not_called()
+
+    def test_desguace_da_de_baja_y_encola_solo_desguace(self):
+        self._post(destino_viejo='desguace')
+        self.assertEqual(self._row()['estado'], 'baja')
+        self.assertEqual(self._row()['customer_id'], self.mg_owner_id)
+        self.mock_baja.assert_called_once()
+        self.mock_venta.assert_not_called()
+
+    def test_un_fallo_de_encolado_revierte_la_toma_completa(self):
+        self.mock_venta.side_effect = RuntimeError('Falla simulada')
+        with self.assertLogs('service.views.ingresos_views', level='ERROR'):
+            response = self._post(destino_viejo='venta', status=409)
+        self.assertEqual(response.data['conflict_type'], 'DEVICE_SWAP_STOCK_NOT_QUEUED')
+        self.assertEqual(self._row()['customer_id'], self.customer_id)
+        self.assertIsNone(self._row()['cambio_destino_viejo'])
+
+    def test_la_traza_nombra_una_parte_de_pago_sin_entrega(self):
+        self._post(destino_viejo='pendiente')
+        with connection.cursor() as cur:
+            cur.execute('SELECT comentario FROM ingreso_events WHERE ticket_id=%s', [self.ingreso_id])
+            comentarios = [row[0] for row in cur.fetchall()]
+        self.assertTrue(any('Parte de pago sin entrega' in value for value in comentarios), comentarios)
+
+    def test_el_get_devuelve_una_toma_sin_equipo_de_salida(self):
+        self._post(destino_viejo='mg')
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['sin_entrega'])
+        self.assertEqual(response.data['equipo_entregado'], '')
+
+    def test_las_entregas_de_reemplazo_dirigen_a_ordenes_sin_modificar_equipos(self):
+        for payload in ({'destino_viejo': 'mg'}, {'device_id': self.device_nuevo},
+                        {'device_id': self.device_viejo}, {'partida': 'NUEVA', 'article_code': '110001'},
+                        {'sin_entrega': True, 'device_id': self.device_nuevo}):
+            with self.subTest(payload=payload):
+                response = self.client.post(self.url, payload, format='json')
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertEqual(response.data['conflict_type'], 'DEVICE_SWAP_USE_ORDER')
+        self.assertIsNone(self._row()['device_cambio_id'])
+
+    def test_el_endpoint_viejo_de_candidatos_ya_no_existe(self):
+        self.assertEqual(self.client.get(self.url + 'candidatos/').status_code, 404)
+
+    def test_destino_invalido_no_graba(self):
+        self._post(destino_viejo='al_tacho', status=400)
+        self.assertFalse(self._row()['cambio_sin_entrega'])
+
+    def test_no_se_toma_una_os_ya_entregada(self):
+        with connection.cursor() as cur:
+            cur.execute("UPDATE ingresos SET estado='entregado' WHERE id=%s", [self.ingreso_id])
+        response = self._post(destino_viejo='pendiente', status=409)
+        self.assertEqual(response.data['conflict_type'], 'SWAP_INGRESO_NOT_ELIGIBLE')
+
+    def test_presupuesto_aprobado_no_se_pisa_por_la_toma(self):
+        with connection.cursor() as cur:
+            cur.execute("UPDATE ingresos SET presupuesto_estado='aprobado' WHERE id=%s", [self.ingreso_id])
+        self._post(destino_viejo='mg', status=409)
+        self.assertEqual(self._row()['customer_id'], self.customer_id)
+
+    def test_deshacer_pendiente_limpia_la_marca_y_la_resolucion_de_cambio(self):
+        self._post(destino_viejo='pendiente')
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertFalse(self._row()['cambio_sin_entrega'])
+        self.assertIsNone(self._row()['resolucion'])
+
+    def test_deshacer_pendiente_conserva_la_resolucion_de_taller(self):
+        self._legacy(sin_entrega=True, resolucion='reparado')
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self._row()['resolucion'], 'reparado')
+        self.assertFalse(self._row()['cambio_sin_entrega'])
+
+    def test_deshacer_no_toca_una_os_sin_toma(self):
+        with connection.cursor() as cur:
+            cur.execute("UPDATE ingresos SET resolucion='reparado' WHERE id=%s", [self.ingreso_id])
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(self._row()['resolucion'], 'reparado')
+
+    def test_una_toma_aplicada_no_se_puede_deshacer_ni_redefinir(self):
+        self._post(destino_viejo='mg')
+        before = self._row()
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data['conflict_type'], 'DEVICE_SWAP_PATRIMONIO_APLICADO')
+        response = self._post(destino_viejo='venta', status=409)
+        self.assertEqual(response.data['conflict_type'], 'DEVICE_SWAP_PATRIMONIO_APLICADO')
+        self.assertEqual(self._row(), before)
+
+    def test_la_toma_aplicada_sobrevive_a_marcar_reparado(self):
+        self._post(destino_viejo='mg')
         self._marcar_reparado()
-        row = self._ingreso()
-        self.assertEqual(row["resolucion"], "reparado")
-        self.assertTrue(row["cambio_sin_entrega"])
-        self.assertEqual(row["cambio_destino_viejo"], "mg")
+        self.assertEqual(self._row()['resolucion'], 'reparado')
+        self.assertEqual(self._row()['cambio_destino_viejo'], 'mg')
+        self.assertTrue(self._row()['cambio_sin_entrega'])
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 409, response.data)
 
-    def test_el_corte_de_stock_sobrevive_a_marcar_reparado(self):
+    def test_el_historico_se_consulta_con_su_vinculo_y_snapshot(self):
+        self._legacy()
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['origen'], 'cambio')
+        self.assertTrue(response.data['vinculado'])
+        self.assertIn(self.serial_nuevo, response.data['equipo_entregado'])
+
+    def test_el_historico_pendiente_se_limpia_al_reparar(self):
+        self._legacy()
+        self._marcar_reparado()
+        self.assertIsNone(self._row()['device_cambio_id'])
+        self.assertIsNone(self._row()['serial_cambio'])
+
+    def test_el_historico_patrimonial_se_conserva_al_reparar(self):
+        self._legacy(destino='mg')
+        self._marcar_reparado()
+        self.assertEqual(self._row()['device_cambio_id'], self.device_nuevo)
+        self.assertEqual(self._row()['cambio_destino_viejo'], 'mg')
+
+    def test_el_historico_pendiente_se_puede_deshacer(self):
+        self._legacy()
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIsNone(self._row()['device_cambio_id'])
+
+    def test_la_orden_pendiente_bloquea_toma_y_deshacer_desde_la_os(self):
+        self._order()
+        response = self._post(destino_viejo='mg', status=409)
+        self.assertEqual(response.data['conflict_type'], 'DEVICE_SWAP_IN_ORDER')
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data['conflict_type'], 'DEVICE_SWAP_IN_ORDER')
+
+    def test_el_get_identifica_la_orden_pendiente_sin_anticipar_su_aplicacion(self):
+        order_id = self._order()
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['origen'], 'orden')
+        self.assertEqual(response.data['orden']['id'], order_id)
+        self.assertFalse(response.data['orden']['aplicada'])
+
+    def test_el_get_conserva_la_orden_aplicada_y_su_remito(self):
+        self._order(aplicada=True)
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(response.data['orden']['aplicada'])
+        self.assertEqual(response.data['orden']['remito'], 'RT-123')
+        response = self.client.delete(self.url)
+        self.assertEqual(response.status_code, 409, response.data)
+
+    def test_la_entrega_se_bloquea_mientras_falta_definir_la_toma(self):
+        self._post(destino_viejo='pendiente')
+        response = self.client.post(f'/api/ingresos/{self.ingreso_id}/entregar/',
+                                    {'remito_salida': '0004-00001234'}, format='json')
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data['conflict_type'], 'DEVICE_SWAP_PENDING')
+
+    def test_la_entrega_del_historico_verifica_la_serie_y_no_encola_stock_cliente(self):
+        self._legacy()
+        for serial, expected in ((None, 400), ('OTRA-SERIE', 409), ('MG 0500', 200)):
+            with self.subTest(serial=serial):
+                payload = {'remito_salida': '0004-00001234'}
+                if serial:
+                    payload['serial_confirm'] = serial
+                with patch('service.views.ingresos_views.enqueue_client_ready_transfer_for_ingreso') as transfer:
+                    response = self.client.post(f'/api/ingresos/{self.ingreso_id}/entregar/',
+                                                payload, format='json')
+                self.assertEqual(response.status_code, expected, response.data)
+                transfer.assert_not_called()
+
+    def test_el_parque_propio_sigue_su_circuito_de_stock(self):
         from service.views.ingresos_views import ingreso_tiene_cambio_de_equipo
+        self._post(destino_viejo='mg')
+        self.assertFalse(ingreso_tiene_cambio_de_equipo(self.ingreso_id))
 
-        self._auth("admin")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "destino_viejo": "mg"},
-            format="json",
-        )
-        self._marcar_reparado()
-        # Sin esto la OS emitiría un RSS y mandaría a STC un equipo que ya es nuestro.
-        self.assertTrue(ingreso_tiene_cambio_de_equipo(self.ingreso_id))
+    def test_venta_y_desguace_conservan_el_corte_de_stock_de_cliente(self):
+        from service.views.ingresos_views import ingreso_tiene_cambio_de_equipo
+        for destino in ('venta', 'desguace'):
+            with self.subTest(destino=destino):
+                self._legacy(destino=destino, sin_entrega=True, resolucion='reparado')
+                self.assertTrue(ingreso_tiene_cambio_de_equipo(self.ingreso_id))
 
-    def test_marcar_reparado_sigue_limpiando_un_cambio_con_equipo(self):
-        # Ahí la permuta sí es el resultado de la OS: si se resuelve como reparado, el
-        # cambio deja de aplicar y no puede quedar la serie colgada.
-        self._auth("recepcion")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"device_id": self.device_nuevo, "destino_viejo": "pendiente"},
-            format="json",
-        )
-        self._marcar_reparado()
-        row = self._ingreso()
-        self.assertEqual(row["resolucion"], "reparado")
-        self.assertIsNone(row["device_cambio_id"])
-        self.assertIsNone(row["serial_cambio"])
-        self.assertFalse(row["cambio_sin_entrega"])
+    def _aplicar_orden(self, order_id):
+        from service.delivery_order_swaps import apply_swap_after_remito
 
-    def test_deshacer_la_parte_de_pago_no_borra_la_resolucion_de_taller(self):
-        self._auth("admin")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "destino_viejo": "mg"},
-            format="json",
-        )
-        self._marcar_reparado()
-        self._auth("recepcion")
-        resp = self.client.delete(f"/api/ingresos/{self.ingreso_id}/cambio-equipo/")
-        self.assertEqual(resp.status_code, 200, resp.data)
-        row = self._ingreso()
-        # Se deshace la toma, no la reparación.
-        self.assertEqual(row["resolucion"], "reparado")
-        self.assertFalse(row["cambio_sin_entrega"])
+        order = {'id': order_id, 'orderNumber': f'CE-{order_id}', 'deliveryType': 'swap',
+                 'customerId': self.customer_id, 'companyKey': 'SEPID'}
+        # Los equipos vendidos pertenecen al otro lado del cambio. Esta fixture prueba
+        # la recepción real en DB, sin consultar catálogo ni registrar ventas externas.
+        with patch('service.delivery_order_swaps.get_delivery_order', return_value=order), \
+                patch('service.delivery_order_swaps.register_delivered_devices', return_value=[]):
+            return apply_swap_after_remito([order_id], None, None, 'RT-123')[0]
 
-    def test_la_parte_de_pago_tampoco_mueve_stock_al_cliente(self):
-        # El corte es el mismo que el del cambio, y acá encima no sale ningún equipo.
-        self._auth("admin")
-        self.client.post(
-            f"/api/ingresos/{self.ingreso_id}/cambio-equipo/",
-            {"sin_entrega": True, "destino_viejo": "mg"},
-            format="json",
-        )
-        self._auth("admin")
-        with patch(
-            "service.views.ingresos_views.enqueue_client_ready_transfer_for_ingreso"
-        ) as mock_transfer:
-            resp = self.client.post(
-                f"/api/ingresos/{self.ingreso_id}/entregar/",
-                {"remito_salida": "0004-00001234"},
-                format="json",
-            )
-        # Sin equipo que verificar, la entrega no puede exigir una serie: si la exigiera,
-        # la OS quedaría trabada sin forma de cerrarse.
-        self.assertEqual(resp.status_code, 200, resp.data)
-        mock_transfer.assert_not_called()
+    def test_la_toma_de_la_orden_se_aplica_con_el_rt_y_es_idempotente(self):
+        order_id = self._order()
+        self.assertEqual(self._row()['customer_id'], self.customer_id)
+        first = self._aplicar_orden(order_id)
+        self.assertEqual(len(first['applied']), 1)
+        self.assertEqual(first['failed'], [])
+        self.assertEqual(self._row()['customer_id'], self.mg_owner_id)
+        self.assertEqual(self._row()['estado'], 'entregado')
+        second = self._aplicar_orden(order_id)
+        self.assertEqual(second['applied'], [])
+        self.mock_venta.assert_called_once()
+        with connection.cursor() as cur:
+            cur.execute('''SELECT applied_remito_number, apply_attempts, applied_at IS NOT NULL
+                             FROM delivery_order_received_devices WHERE order_id=%s''', [order_id])
+            self.assertEqual(cur.fetchone(), ('RT-123', 1, True))
+
+    def test_la_toma_fallida_de_la_orden_se_revierte_y_se_puede_reintentar(self):
+        order_id = self._order()
+        self.mock_venta.side_effect = RuntimeError('Falla simulada de stock')
+        with self.assertLogs('service.delivery_order_swaps', level='ERROR'):
+            failed = self._aplicar_orden(order_id)
+        self.assertEqual(failed['applied'], [])
+        self.assertEqual(len(failed['failed']), 1)
+        self.assertEqual(self._row()['customer_id'], self.customer_id)
+        self.assertIsNone(self._row()['cambio_destino_viejo'])
+        with connection.cursor() as cur:
+            cur.execute('''SELECT applied_at, apply_attempts, apply_error
+                             FROM delivery_order_received_devices WHERE order_id=%s''', [order_id])
+            applied_at, attempts, error = cur.fetchone()
+        self.assertIsNone(applied_at)
+        self.assertEqual(attempts, 1)
+        self.assertIn('Falla simulada de stock', error)
+        self.mock_venta.side_effect = None
+        retried = self._aplicar_orden(order_id)
+        self.assertEqual(len(retried['applied']), 1)
+        self.assertEqual(retried['failed'], [])
+        with connection.cursor() as cur:
+            cur.execute('''SELECT apply_attempts, apply_error
+                             FROM delivery_order_received_devices WHERE order_id=%s''', [order_id])
+            self.assertEqual(cur.fetchone(), (2, None))
+
+    def test_reintentar_una_orden_sin_rt_no_aplica_la_toma(self):
+        from service.delivery_order_swaps import retry_swap_application
+        from service.delivery_orders import DeliveryOrderError
+
+        order_id = self._order()
+        order = {'id': order_id, 'deliveryType': 'swap', 'remitoSetStatus': 'missing'}
+        with patch('service.delivery_order_swaps.get_delivery_order', return_value=order):
+            with self.assertRaises(DeliveryOrderError) as raised:
+                retry_swap_application(order_id, None)
+        self.assertEqual(raised.exception.code, 'SWAP_REMITO_REQUIRED')
+        self.assertEqual(self._row()['customer_id'], self.customer_id)
+        self.mock_venta.assert_not_called()

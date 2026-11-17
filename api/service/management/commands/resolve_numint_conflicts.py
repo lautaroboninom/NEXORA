@@ -127,7 +127,7 @@ class Command(BaseCommand):
                 SELECT key, COUNT(*)
                   FROM (
                     SELECT UPPER(REGEXP_REPLACE(numero_interno,
-                           '^(MG|NM|NV|CE)\s*(\d{1,6})$', '\\1 ' || LPAD('\\2',4,'0'))) AS key
+                           '^(MG|NM|NV|CE)\\s*(\\d{1,6})$', '\\1 ' || LPAD('\\2',4,'0'))) AS key
                       FROM devices
                      WHERE numero_interno ~* '^(MG|NM|NV|CE)'
                        AND NULLIF(TRIM(numero_interno),'') IS NOT NULL
@@ -162,7 +162,7 @@ class Command(BaseCommand):
                       LEFT JOIN marcas b ON b.id = d.marca_id
                       LEFT JOIN models m ON m.id = d.model_id
                      WHERE UPPER(REGEXP_REPLACE(d.numero_interno,
-                           '^(MG|NM|NV|CE)\s*(\d{1,6})$', '\\1 ' || LPAD('\\2',4,'0'))) = %s
+                           '^(MG|NM|NV|CE)\\s*(\\d{1,6})$', '\\1 ' || LPAD('\\2',4,'0'))) = %s
                      ORDER BY d.id
                     """,
                     [key],

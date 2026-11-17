@@ -325,10 +325,13 @@ const PDF_WAIT_PAGE_CSS = `
     body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       color: #030712; background: #f3f4f6; }
+    /* El place-items del cartel hay que apagarlo a mano: Chrome ya respeta justify-items
+       también en bloque, y heredado achicaba el visor a 300 px centrados. */
     body.impresion { margin: 0; height: 100vh; display: block !important; padding: 0 !important;
+      place-items: normal !important;
       font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       color: #111827; background: #f3f4f6; }
-    .vista-impresion { height: 100vh; display: grid; grid-template-rows: auto 1fr; }
+    .vista-impresion { width: 100%; height: 100vh; display: grid; grid-template-rows: auto 1fr; }
     .vista-impresion[hidden] { display: none !important; }
     main[hidden], #vista-espera[hidden] { display: none !important; }
     .barra-impresion { display: flex; align-items: center; justify-content: space-between; gap: 12px;

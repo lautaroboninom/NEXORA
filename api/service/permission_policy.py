@@ -57,7 +57,6 @@ VIEW_PERMISSION_MATRIX = {
         "POST": "action.ingreso.device_swap",
         "DELETE": "action.ingreso.device_swap",
     },
-    "IngresoCambioEquipoCandidatosView": {"GET": "action.ingreso.device_swap"},
     "IngresoCorreccionesHistoricasView": {"POST": "action.ingreso.force_historical"},
     "IngresoConflictoEvidenciaView": {"POST": "action.ingreso.resolve_open_conflict"},
     # El resolver chequea el permiso adentro: con prueba en Bejerman alcanza
@@ -267,6 +266,21 @@ VIEW_PERMISSION_MATRIX = {
     "DeliveryOrderCommercialCorrectionView": {"PATCH": "action.delivery_order.correct_commercial_terms"},
     "DeliveryOrderItemArticleView": {"PATCH": "action.delivery_order.assign_articles"},
     "DeliveryOrderItemPartidasView": {"PATCH": "action.delivery_order.assign_articles"},
+    # Cambio de equipos: elegir las OS del cliente que se toman en parte de pago, definir el
+    # destino de cada equipo (pasa a nuestro patrimonio) y reintentar la toma tras el RT.
+    "DeliveryOrderSwapCandidatesView": {
+        "GET": [
+            "action.delivery_order.create",
+            "action.delivery_order.assign_articles",
+            "action.ingreso.device_swap",
+        ],
+    },
+    "DeliveryOrderReceivedDeviceView": {
+        "PATCH": ["action.ingreso.baja_alta", "action.devices_preventivos.manage"],
+    },
+    "DeliveryOrderSwapApplyView": {
+        "POST": ["action.delivery_order.generate_bejerman_remito", "action.delivery_order.prepare"],
+    },
     "DeliveryOrderBejermanRemitoView": {"POST": "action.delivery_order.generate_bejerman_remito"},
     "DeliveryOrderBejermanRemitoPreflightView": {"POST": "action.delivery_order.generate_bejerman_remito"},
     "DeliveryOrderBejermanArticlesView": {"GET": "action.delivery_order.assign_articles"},
@@ -338,7 +352,14 @@ VIEW_PERMISSION_MATRIX = {
     "UsuarioNotificacionesView": {"GET": "action.users.manage_permissions", "PUT": "action.users.manage_permissions"},
     # Repuestos
     "CatalogoRepuestosView": {"GET": "page.spare_parts"},
-    "RepuestosView": {"GET": "page.spare_parts", "POST": "action.spare_parts.create"},
+    "RepuestosView": {"GET": "page.spare_parts", "POST": "action.spare_parts.manage"},
+    "RepuestosSincronizacionView": {"GET": "page.spare_parts", "POST": "action.spare_parts.manage"},
+    "RepuestoVinculoBejermanView": {"POST": "action.spare_parts.manage"},
+    "RepuestoConteoView": {"POST": "page.spare_parts"},
+    "RepuestosOperacionesView": {"GET": "page.spare_parts"},
+    "RepuestoOperacionResolverView": {"POST": "action.spare_parts.manage"},
+    "RepuestoOperacionVerificarView": {"POST": "action.spare_parts.manage"},
+    "RepuestoOperacionDescartarView": {"POST": "action.spare_parts.manage"},
     "RepuestosSubrubrosView": {"GET": "page.spare_parts", "POST": "action.spare_parts.manage"},
     "RepuestosSubrubroDetailView": {"PATCH": "action.spare_parts.manage", "DELETE": "action.spare_parts.manage"},
     "RepuestoDetailView": {"GET": "page.spare_parts", "PATCH": "action.spare_parts.manage", "DELETE": "action.spare_parts.manage"},
@@ -348,6 +369,13 @@ VIEW_PERMISSION_MATRIX = {
     "RepuestosCompraMovimientoView": {"POST": "action.spare_parts.manage"},
     "RepuestosStockPermisosView": {"GET": "page.spare_parts", "POST": "action.spare_parts.manage_24h_permissions"},
     "RepuestosStockPermisoDetailView": {"PATCH": "action.spare_parts.manage_24h_permissions"},
+    # Producción MoviVac
+    "ProductionCatalogView": {"GET": "page.production"},
+    "ProductionPreflightView": {"POST": "page.production"},
+    "ProductionOrdersView": {"GET": "page.production", "POST": "action.production.create"},
+    "ProductionOrderDetailView": {"GET": "page.production"},
+    "ProductionOrderConfirmView": {"POST": "action.production.confirm"},
+    "ProductionOrderCancelView": {"POST": "action.production.cancel"},
     # Catalogos / sistema
     "CatalogoMarcasView": {"GET": ["page.catalogs", "action.ingreso.edit_basics", "action.ingreso.create", "page.new_ingreso"], "POST": "action.catalogs.manage"},
     "CatalogoModelosView": {"GET": ["page.catalogs", "action.ingreso.edit_basics", "action.ingreso.create", "page.new_ingreso"]},
@@ -413,6 +441,8 @@ VIEW_PERMISSION_MATRIX = {
         "POST": "action.devices_preventivos.create_own",
     },
     "DeviceAltaMasivaValidarView": {"POST": "action.devices_preventivos.create_own"},
+    # El buscador de artículos es el primer paso del alta de propios: mismo permiso que el alta.
+    "DeviceAltaMasivaArticulosView": {"GET": "action.devices_preventivos.create_own"},
     "DevicesMergeView": {"POST": "action.devices_preventivos.manage"},
     "DeviceMgVentaView": {"POST": "action.devices_preventivos.manage"},
     "DeviceMgReactivarView": {"POST": "action.devices_preventivos.manage"},
@@ -422,7 +452,7 @@ VIEW_PERMISSION_MATRIX = {
     "PreventivoClientesListView": {"GET": "page.devices_preventivos"},
     "CustomerPreventivoPlanView": {"POST": "action.devices_preventivos.manage", "PATCH": "action.devices_preventivos.manage"},
     "CustomerPreventivoRevisionesView": {"GET": "page.devices_preventivos", "POST": "action.devices_preventivos.manage"},
-    "PreventivoRevisionDetailView": {"GET": "page.devices_preventivos"},
+    "PreventivoRevisionDetailView": {"GET": "page.devices_preventivos", "PATCH": "action.devices_preventivos.manage"},
     "PreventivoRevisionItemsView": {"POST": "action.devices_preventivos.manage"},
     "PreventivoRevisionItemDetailView": {"PATCH": "action.devices_preventivos.manage"},
     "PreventivoRevisionCerrarView": {"POST": "action.devices_preventivos.manage"},

@@ -1,0 +1,32 @@
+{
+  "environment": "TEST",
+  "company": "SEPID",
+  "database": "SBDPSEP",
+  "local_database": "test_nexora_repuestos_validation",
+  "article": "NXTNPRT",
+  "deposit": "VAL",
+  "before": "1.0",
+  "documents": [
+    {
+      "origin": "NEXORA-REP-9301115940595-SAL-VAL",
+      "type": "SAL",
+      "document_id": "13985",
+      "document_number": "98549692",
+      "quantity": "-1",
+      "quantity_um2": "-1",
+      "verified": true
+    },
+    {
+      "origin": "NEXORA-REP-9301115940596-ENT-VAL",
+      "type": "ENT",
+      "document_id": "13986",
+      "document_number": "93616155",
+      "quantity": "1",
+      "quantity_um2": "1",
+      "verified": true
+    }
+  ],
+  "after": "1.0",
+  "restored": true,
+  "checked_at": "2026-10-22T12:31:56.821606+00:00"
+}

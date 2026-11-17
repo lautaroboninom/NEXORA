@@ -19,13 +19,12 @@ test("el menú reducido es sólo para el rol técnico", () => {
   assert.equal(usesTechMenu(null), false);
 });
 
-test("el técnico ve sus tres colas y las dos herramientas de taller", () => {
+test("el técnico ve sus tres colas y Repuestos", () => {
   assert.deepEqual(pathsOf(tecnico), [
     "/tecnico",
     "/pendientes",
     "/pendientes-reparacion",
     "/catalogo/repuestos",
-    "/buscar-ns",
   ]);
 });
 
@@ -40,6 +39,8 @@ test("las pantallas de supervisión, administración y logística quedan fuera d
     "/clientes",
     "/ingresos/historico",
     "/equipos",
+    // Los buscadores están en el inicio.
+    "/buscar-ns",
     "/buscar-accesorio",
   ]) {
     assert.equal(paths.has(oculta), false, `${oculta} no debería estar en el menú del técnico`);
@@ -47,8 +48,8 @@ test("las pantallas de supervisión, administración y logística quedan fuera d
 });
 
 test("un ítem sin permiso no aparece, y la sección vacía tampoco", () => {
-  // Técnico al que le sacaron repuestos y los buscadores: la sección Taller entera se cae.
-  const sinTaller = { rol: "tecnico", permissions: { "page.spare_parts": false, "page.home_search": false } };
+  // Técnico al que le sacaron repuestos: la sección Taller entera se cae.
+  const sinTaller = { rol: "tecnico", permissions: { "page.spare_parts": false } };
   const secciones = techSidebarSections(sinTaller);
   assert.deepEqual(secciones.map((s) => s.title), ["Servicio técnico"]);
 });

@@ -61,6 +61,22 @@ NOTIFICATION_CATALOG = [
         "allowed_roles": DELIVERY_NOTIFICATION_ROLES,
     },
     {
+        "key": "sales_order_delivery_pending",
+        "label": "Remito sin «Entregar»",
+        "description": "Recordatorio de cada mañana con las órdenes que tienen el remito emitido y todavía no se marcaron entregadas.",
+        "group": "Órdenes de entrega",
+        "default_roles": ["recepcion"],
+        "allowed_roles": DELIVERY_NOTIFICATION_ROLES,
+    },
+    {
+        "key": "sales_order_swap_destination_pending",
+        "label": "Cambio de equipos sin destino",
+        "description": "Orden de cambio con equipos recibidos en parte de pago que esperan su destino.",
+        "group": "Órdenes de entrega",
+        "default_roles": ["jefe", "admin"],
+        "allowed_roles": MANAGEMENT_NOTIFICATION_ROLES,
+    },
+    {
         "key": "route_stop_created",
         "label": "Nueva parada de Hoja de ruta",
         "description": "Parada agregada a la agenda diaria de entregas.",
@@ -194,6 +210,16 @@ NOTIFICATION_CATALOG = [
         # entregar y sólo falta la orden de salida.
         "default_roles": ["recepcion", "tecnico", "jefe"],
         "allowed_roles": (*MANAGEMENT_NOTIFICATION_ROLES, "recepcion", "tecnico"),
+    },
+    {
+        "key": "reparacion_movivac",
+        "label": "Movi-vac reparado",
+        "description": "Se terminó la reparación de un aspirador Movi-vac, con los repuestos del presupuesto.",
+        "group": "Producción",
+        # Nadie lo recibe por defecto: es para quien lleva el stock de repuestos
+        # de los Movi-vac, que lo prende en su configuración.
+        "default_roles": [],
+        "allowed_roles": (*MANAGEMENT_NOTIFICATION_ROLES, "tecnico"),
     },
     {
         "key": "solicitud_baja",

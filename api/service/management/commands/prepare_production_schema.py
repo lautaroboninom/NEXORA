@@ -24,6 +24,7 @@ SCHEMA_COMMANDS: tuple[tuple[str, dict], ...] = (
     ("apply_delivery_remito_jobs_schema", {}),
     ("apply_route_sheet_schema", {}),
     ("apply_bejerman_purchase_entries_schema", {}),
+    ("apply_repuestos_bejerman_schema", {}),
     ("apply_bejerman_user_credentials_schema", {}),
     ("apply_user_permissions_schema", {}),
     ("apply_users_admin_schema", {}),
@@ -77,6 +78,7 @@ SCHEMA_COMMANDS: tuple[tuple[str, dict], ...] = (
     # que es lo único que permite devolverlo exactamente ahí cuando el titular vuelve.
     ("apply_suplencias_schema", {}),
     ("apply_technical_interventions_schema", {}),
+    ("apply_production_orders_schema", {}),
 )
 
 

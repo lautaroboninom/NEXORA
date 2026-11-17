@@ -1,5 +1,6 @@
 from unittest import skipUnless
 
+from django.core.management import call_command
 from django.db import connection
 from django.test import TestCase
 from rest_framework.test import APIClient
@@ -367,6 +368,45 @@ class DevicesListViewAPITest(TestCase):
         self.assertIn(self.device_id, cliente_ids)
         self.assertIn(self.device_oxi_id, cliente_ids)
         self.assertNotIn(self.device_mg_id, cliente_ids)
+
+    def test_devices_list_unifies_sold_mg_with_customer_property(self):
+        call_command("apply_mg_sale_schema", verbosity=0)
+        call_command("apply_historical_corrections_schema", verbosity=0)
+        with connection.cursor() as cur:
+            cur.execute(
+                "INSERT INTO customers(cod_empresa, razon_social) VALUES (%s,%s)",
+                ["MGBIO", "MG BIO"],
+            )
+            mg_owner_id = self._last_id(cur, "customers")
+            sold_ids = []
+            for customer_id, number in ((self.customer_cli_id, "7991"), (mg_owner_id, "7992")):
+                cur.execute(
+                    """
+                    INSERT INTO devices(customer_id, numero_serie, numero_interno, mg_estado)
+                    VALUES (%s,%s,%s,'inactivo_venta')
+                    """,
+                    [customer_id, f"SER-SOLD-{number}", f"MG {number}"],
+                )
+                sold_ids.append(self._last_id(cur, "devices"))
+
+        customer_ids = {self.device_id, self.device_oxi_id, *sold_ids}
+        self.assertEqual(self._list_ids(propiedad="cliente"), customer_ids)
+        self.assertEqual(self._list_ids(propiedad="mg_historico"), customer_ids)
+        self.assertEqual(self._list_ids(propiedad="mg"), {self.device_mg_id})
+
+        response = self.client.get("/api/equipos/", {"page_size": 20, "sort": "propiedad"})
+        self.assertEqual(response.status_code, 200, response.data)
+        items = response.data["items"]
+        self.assertEqual(
+            [int(item["id"]) for item in items],
+            [self.device_mg_id, *sorted(customer_ids)],
+        )
+        sold_rows = [item for item in items if int(item["id"]) in sold_ids]
+        self.assertEqual(len(sold_rows), 2)
+        for item in sold_rows:
+            self.assertEqual(item["mg_estado"], "inactivo_venta")
+            self.assertTrue(item["mg_inactivo_venta"])
+            self.assertIn(item["numero_interno"], {"MG 7991", "MG 7992"})
 
     def test_devices_list_sort_is_stable_across_pages_and_invalid_sort_falls_back(self):
         first = self.client.get("/api/equipos/", {"page_size": 1, "page": 1, "sort": "marca"})

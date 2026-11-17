@@ -97,6 +97,20 @@ services:
     mem_reservation: 256m
     restart: unless-stopped
 
+  repuestos-sync:
+    image: nexora-backend:latest
+    env_file: .env.prod
+    environment:
+      - DJANGO_SETTINGS_MODULE=app.settings_prod
+      - TZ=${TZ:-America/Argentina/Buenos_Aires}
+    depends_on:
+      api:
+        condition: service_healthy
+    command: python manage.py run_repuestos_bejerman_sync --interval 10
+    init: true
+    mem_limit: 768m
+    restart: unless-stopped
+
   bejerman-articulos-sync:
     image: nexora-backend:latest
     container_name: nexora-bejerman-articulos-sync

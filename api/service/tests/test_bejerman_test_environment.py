@@ -140,8 +140,8 @@ class BejermanTestEnvironmentTests(SimpleTestCase):
     def test_scenario_all_respeta_los_comprobantes_definidos_por_empresa(self):
         self.assertEqual(
             _scenarios_for_company(assert_smoke_target("SEPID"), "all"),
-            ("emission", "manual", "rt-valued"),
+            ("emission", "manual", "rt-valued", "rt-exempt"),
         )
-        self.assertEqual(_scenarios_for_company(assert_smoke_target("MGBIO"), "all"), ("rt-valued",))
+        self.assertEqual(_scenarios_for_company(assert_smoke_target("MGBIO"), "all"), ("rt-valued", "rt-exempt"))
         with self.assertRaisesRegex(CommandError, "no está definido para MGBIO"):
             _scenarios_for_company(assert_smoke_target("MGBIO"), "emission")

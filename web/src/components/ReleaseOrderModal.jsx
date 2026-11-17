@@ -142,7 +142,7 @@ export default function ReleaseOrderModal({
       : needsCharge && !chargeValid
         ? "Ingresá el importe neto del presupuesto rechazado."
         : needsSerial && !swapState.hasSwap
-          ? "Registrá el cambio de equipo: falta elegir el equipo que se entrega."
+          ? "La resolución “cambio” necesita un cambio de equipo registrado: armá la orden de cambio de equipos o registrá la parte de pago desde la OS."
           : "";
   const canConfirm = Boolean(flow.canSubmit && !validationError && !saving && !manualPrint?.blob);
 
@@ -251,7 +251,11 @@ export default function ReleaseOrderModal({
                   disabled={!canEditResolution || saving}
                 >
                   <option value="">Seleccionar resolución</option>
-                  {RESOLUCION_OPTIONS.map((option) => (
+                  {/* "Cambio" no se elige acá: lo deja la orden de cambio de equipos o la
+                      parte de pago. Sólo se muestra si la OS ya la tiene (cambios viejos). */}
+                  {RESOLUCION_OPTIONS.filter(
+                    (option) => option.value !== RESOLUCION.CAMBIO || currentResolution === RESOLUCION.CAMBIO
+                  ).map((option) => (
                     <option key={option.value} value={option.value}>
                       {option.label}
                     </option>
@@ -267,7 +271,7 @@ export default function ReleaseOrderModal({
                       <div className="text-gray-900">{swapSummary}</div>
                     ) : (
                       <div className="text-amber-800">
-                        Todavía no está registrado qué equipo se entrega.
+                        Esta OS no tiene un cambio de equipo registrado.
                       </div>
                     )}
                     {canSwapDevice ? (
@@ -277,7 +281,7 @@ export default function ReleaseOrderModal({
                         onClick={() => setSwapModalOpen(true)}
                         disabled={saving}
                       >
-                        {swapState.hasSwap ? "Ver / editar cambio" : "Registrar cambio de equipo"}
+                        {swapState.hasSwap ? "Ver cambio de equipo" : "Parte de pago u orden de cambio"}
                       </button>
                     ) : (
                       <div className="mt-1 text-xs text-gray-600">

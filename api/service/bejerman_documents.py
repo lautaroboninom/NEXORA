@@ -12,6 +12,18 @@ REGISTERED_NO_PDF_CODES = frozenset({REGISTERED_REMITO_NO_PDF_CODE, RIS_REGISTER
 
 REMITO_COMPROBANTE_TYPES = ("RT", "RD", "RTA", "RTN", "RSS", "RIS", "RDA", "RDN")
 
+# Bonificación por renglón de los comprobantes de venta (SegDetV): el código sale del maestro
+# BonDtoXArt y la tasa y el importe llevan signo; en negativo descuentan y en positivo recargan.
+# Es lo que graba Bejerman al elegir «D - Descuento %», el único código que existe en SEPID y
+# en MGBIO. Sin código y en positivo, la factura que Cobranzas arma desde el remito copia la
+# tasa y la suma en vez de descontarla (RT R 00004-00005662, 12/11/2026).
+LINE_DISCOUNT_BONIFICATION_CODE = "D"
+
+
+def bejerman_line_discount(value: Any) -> Any:
+    """Pasa un descuento de NEXORA (positivo) al signo con que lo guarda Bejerman."""
+    return -value if value > 0 else value
+
 
 def clean_text(value: Any) -> str:
     return str(value or "").strip()

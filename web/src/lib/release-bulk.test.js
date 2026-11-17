@@ -14,7 +14,7 @@ test("deja pasar los estados listos para liberar", () => {
   const rows = [
     { id: 1, estado: "reparado", presupuesto_estado: "aprobado" },
     { id: 2, estado: "controlado_sin_defecto", presupuesto_estado: "no_aplica" },
-    { id: 3, estado: "no_se_repara" },
+    { id: 3, estado: "no_se_repara", presupuesto_estado: "rechazado" },
   ];
   const { ready, blocked } = classifyReleaseSelection(rows);
   assert.deepEqual(ready.map((item) => item.id), [1, 2, 3]);
@@ -59,7 +59,7 @@ test("bloquea una OS lista mientras continúa derivada", () => {
 });
 
 test("una resolución ya cargada alcanza aunque el estado no sea final", () => {
-  const rows = [{ id: 7, estado: "reparar", resolucion: "no_reparado" }];
+  const rows = [{ id: 7, estado: "reparar", resolucion: "no_reparado", presupuesto_estado: "no_aplica" }];
   const { ready } = classifyReleaseSelection(rows);
   assert.deepEqual(ready.map((item) => item.id), [7]);
 });
@@ -133,11 +133,37 @@ test("bloquea un cambio de equipo sin el equipo elegido", () => {
   assert.match(blocked[0].reason, /cambio de equipo/i);
 });
 
-test("deja pasar el cambio ya registrado y la parte de pago", () => {
+test("deja pasar el cambio ya registrado y la parte de pago con destino propio", () => {
   const { ready, blocked } = classifyReleaseSelection([
     { id: 8, estado: "reparado", presupuesto_estado: "aprobado", resolucion: "cambio", serial_cambio: "NS-123", device_cambio_id: 5 },
-    { id: 9, estado: "reparado", presupuesto_estado: "aprobado", resolucion: "cambio", cambio_sin_entrega: true },
+    // Con destino 'parque propio' la OS sigue como reparación interna y se libera hacia STL.
+    { id: 9, estado: "reparado", presupuesto_estado: "no_aplica", resolucion: "reparado", cambio_sin_entrega: true, cambio_destino_viejo: "mg" },
   ]);
   assert.deepEqual(ready.map((item) => item.id), [8, 9]);
   assert.equal(blocked.length, 0);
+});
+
+test("frena la parte de pago que todavía espera su destino", () => {
+  const { ready, blocked } = classifyReleaseSelection([
+    { id: 10, estado: "reparado", presupuesto_estado: "aprobado", resolucion: "cambio", cambio_sin_entrega: true },
+  ]);
+  assert.equal(ready.length, 0);
+  assert.match(blocked[0].reason, /falta definir su destino/);
+});
+
+test("frena la OS reservada por una orden de cambio pendiente de RT", () => {
+  const { ready, blocked } = classifyReleaseSelection([
+    {
+      id: 11,
+      estado: "reparado",
+      presupuesto_estado: "aprobado",
+      resolucion: "reparado",
+      cambio_orden_id: "do-1",
+      cambio_orden_numero: "OE-00042",
+      cambio_orden_aplicada: false,
+    },
+  ]);
+  assert.equal(ready.length, 0);
+  assert.match(blocked[0].reason, /OE-00042/);
+  assert.match(blocked[0].reason, /RT/);
 });

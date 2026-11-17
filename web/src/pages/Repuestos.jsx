@@ -4,16 +4,12 @@ import { normalizeRole } from "../lib/authz";
 import { can, PERMISSION_CODES } from "../lib/permissions";
 import { formatMoney, norm } from "../lib/ui-helpers";
 import { parseSort } from "../lib/table-sort.js";
-import * as XLSX from "xlsx";
+import { downloadXlsx } from "../lib/spreadsheets.js";
 import {
-  getRepuestos,
   getRepuestosConfig,
   getRepuestoDetalle,
-  postRepuesto,
   patchRepuesto,
   patchRepuestosConfig,
-  postRepuestosMovimientoCompra,
-  getRepuestosMovimientos,
   getRepuestosCambios,
   getRepuestosSubrubros,
   postRepuestosSubrubro,
@@ -31,6 +27,22 @@ import {
 } from "../lib/api";
 import { DesktopTableWrap, MobileDataCard, MobileDataField, MobileDataList } from "../components/Responsive.jsx";
 import { MobileSortControl, SortableTh } from "../components/TableSortControls.jsx";
+import RepuestoCreateModal from "../components/RepuestoCreateModal.jsx";
+import RepuestosCompraModal from "../components/RepuestosCompraModal.jsx";
+import RepuestoGestionModal from "../components/RepuestoGestionModal.jsx";
+import RepuestosOperaciones from "../components/RepuestosOperaciones.jsx";
+import RepuestosMovimientosTabla from "../components/RepuestosMovimientosTabla.jsx";
+import { RepuestosFiltros, RepuestosSincronizacion, RepuestoEstado, RepuestoStockResumen } from "../components/RepuestosInventario.jsx";
+import { cantidadRepuesto, getInventarioRepuestos, stockRepuesto } from "../lib/repuestos-api";
+import {
+  codigoOficialRepuesto,
+  cumpleDepositoRepuesto,
+  cumpleDisponibilidadRepuesto,
+  cumpleTipoRepuesto,
+  esRepuestoUsado,
+  etiquetaDeposito,
+  fechaLote,
+} from "../lib/repuestos-inventario.js";
 
 const Input = (p) => <input {...p} className="border rounded p-2 w-full" />;
 
@@ -66,18 +78,6 @@ const Tabs = ({ value, onChange, items }) => (
 );
 
 const formatTs = (s) => (s ? new Date(s).toLocaleString("es-AR") : "-");
-const formatDate = (s) => {
-  if (!s) return "-";
-  const parts = String(s).split("-");
-  if (parts.length !== 3) return String(s);
-  return `${parts[2]}/${parts[1]}/${parts[0]}`;
-};
-const todayLocalISO = () => {
-  const d = new Date();
-  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
-  return d.toISOString().slice(0, 10);
-};
-
 const normalizeEquipoToken = (value) =>
   norm(value).replace(/\s+/g, " ").trim();
 
@@ -125,36 +125,23 @@ const matchEquipoFilter = (filterRaw, estadoRaw) => {
   return entries.some((entry) => matchEquipoEntry(filter, entry));
 };
 
+// La fecha del último conteo la pone el conteo y el vencimiento sale de cada lote en
+// Bejerman: no se editan a mano. Categoría y ubicación ya no se usan.
 const DETAIL_FIELDS = [
   "nombre",
   "tipo_articulo",
-  "categoria",
   "unidad_medida",
   "marca_fabricante",
   "nro_parte",
-  "ubicacion_deposito",
   "estado",
   "notas",
   "fecha_ultima_compra",
-  "fecha_ultimo_conteo",
-  "fecha_vencimiento",
 ];
 
-const EMPTY_ADD_FORM = {
-  subrubro_codigo: "",
-  nombre: "",
-  tipo_articulo: "",
-  categoria: "",
-  nro_parte: "",
-  ubicacion_deposito: "",
-  fecha_vencimiento: "",
-  estado: "",
-  stock_on_hand: "",
-  stock_min: "",
-  multiplicador: "",
-  costo_valor: "",
-  costo_moneda: "USD",
-};
+const TIPO_ARTICULO_OPTIONS = [
+  { value: "nuevo", label: "Nuevo · stock en Bejerman (VAL y SAR)" },
+  { value: "usado", label: "Usado · stock sólo en NEXORA (Taller)" },
+];
 
 const REPUESTOS_SORT_OPTIONS = [
   { value: "codigo", label: "Código" },
@@ -174,16 +161,6 @@ const COST_CURRENCY_OPTIONS = [
   { value: "ARS", label: "$" },
 ];
 
-const buildEmptyCompraForm = () => ({
-  repuesto_input: "",
-  repuesto_id: "",
-  cantidad: "1",
-  fecha_compra: todayLocalISO(),
-  proveedor_input: "",
-  nota: "",
-});
-
-
 /**
  * Repuestos component - Manages spare parts inventory system
  * 
@@ -198,7 +175,7 @@ const buildEmptyCompraForm = () => ({
  * 
  * Role-based access control:
  * - Jefes (managers) and JefeVeedores: Full management access
- * - Tecnicos (technicians): Stock edit access if permitted (24h permissions)
+ * - Tecnicos (technicians): Same access as Jefes while a 24h permission is active (costs aside)
  * - Admins: Cost visibility
  * 
  * Features:
@@ -232,7 +209,7 @@ export default function Repuestos() {
   const { user } = useAuth();
   const role = normalizeRole(user?.rol);
   const isTech = role === "tecnico";
-  const canManage = can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE);
+  const hasManagePermission = can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE);
   const canManage24hPermissions = can(
     user,
     PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE_24H_PERMISSIONS,
@@ -240,13 +217,17 @@ export default function Repuestos() {
   // El mismo permiso con el que el backend manda y acepta costos. Antes el front decidía
   // con otro criterio: el técnico veía la columna vacía y admin no la veía aunque le llegara.
   const canSeeCosts = can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_VIEW_COSTS);
-  const canEditCost = canManage && canSeeCosts;
-  const canManageSubrubros = canManage;
-  const canViewCambios = canManage;
 
   const [items, setItems] = useState([]);
   const [q, setQ] = useState("");
   const [equipo, setEquipo] = useState("");
+  const [subrubroFiltro, setSubrubroFiltro] = useState("");
+  const [tipoFiltro, setTipoFiltro] = useState("");
+  const [depositoFiltro, setDepositoFiltro] = useState("");
+  const [operacionesKey, setOperacionesKey] = useState(0);
+  const [disponibilidadFiltro, setDisponibilidadFiltro] = useState("");
+  const [gestion, setGestion] = useState(null);
+  const [compraInitialItem, setCompraInitialItem] = useState(null);
   const [sort, setSort] = useState("");
   const parsedSort = parseSort(sort);
   const orderBy = parsedSort.field || "codigo";
@@ -257,9 +238,7 @@ export default function Repuestos() {
   const [drafts, setDrafts] = useState({});
   const [detalles, setDetalles] = useState({});
   const [openId, setOpenId] = useState(null);
-  const [movimientos, setMovimientos] = useState([]);
   const [movimientosOpen, setMovimientosOpen] = useState(false);
-  const [movimientosLoading, setMovimientosLoading] = useState(false);
   const [cambios, setCambios] = useState([]);
   const [cambiosOpen, setCambiosOpen] = useState(false);
   const [cambiosLoading, setCambiosLoading] = useState(false);
@@ -281,19 +260,13 @@ export default function Repuestos() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [compraOpen, setCompraOpen] = useState(false);
-  const [compraSaving, setCompraSaving] = useState(false);
-  const [compraForm, setCompraForm] = useState(() => buildEmptyCompraForm());
-  const [compraRepuestoOpen, setCompraRepuestoOpen] = useState(false);
   const [subrubrosOpen, setSubrubrosOpen] = useState(false);
   const [subrubroForm, setSubrubroForm] = useState(() => ({ ...EMPTY_SUBRUBRO_FORM }));
   const [subrubroEditCodigo, setSubrubroEditCodigo] = useState("");
   const [subrubroSaving, setSubrubroSaving] = useState(false);
   const [subrubroDeletingCodigo, setSubrubroDeletingCodigo] = useState("");
-  const [addSaving, setAddSaving] = useState(false);
-  const [addForm, setAddForm] = useState(() => ({ ...EMPTY_ADD_FORM }));
-  const [addEquipoInput, setAddEquipoInput] = useState("");
-  const [addEquipoErr, setAddEquipoErr] = useState("");
   const menuRef = useRef(null);
+  const menuButtonRef = useRef(null);
   const [equipOptionsAll, setEquipOptionsAll] = useState([]);
   const [equipOptionsLoading, setEquipOptionsLoading] = useState(false);
   const [equipOptionsErr, setEquipOptionsErr] = useState("");
@@ -302,19 +275,23 @@ export default function Repuestos() {
   const filtered = useMemo(() => {
     const needle = norm(q);
     const equipoNeedle = (equipo || "").trim();
-    if (!needle && !equipoNeedle) return items;
     return (items || []).filter((it) => {
       if (
         needle &&
         !norm(it?.codigo || "").includes(needle) &&
-        !norm(it?.nombre || "").includes(needle)
+        !norm(it?.bejerman_codigo || "").includes(needle) &&
+        !norm(it?.nombre || "").includes(needle) &&
+        !norm(it?.nro_parte || "").includes(needle)
       ) {
         return false;
       }
-      if (!equipoNeedle) return true;
-      return matchEquipoFilter(equipoNeedle, it?.estado || "");
+      if (subrubroFiltro && it.subrubro_codigo !== subrubroFiltro) return false;
+      if (!cumpleTipoRepuesto(it, tipoFiltro) || !cumpleDepositoRepuesto(it, depositoFiltro)) return false;
+      if (equipoNeedle && !matchEquipoFilter(equipoNeedle, it?.estado || "")) return false;
+      return cumpleDisponibilidadRepuesto(it, disponibilidadFiltro, depositoFiltro);
     });
-  }, [q, equipo, items]);
+  }, [q, equipo, items, subrubroFiltro, tipoFiltro, depositoFiltro, disponibilidadFiltro]);
+  const equiposFiltro = useMemo(() => [...new Set(items.flatMap((item) => parseEquipoLines(item.estado)))].sort((a, b) => a.localeCompare(b, "es")), [items]);
 
   const equipOptionsIndex = useMemo(() => {
     return (equipOptionsAll || []).map((opt) => ({
@@ -345,16 +322,6 @@ export default function Repuestos() {
       .map((opt) => opt.raw);
   }
 
-  const addEquipDropdownOpen = equipOpenId === "add";
-  const addEquipoSuggestions = addEquipDropdownOpen
-    ? filterEquipOptions(addEquipoInput)
-    : [];
-  const addEquipoSuggestionsTop = addEquipoSuggestions.slice(0, 200);
-  const addEquipoMatch = addEquipoInput
-    ? equipOptionsMap.get(normalizeEquipoToken(addEquipoInput))
-    : null;
-  const addEquipoLines = parseEquipoLines(addForm.estado);
-
   const activePerm = useMemo(() => {
     if (!isTech) return null;
     const uid = Number(user?.id || 0);
@@ -362,32 +329,19 @@ export default function Repuestos() {
     return (permisos || []).find((p) => Number(p?.tecnico_id) === uid) || null;
   }, [permisos, isTech, user?.id]);
 
-  const canEditStock = canManage || !!activePerm;
+  // El técnico habilitado por 24 h, o sin vencimiento desde sus permisos, edita la sección igual
+  // que jefatura. Los costos siguen atados a su propio permiso y habilitar o revocar permisos de
+  // 24 h queda en jefatura.
+  const permanentTech = isTech && can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE_PERMANENT);
+  const canManage =
+    hasManagePermission && (["jefe", "jefe_veedor", "jefe_suplente"].includes(role) || !!activePerm || permanentTech);
+  const canEditCost = canManage && canSeeCosts;
+  const canManageSubrubros = canManage;
+  const canViewCambios = canManage;
+  const canEditStock = canManage;
   const canEditDetalle = canEditStock;
   const canDelete = canEditStock;
-  const canAdd = can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_CREATE);
-  const colCount = 6;
-  const compraSelectedRepuesto = useMemo(() => {
-    const byInput = findRepuestoCompraMatch(compraForm.repuesto_input);
-    if (byInput?.id) return byInput;
-    const repId = Number(compraForm.repuesto_id || 0);
-    if (!repId) return null;
-    return (items || []).find((it) => Number(it?.id || 0) === repId) || null;
-  }, [compraForm.repuesto_input, compraForm.repuesto_id, items]);
-  const compraRepuestoSuggestions = useMemo(() => {
-    if (!compraRepuestoOpen) return [];
-    const needle = norm(compraForm.repuesto_input || "");
-    const rows = (items || []).filter((it) => {
-      if (!needle) return true;
-      return (
-        norm(it?.codigo || "").includes(needle) ||
-        norm(it?.nombre || "").includes(needle) ||
-        norm(repuestoOptionLabel(it)).includes(needle)
-      );
-    });
-    return rows.slice(0, 200);
-  }, [compraRepuestoOpen, compraForm.repuesto_input, items]);
-
+  const colCount = 5;
   async function loadConfig() {
     try {
       setErr("");
@@ -415,7 +369,7 @@ export default function Repuestos() {
       const all = [];
       let offset = 0;
       for (let i = 0; i < 50; i++) {
-        const rows = await getRepuestos({
+        const rows = await getInventarioRepuestos({
           limit: pageSize,
           offset,
           order: orderBy,
@@ -470,7 +424,6 @@ export default function Repuestos() {
   }
 
   async function loadSubrubros() {
-    if (!canAdd && !canManageSubrubros) return;
     try {
       setSubrubrosErr("");
       setSubrubrosLoading(true);
@@ -538,9 +491,9 @@ export default function Repuestos() {
       prev.map((row) => {
         if (row.id !== updated.id) return row;
         const next = { ...row, ...updated };
-        const stockOnHand = Number(next.stock_on_hand ?? 0);
+        const stockOnHand = Number(next.stock_bejerman ?? 0);
         const stockMin = Number(next.stock_min ?? 0);
-        next.stock_alerta = stockOnHand <= stockMin;
+        next.stock_alerta = next.disponible != null && Number(next.disponible) <= stockMin;
         next.stock_negativo = stockOnHand < 0;
         const multGeneral = Number(config?.multiplicador_general ?? 0);
         if (next.multiplicador != null && String(next.multiplicador) !== "") {
@@ -597,9 +550,6 @@ export default function Repuestos() {
         tab: "detalle",
         equipoInput: "",
         equipoErr: "",
-        movs: [],
-        movsLoading: false,
-        movsError: "",
       });
     } catch (e) {
       updateDetalleState(id, {
@@ -702,20 +652,6 @@ export default function Repuestos() {
     }
   }
 
-  async function loadMovimientosDetalle(id) {
-    updateDetalleState(id, { movsLoading: true, movsError: "" });
-    try {
-      const rows = await getRepuestosMovimientos({ repuesto_id: id, limit: 50 });
-      updateDetalleState(id, { movs: rows || [], movsLoading: false });
-    } catch (e) {
-      updateDetalleState(id, {
-        movs: [],
-        movsLoading: false,
-        movsError: e?.message || "No se pudieron cargar movimientos",
-      });
-    }
-  }
-
   async function enablePermiso() {
     if (!canManage24hPermissions) return;
     if (!permForm.tecnico_id) {
@@ -769,10 +705,8 @@ export default function Repuestos() {
   }, [canManage24hPermissions, canEditStock, user?.id]);
 
   useEffect(() => {
-    if (canAdd || canManageSubrubros) {
-      loadSubrubros();
-    }
-  }, [canAdd, canManageSubrubros]);
+    loadSubrubros();
+  }, []);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -791,90 +725,13 @@ export default function Repuestos() {
     loadEquipOptionsAll();
   }, [equipOpenId]);
 
-  function resetAddForm() {
-    setAddForm({ ...EMPTY_ADD_FORM });
-    setAddEquipoInput("");
-    setAddEquipoErr("");
-    setEquipOpenId(null);
-  }
-
-  function resetCompraForm() {
-    setCompraForm(buildEmptyCompraForm());
-    setCompraRepuestoOpen(false);
-  }
-
   function resetSubrubroForm() {
     setSubrubroForm({ ...EMPTY_SUBRUBRO_FORM });
     setSubrubroEditCodigo("");
   }
 
-  function repuestoOptionLabel(it) {
-    const code = String(it?.codigo || "").trim();
-    const name = String(it?.nombre || "").trim();
-    if (code && name) return `${code} - ${name}`;
-    return code || name || "";
-  }
-
-  function findRepuestoCompraMatch(value) {
-    const raw = String(value || "").trim();
-    if (!raw) return null;
-    const needle = norm(raw);
-    let byCode = null;
-    let byLabel = null;
-    let byName = null;
-    for (const it of items || []) {
-      if (!byCode && norm(it?.codigo || "") === needle) {
-        byCode = it;
-      }
-      if (!byLabel && norm(repuestoOptionLabel(it)) === needle) {
-        byLabel = it;
-      }
-      if (!byName && norm(it?.nombre || "") === needle) {
-        byName = it;
-      }
-      if (byCode || byLabel || byName) {
-        return byCode || byLabel || byName;
-      }
-    }
-    return null;
-  }
-
-  function updateCompraRepuestoInput(value) {
-    const match = findRepuestoCompraMatch(value);
-    setCompraForm((prev) => ({
-      ...prev,
-      repuesto_input: value,
-      repuesto_id: match?.id ? String(match.id) : "",
-    }));
-  }
-
-  function selectCompraRepuesto(item) {
-    if (!item?.id) return;
-    setCompraForm((prev) => ({
-      ...prev,
-      repuesto_input: repuestoOptionLabel(item),
-      repuesto_id: String(item.id),
-    }));
-    setCompraRepuestoOpen(false);
-  }
-
   function normalizeSubrubroCodeInput(value) {
     return String(value ?? "").replace(/\D/g, "").slice(0, 4);
-  }
-
-  function normalizeIntInput(value) {
-    const raw = String(value ?? "");
-    if (!raw) return "";
-    const cleaned = raw.replace(/[^\d-]/g, "");
-    if (!cleaned) return "";
-    let sign = "";
-    let rest = cleaned;
-    if (cleaned.startsWith("-")) {
-      sign = "-";
-      rest = cleaned.slice(1);
-    }
-    rest = rest.replace(/-/g, "");
-    return `${sign}${rest}`;
   }
 
   function downloadCSV(filename, rows) {
@@ -900,20 +757,8 @@ export default function Repuestos() {
     URL.revokeObjectURL(url);
   }
 
-  function downloadXLSX(filename, rows, sheetName) {
-    const workbook = XLSX.utils.book_new();
-    const worksheet = XLSX.utils.aoa_to_sheet(rows);
-    XLSX.utils.book_append_sheet(workbook, worksheet, sheetName || "Hoja1");
-    const data = XLSX.write(workbook, { bookType: "xlsx", type: "array" });
-    const blob = new Blob([data], {
-      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
+  async function downloadXLSX(filename, rows, sheetName) {
+    await downloadXlsx(filename, rows, { sheetName });
   }
 
   function exportCambiosCSV() {
@@ -931,7 +776,7 @@ export default function Repuestos() {
     downloadCSV("repuestos_cambios.csv", rows);
   }
 
-  function exportRepuestosXLSX() {
+  async function exportRepuestosXLSX() {
     const numOrBlank = (value) => {
       if (value == null || value === "") return "";
       const num = Number(value);
@@ -940,22 +785,35 @@ export default function Repuestos() {
     const rows = [
       [
         "codigo",
+        "codigo_local",
         "nombre",
+        "tipo",
         "multiplicador",
+        "deposito",
         "stock",
+        "reservado",
+        "consumo_pendiente",
+        "disponible",
         "stock_min",
         ...(canSeeCosts ? ["costo_valor", "costo_moneda"] : []),
       ],
       ...(filtered || []).map((it) => [
+        codigoOficialRepuesto(it),
         it.codigo || "",
         it.nombre || "",
+        esRepuestoUsado(it) ? "Usado" : "Nuevo",
         numOrBlank(it.multiplicador_aplicado ?? it.multiplicador ?? ""),
-        numOrBlank(it.stock_on_hand ?? ""),
+        depositoFiltro ? etiquetaDeposito(depositoFiltro) : esRepuestoUsado(it) ? "Taller" : "VAL + SAR",
+        numOrBlank(esRepuestoUsado(it) ? stockRepuesto(it, depositoFiltro).stock_local : stockRepuesto(it, depositoFiltro).stock_bejerman),
+        numOrBlank(stockRepuesto(it, depositoFiltro).reservado_nexora),
+        numOrBlank(stockRepuesto(it, depositoFiltro).consumo_pendiente),
+        numOrBlank(stockRepuesto(it, depositoFiltro).disponible),
         numOrBlank(it.stock_min ?? ""),
         ...(canSeeCosts ? [numOrBlank(it.costo_valor ?? ""), it.costo_moneda || ""] : []),
       ]),
     ];
-    downloadXLSX("repuestos_filtrados.xlsx", rows, "Repuestos");
+    try { await downloadXLSX("repuestos_filtrados.xlsx", rows, "Repuestos"); }
+    catch (e) { setErr(e.message || "No se pudo exportar el inventario."); }
   }
 
   function addEquipoLine(repuestoId, value) {
@@ -990,31 +848,6 @@ export default function Repuestos() {
     });
   }
 
-  function addEquipoLineToAdd(value) {
-    const nextValue = (value || "").trim();
-    if (!nextValue) return;
-    setAddForm((prev) => {
-      const lines = parseEquipoLines(prev.estado);
-      const normalizedNext = normalizeEquipoToken(nextValue);
-      if (!lines.some((line) => normalizeEquipoToken(line) === normalizedNext)) {
-        lines.push(nextValue);
-      }
-      return { ...prev, estado: lines.join("\n") };
-    });
-    setAddEquipoInput("");
-    setAddEquipoErr("");
-  }
-
-  function removeAddEquipoLine(value) {
-    const normalized = normalizeEquipoToken(value);
-    setAddForm((prev) => {
-      const lines = parseEquipoLines(prev.estado).filter(
-        (line) => normalizeEquipoToken(line) !== normalized
-      );
-      return { ...prev, estado: lines.join("\n") };
-    });
-  }
-
   function updateDraft(id, key, value) {
     setDrafts((prev) => ({
       ...prev,
@@ -1025,9 +858,7 @@ export default function Repuestos() {
     }));
   }
 
-  function stopRowClick(event) {
-    event.stopPropagation();
-  }
+
 
   function updateDetalleDraft(id, key, value) {
     setDetalles((prev) => {
@@ -1081,7 +912,6 @@ export default function Repuestos() {
     const d = drafts[it.id];
     if (!d) return false;
     const cmp = (a, b) => String(a ?? "") !== String(b ?? "");
-    if (canEditStock && "stock_on_hand" in d && cmp(d.stock_on_hand, it.stock_on_hand)) return true;
     if (canManage && "stock_min" in d && cmp(d.stock_min, it.stock_min)) return true;
     if (canManage && "multiplicador" in d && cmp(d.multiplicador, it.multiplicador)) return true;
     return false;
@@ -1111,7 +941,6 @@ export default function Repuestos() {
     if (!canEditStock && !canManage) return;
     const d = drafts[it.id] || {};
     const payload = {};
-    if (canEditStock && "stock_on_hand" in d) payload.stock_on_hand = d.stock_on_hand;
     if (canManage && "stock_min" in d) payload.stock_min = d.stock_min;
     if (canManage && "multiplicador" in d) {
       payload.multiplicador = d.multiplicador === "" ? null : d.multiplicador;
@@ -1141,66 +970,26 @@ export default function Repuestos() {
     }
   }
 
-  async function saveAdd() {
-    if (!canAdd) return;
-    const subrubroCodigo = (addForm.subrubro_codigo || "").trim();
-    const nombre = (addForm.nombre || "").trim();
-    if (!subrubroCodigo || !nombre) {
-      setErr("Subrubro y nombre requeridos");
-      return;
+  async function handleRepuestoCreated(created) {
+    setErr("");
+    setMenuOpen(false);
+    await loadRepuestos();
+    if (created?.id) {
+      setOpenId(created.id);
+      updateDetalleState(created.id, {
+        data: created,
+        draft: buildDetalleDraft(created),
+        proveedoresDraft: buildProveedoresDraft(created),
+        tab: "detalle",
+        equipoInput: "",
+        equipoErr: "",
+      });
     }
-    const payload = { subrubro_codigo: subrubroCodigo, nombre };
-    if (addForm.stock_on_hand !== "") payload.stock_on_hand = addForm.stock_on_hand;
-    if (canManage) {
-      if (addForm.stock_min !== "") payload.stock_min = addForm.stock_min;
-      if (addForm.multiplicador !== "") payload.multiplicador = addForm.multiplicador;
-      if (addForm.tipo_articulo.trim()) payload.tipo_articulo = addForm.tipo_articulo.trim();
-      if (addForm.categoria.trim()) payload.categoria = addForm.categoria.trim();
-      if (addForm.nro_parte.trim()) payload.nro_parte = addForm.nro_parte.trim();
-      if (addForm.ubicacion_deposito.trim()) {
-        payload.ubicacion_deposito = addForm.ubicacion_deposito.trim();
-      }
-      if (addForm.fecha_vencimiento) payload.fecha_vencimiento = addForm.fecha_vencimiento;
-      const equipos = parseEquipoLines(addForm.estado);
-      if (equipos.length) payload.estado = equipos.join("\n");
-    }
-    if (canEditCost && addForm.costo_valor !== "") {
-      payload.costo_valor = addForm.costo_valor;
-      payload.costo_moneda = addForm.costo_moneda || "USD";
-    }
-
-    try {
-      setAddSaving(true);
-      setErr("");
-      setMsg("");
-      const created = await postRepuesto(payload);
-      resetAddForm();
-      setAddOpen(false);
-      setMenuOpen(false);
-      await loadRepuestos();
-      if (created?.id) {
-        setOpenId(created.id);
-        updateDetalleState(created.id, {
-          data: created,
-          draft: buildDetalleDraft(created),
-          proveedoresDraft: buildProveedoresDraft(created),
-          tab: "detalle",
-          equipoInput: "",
-          equipoErr: "",
-          movs: [],
-          movsLoading: false,
-          movsError: "",
-        });
-      }
-      setMsg("Repuesto creado");
-    } catch (e) {
-      setErr(e?.message || "No se pudo crear repuesto");
-    } finally {
-      setAddSaving(false);
-    }
+    setMsg("Repuesto creado");
   }
 
   function startEditSubrubro(subrubro) {
+    if (subrubro.fuente === "bejerman") return;
     setSubrubroEditCodigo(subrubro.codigo || "");
     setSubrubroForm({
       codigo: subrubro.codigo || "",
@@ -1243,6 +1032,7 @@ export default function Repuestos() {
   async function handleDeleteSubrubro(codigo) {
     if (!canManageSubrubros) return;
     const row = (subrubros || []).find((s) => s.codigo === codigo);
+    if (row?.fuente === "bejerman") return;
     const ok = window.confirm(
       `¿Eliminar subrubro ${codigo}${row?.nombre ? ` - ${row.nombre}` : ""}?`
     );
@@ -1252,9 +1042,6 @@ export default function Repuestos() {
       setSubrubrosErr("");
       await deleteRepuestosSubrubro(codigo);
       await loadSubrubros();
-      if (addForm.subrubro_codigo === codigo) {
-        setAddForm((prev) => ({ ...prev, subrubro_codigo: "" }));
-      }
       if (subrubroEditCodigo === codigo) {
         resetSubrubroForm();
       }
@@ -1266,119 +1053,9 @@ export default function Repuestos() {
     }
   }
 
-  async function saveCompra() {
-    if (!canEditStock) return;
-    const repuestoInput = (compraForm.repuesto_input || "").trim();
-    const repuestoMatch = findRepuestoCompraMatch(repuestoInput);
-    const repuestoId = repuestoMatch?.id
-      ? Number(repuestoMatch.id)
-      : Number(compraForm.repuesto_id || 0);
-    if (!repuestoId) {
-      setErr("Seleccione un repuesto válido");
-      return;
-    }
-
-    const qtyRaw = String(compraForm.cantidad ?? "").trim();
-    if (!/^\d+$/.test(qtyRaw)) {
-      setErr("La cantidad debe ser un entero mayor a 0");
-      return;
-    }
-    const cantidad = Number(qtyRaw);
-    if (!Number.isInteger(cantidad) || cantidad <= 0) {
-      setErr("La cantidad debe ser un entero mayor a 0");
-      return;
-    }
-
-    const fechaCompra = (compraForm.fecha_compra || "").trim();
-    if (!fechaCompra) {
-      setErr("Fecha de compra requerida");
-      return;
-    }
-
-    const payload = {
-      repuesto_id: repuestoId,
-      cantidad,
-      fecha_compra: fechaCompra,
-    };
-    const proveedorInput = (compraForm.proveedor_input || "").trim();
-    if (proveedorInput) {
-      const provMatch = (proveedores || []).find(
-        (p) => norm(p?.nombre || "") === norm(proveedorInput)
-      );
-      if (provMatch?.id) {
-        payload.proveedor_id = Number(provMatch.id);
-      } else {
-        payload.proveedor_nombre = proveedorInput;
-      }
-    }
-    const nota = (compraForm.nota || "").trim();
-    if (nota) payload.nota = nota;
-
-    try {
-      setCompraSaving(true);
-      setErr("");
-      setMsg("");
-      const res = await postRepuestosMovimientoCompra(payload);
-      const repuestoUpdated = res?.repuesto || null;
-      const movimiento = res?.movimiento || null;
-
-      if (repuestoUpdated?.id) {
-        applyItemUpdate(repuestoUpdated);
-        setDetalles((prev) => {
-          const st = prev[repuestoUpdated.id];
-          if (!st) return prev;
-          const next = {
-            ...st,
-            data: repuestoUpdated,
-            draft: buildDetalleDraft(repuestoUpdated),
-            proveedoresDraft: buildProveedoresDraft(repuestoUpdated),
-          };
-          if (movimiento) {
-            const current = Array.isArray(st.movs) ? st.movs : [];
-            const merged = [movimiento, ...current.filter((m) => m?.id !== movimiento.id)];
-            next.movs = merged.slice(0, 50);
-          }
-          return { ...prev, [repuestoUpdated.id]: next };
-        });
-      } else {
-        await loadRepuestos();
-      }
-
-      if (movimiento) {
-        setMovimientos((prev) => {
-          const current = Array.isArray(prev) ? prev : [];
-          const merged = [movimiento, ...current.filter((m) => m?.id !== movimiento.id)];
-          return merged.slice(0, 100);
-        });
-      }
-
-      if (payload.proveedor_nombre) {
-        await loadProveedores();
-      }
-
-      setCompraOpen(false);
-      resetCompraForm();
-      setMsg("Compra registrada");
-    } catch (e) {
-      setErr(e?.message || "No se pudo registrar compra");
-    } finally {
-      setCompraSaving(false);
-    }
-  }
-
-  async function loadMovimientos() {
-    try {
-      setErr("");
-      setMovimientosLoading(true);
-      setMovimientosOpen(true);
-      const rows = await getRepuestosMovimientos({ limit: 100 });
-      setMovimientos(rows || []);
-    } catch (e) {
-      setErr(e?.message || "No se pudo cargar movimientos");
-      setMovimientos([]);
-    } finally {
-      setMovimientosLoading(false);
-    }
+  function loadMovimientos() {
+    setErr("");
+    setMovimientosOpen(true);
   }
 
   async function loadCambios() {
@@ -1399,8 +1076,12 @@ export default function Repuestos() {
 
   async function handleDeleteRepuesto(id) {
     if (!canDelete) return;
+    const ficha = items.find((item) => item.id === id);
+    if (ficha?.bejerman_vinculado) return;
     const ok = window.confirm(
-      "¿Eliminar este repuesto? Esta acción lo eliminará del catálogo y liberará el código para reutilizarlo."
+      esRepuestoUsado(ficha)
+        ? "¿Desactivar esta ficha de usado? Se ocultará del catálogo y se conservarán sus movimientos. El taller tiene que estar en 0."
+        : "¿Desactivar esta ficha provisional? Se ocultará del catálogo y se conservarán sus referencias históricas."
     );
     if (!ok) return;
     try {
@@ -1409,7 +1090,7 @@ export default function Repuestos() {
       await deleteRepuesto(id);
       setOpenId(null);
       await loadRepuestos();
-      setMsg("Repuesto eliminado");
+      setMsg("Ficha provisional desactivada");
     } catch (e) {
       setErr(e?.message || "No se pudo eliminar repuesto");
     }
@@ -1417,10 +1098,15 @@ export default function Repuestos() {
 
   return (
     <div>
-      <div className="flex items-center justify-between gap-3 mb-2">
-        <h1 className="text-2xl font-bold">Repuestos</h1>
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold text-slate-900">Repuestos</h1>
+        <div className="ml-auto flex flex-wrap gap-2">
+          {canManage && <button type="button" className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-blue-700" onClick={() => { setCompraInitialItem(null); setCompraOpen(true); }}>Registrar compra</button>}
+          {canManage && <button type="button" className="rounded-lg border bg-white px-3 py-2 text-sm" onClick={() => setAddOpen(true)}>Agregar repuesto</button>}
+        </div>
         <div className="relative" ref={menuRef}>
           <button
+            ref={menuButtonRef}
             className="px-3 py-2 border rounded text-sm"
             type="button"
             onClick={() => setMenuOpen((prev) => !prev)}
@@ -1439,12 +1125,12 @@ export default function Repuestos() {
               >
                 Movimientos
               </button>
-              {canEditStock && (
+              {canManage && (
                 <button
                   className="w-full text-left px-3 py-2 text-sm hover:bg-gray-50"
                   type="button"
                   onClick={() => {
-                    resetCompraForm();
+                    setCompraInitialItem(null);
                     setCompraOpen(true);
                     setAddOpen(false);
                     setSubrubrosOpen(false);
@@ -1454,7 +1140,7 @@ export default function Repuestos() {
                   Registrar compra
                 </button>
               )}
-              {canAdd && (
+              {canManage && (
                 <button
                   className="w-full text-left px-3 py-2 text-sm hover:bg-gray-50"
                   type="button"
@@ -1502,17 +1188,20 @@ export default function Repuestos() {
         </div>
       </div>
       <p className="text-sm text-gray-600 mb-4">
-        Stock con alerta y precios de venta basados en costo normalizado a ARS *
-        multiplicador. El stock puede quedar negativo.
+        Inventario de repuestos, compras y disponibilidad por depósito. Los códigos de artículo vinculan NEXORA con Bejerman.
       </p>
 
       {err && <div className="bg-red-100 text-red-700 p-2 rounded mb-2">{err}</div>}
       {msg && <div className="bg-green-100 text-green-700 p-2 rounded mb-2">{msg}</div>}
 
+      <RepuestosSincronizacion canManage={canManage} onUpdated={loadRepuestos} />
+      <RepuestosOperaciones canManage={canManage} items={items} onUpdated={loadRepuestos} refreshKey={operacionesKey} />
+      <details className="mb-4 rounded-xl border border-slate-200 bg-white px-4 pt-3">
+        <summary className="mb-3 cursor-pointer text-sm font-medium text-slate-600">Configuración comercial y permisos de edición</summary>
       <div className="border rounded p-3 mb-4">
         <div className="flex flex-col md:flex-row md:items-end gap-3">
           <div className="flex-1">
-            <label className="text-sm block mb-1">Dolar (ARS)</label>
+            <label className="text-sm block mb-1">Dólar (ARS)</label>
             <Input
               type="number"
               step="1"
@@ -1565,11 +1254,16 @@ export default function Repuestos() {
 
       <div className="border rounded p-3 mb-4">
         <div className="flex items-start justify-between gap-3 mb-2">
-          <div className="font-medium">Permisos de conteo</div>
+          <div className="font-medium">Permisos de edición por 24 h</div>
           {isTech && activePerm && (
             <Chip tone="green">Edición habilitada hasta {formatTs(activePerm.expires_at)}</Chip>
           )}
         </div>
+        <p className="text-xs text-gray-500 mb-2">
+          El técnico habilitado edita Repuestos igual que un jefe: compras, vínculo con Bejerman,
+          mínimos, multiplicadores, proveedores, subrubros y configuración comercial. Los costos
+          dependen de su permiso propio.
+        </p>
         {permisosErr && (
           <div className="bg-red-100 text-red-700 p-2 rounded mb-2">
             {permisosErr}
@@ -1659,42 +1353,19 @@ export default function Repuestos() {
               </div>
             ) : (
               <div className="flex items-center gap-2">
-                <Chip>Edición de stock no habilitada</Chip>
-                <span>Contacta a un jefe para habilitar conteo.</span>
+                <Chip>Edición no habilitada</Chip>
+                <span>Pedile a un jefe que te habilite la edición.</span>
               </div>
             )}
           </div>
         )}
       </div>
 
+      </details>
+
       <div className="border rounded p-3">
-        <div className="flex flex-col md:flex-row md:items-center gap-3 mb-3">
-          <div className="flex-1 space-y-2">
-            <Input
-              placeholder="Buscar por codigo o nombre"
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-            />
-            <Input
-              placeholder="Equipo (Marca | Modelo | Variante)"
-              value={equipo}
-              onChange={(e) => setEquipo(e.target.value)}
-            />
-          </div>
-          <div className="text-xs text-gray-500">
-            {loading ? "Cargando..." : `${filtered.length} repuestos`}
-          </div>
-          <div className="flex items-center gap-2 md:ml-auto">
-            <button
-              className="px-3 py-2 border rounded text-sm"
-              type="button"
-              onClick={exportRepuestosXLSX}
-              disabled={!filtered.length}
-            >
-              Exportar Excel
-            </button>
-          </div>
-        </div>
+        <RepuestosFiltros q={q} setQ={setQ} tipo={tipoFiltro} setTipo={setTipoFiltro} equipo={equipo} setEquipo={setEquipo} subrubro={subrubroFiltro} setSubrubro={setSubrubroFiltro} deposito={depositoFiltro} setDeposito={setDepositoFiltro} disponibilidad={disponibilidadFiltro} setDisponibilidad={setDisponibilidadFiltro} subrubros={subrubros} equipos={equiposFiltro} count={filtered.length} total={items.length} loading={loading} onReload={loadRepuestos} onExport={exportRepuestosXLSX} />
+        <p className="mb-4 text-xs text-slate-500">Nuevos: el stock legal es el de Bejerman (VAL y SAR); el disponible descuenta las reservas de NEXORA y las salidas pendientes, y suma los ajustes por conteo que todavía no se registraron. Un conteo con diferencia genera una entrada o salida en Bejerman por conteo físico. Usados: el stock está sólo en NEXORA, en el taller, y el conteo lo actualiza.</p>
 
         {canManageSubrubros && subrubrosOpen && (
           <div className="border rounded p-3 bg-gray-50 mb-3">
@@ -1780,9 +1451,9 @@ export default function Repuestos() {
                   {subrubros.map((s) => (
                     <tr key={s.codigo} className="border-t bg-white">
                       <td className="p-2">{s.codigo}</td>
-                      <td className="p-2">{s.nombre}</td>
+                      <td className="p-2">{s.nombre}{s.fuente === "bejerman" && <span className="ml-2 rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-blue-700">Bejerman</span>}</td>
                       <td className="p-2">
-                        <div className="flex items-center justify-end gap-3">
+                        {s.fuente === "bejerman" ? <div className="text-right text-xs text-slate-500">Se actualiza desde Bejerman</div> : <div className="flex items-center justify-end gap-3">
                           <button
                             className="text-blue-700 underline disabled:opacity-60"
                             type="button"
@@ -1799,7 +1470,7 @@ export default function Repuestos() {
                           >
                             {subrubroDeletingCodigo === s.codigo ? "Eliminando..." : "Borrar"}
                           </button>
-                        </div>
+                        </div>}
                       </td>
                     </tr>
                   ))}
@@ -1823,332 +1494,16 @@ export default function Repuestos() {
           </div>
         )}
 
-        {canAdd && addOpen && (
-          <div className="border rounded p-3 bg-gray-50 mb-3">
-            <div className="flex items-center justify-between mb-3">
-              <div className="font-medium text-sm">Agregar repuesto</div>
-              <button
-                className="text-xs text-gray-500 underline"
-                type="button"
-                onClick={() => {
-                  setAddOpen(false);
-                  resetAddForm();
-                }}
-              >
-                Cerrar
-              </button>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div>
-                <label className="text-xs text-gray-500">Subrubro *</label>
-                <select
-                  className="border rounded p-2 w-full"
-                  value={addForm.subrubro_codigo}
-                  onChange={(e) =>
-                    setAddForm((s) => ({ ...s, subrubro_codigo: e.target.value }))
-                  }
-                >
-                  <option value="">Seleccionar subrubro</option>
-                  {subrubros.map((s) => (
-                    <option key={s.codigo} value={s.codigo}>
-                      {s.codigo} - {s.nombre}
-                    </option>
-                  ))}
-                </select>
-                <div className="text-xs text-gray-500 mt-1">
-                  El código se asigna automáticamente con el próximo disponible.
-                </div>
-                {subrubrosLoading && (
-                  <div className="text-xs text-gray-500 mt-1">Cargando subrubros...</div>
-                )}
-                {subrubrosErr && (
-                  <div className="text-xs text-red-600 mt-1">{subrubrosErr}</div>
-                )}
-              </div>
-              <div className="md:col-span-2">
-                <label className="text-xs text-gray-500">Nombre *</label>
-                <Input
-                  value={addForm.nombre}
-                  onChange={(e) =>
-                    setAddForm((s) => ({ ...s, nombre: e.target.value }))
-                  }
-                />
-              </div>
-              <div>
-                <label className="text-xs text-gray-500">Stock</label>
-                <input
-                  type="number"
-                  step="1"
-                  className="border rounded p-2 w-full"
-                  value={addForm.stock_on_hand}
-                  onChange={(e) =>
-                    setAddForm((s) => ({
-                      ...s,
-                      stock_on_hand: normalizeIntInput(e.target.value),
-                    }))
-                  }
-                />
-              </div>
-              {canEditCost && (
-                <div>
-                  <label className="text-xs text-gray-500">Costo (opcional)</label>
-                  <div className="flex gap-2">
-                    <select
-                      className="border rounded p-2"
-                      value={addForm.costo_moneda}
-                      onChange={(e) =>
-                        setAddForm((s) => ({ ...s, costo_moneda: e.target.value }))
-                      }
-                    >
-                      {COST_CURRENCY_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="border rounded p-2 w-full"
-                      value={addForm.costo_valor}
-                      onChange={(e) =>
-                        setAddForm((s) => ({ ...s, costo_valor: e.target.value }))
-                      }
-                    />
-                  </div>
-                </div>
-              )}
-              {canManage && (
-                <>
-                  <div>
-                    <label className="text-xs text-gray-500">Stock min</label>
-                    <input
-                      type="number"
-                      step="1"
-                      className="border rounded p-2 w-full"
-                      value={addForm.stock_min}
-                      onChange={(e) =>
-                        setAddForm((s) => ({
-                          ...s,
-                          stock_min: normalizeIntInput(e.target.value),
-                        }))
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs text-gray-500">Multiplicador</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="border rounded p-2 w-full"
-                      value={addForm.multiplicador}
-                      onChange={(e) =>
-                        setAddForm((s) => ({ ...s, multiplicador: e.target.value }))
-                      }
-                      placeholder={
-                        config?.multiplicador_general != null
-                          ? String(config.multiplicador_general)
-                          : ""
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs text-gray-500">Tipo de articulo</label>
-                    <Input
-                      value={addForm.tipo_articulo}
-                      onChange={(e) =>
-                        setAddForm((s) => ({ ...s, tipo_articulo: e.target.value }))
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs text-gray-500">Categoria</label>
-                    <Input
-                      value={addForm.categoria}
-                      onChange={(e) =>
-                        setAddForm((s) => ({ ...s, categoria: e.target.value }))
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs text-gray-500">Nro parte</label>
-                    <Input
-                      value={addForm.nro_parte}
-                      onChange={(e) =>
-                        setAddForm((s) => ({ ...s, nro_parte: e.target.value }))
-                      }
-                    />
-                  </div>
-                  <div className="md:col-span-3">
-                    <label className="text-xs text-gray-500">
-                      Equipo (Marca | Modelo | Variante)
-                    </label>
-                    <div className="relative">
-                      <div className="flex flex-wrap gap-2 items-center">
-                        <input
-                          className="border rounded p-2 flex-1 min-w-[220px]"
-                          placeholder="Escribir para buscar..."
-                          value={addEquipoInput}
-                          onFocus={() => {
-                            setEquipOpenId("add");
-                          }}
-                          onBlur={() => {
-                            setTimeout(() => {
-                              setEquipOpenId((prev) => (prev === "add" ? null : prev));
-                            }, 150);
-                          }}
-                          onChange={(e) => {
-                            const value = e.target.value;
-                            setAddEquipoInput(value);
-                            setAddEquipoErr("");
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key !== "Enter") return;
-                            e.preventDefault();
-                            if (!addEquipoInput.trim()) return;
-                            if (!addEquipoMatch) {
-                              setAddEquipoErr("Seleccione un equipo de la lista.");
-                              return;
-                            }
-                            addEquipoLineToAdd(addEquipoMatch);
-                            setEquipOpenId(null);
-                          }}
-                        />
-                        <button
-                          className="px-3 py-2 border rounded text-xs disabled:opacity-60"
-                          type="button"
-                          onClick={() => {
-                            if (!addEquipoInput.trim()) return;
-                            if (!addEquipoMatch) {
-                              setAddEquipoErr("Seleccione un equipo de la lista.");
-                              return;
-                            }
-                            addEquipoLineToAdd(addEquipoMatch);
-                            setEquipOpenId(null);
-                          }}
-                        >
-                          Agregar
-                        </button>
-                      </div>
-                      {addEquipDropdownOpen && (
-                        <div
-                          className="absolute left-0 right-0 mt-1 bg-white border rounded shadow-lg z-20 max-h-56 overflow-auto"
-                          onMouseDown={(e) => e.preventDefault()}
-                        >
-                          {equipOptionsLoadingUi && (
-                            <div className="p-2 text-xs text-gray-500">
-                              Cargando equipos...
-                            </div>
-                          )}
-                          {!equipOptionsLoadingUi && equipOptionsErr && (
-                            <div className="p-2 text-xs text-red-600">
-                              {equipOptionsErr}
-                            </div>
-                          )}
-                          {!equipOptionsLoadingUi &&
-                            !equipOptionsErr &&
-                            !addEquipoSuggestionsTop.length && (
-                              <div className="p-2 text-xs text-gray-500">
-                                Sin resultados
-                              </div>
-                            )}
-                          {!equipOptionsLoadingUi &&
-                            !equipOptionsErr &&
-                            addEquipoSuggestionsTop.map((opt) => (
-                              <button
-                                key={opt}
-                                type="button"
-                                className="w-full text-left px-3 py-2 text-sm hover:bg-gray-100"
-                                onClick={() => {
-                                  addEquipoLineToAdd(opt);
-                                  setEquipOpenId(null);
-                                }}
-                              >
-                                {opt}
-                              </button>
-                            ))}
-                        </div>
-                      )}
-                    </div>
-                    {addEquipoErr && (
-                      <div className="text-xs text-red-600 mt-1">{addEquipoErr}</div>
-                    )}
-                    {equipOptionsErr && !equipOptionsLoadingUi && (
-                      <div className="text-xs text-red-600 mt-1">{equipOptionsErr}</div>
-                    )}
-                    <div className="flex flex-wrap gap-2 mt-2">
-                      {addEquipoLines.map((line) => (
-                        <div
-                          key={line}
-                          className="flex items-center gap-2 border rounded px-2 py-1 text-xs bg-white"
-                        >
-                          <span>{line}</span>
-                          <button
-                            type="button"
-                            className="text-red-600 underline"
-                            onClick={() => removeAddEquipoLine(line)}
-                          >
-                            Quitar
-                          </button>
-                        </div>
-                      ))}
-                      {!addEquipoLines.length && (
-                        <span className="text-xs text-gray-500">
-                          Sin equipos asignados
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div>
-                    <label className="text-xs text-gray-500">Ubicación depósito</label>
-                    <Input
-                      value={addForm.ubicacion_deposito}
-                      onChange={(e) =>
-                        setAddForm((s) => ({
-                          ...s,
-                          ubicacion_deposito: e.target.value,
-                        }))
-                      }
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs text-gray-500">Fecha vencimiento</label>
-                    <input
-                      type="date"
-                      className="border rounded p-2 w-full"
-                      value={addForm.fecha_vencimiento}
-                      onChange={(e) =>
-                        setAddForm((s) => ({
-                          ...s,
-                          fecha_vencimiento: e.target.value,
-                        }))
-                      }
-                    />
-                  </div>
-                </>
-              )}
-            </div>
-            <div className="flex justify-end gap-2 mt-3">
-              <button
-                className="px-3 py-2 border rounded text-sm"
-                type="button"
-                onClick={() => {
-                  setAddOpen(false);
-                  resetAddForm();
-                }}
-              >
-                Cancelar
-              </button>
-              <button
-                className="px-3 py-2 rounded bg-blue-600 text-white text-sm disabled:opacity-60"
-                type="button"
-                onClick={saveAdd}
-                disabled={addSaving}
-              >
-                {addSaving ? "Guardando..." : "Crear repuesto"}
-              </button>
-            </div>
-          </div>
+        {canManage && addOpen && (
+          <RepuestoCreateModal
+            canManage={canManage}
+            canEditCost={canEditCost}
+            onCreated={handleRepuestoCreated}
+            onClose={() => {
+              setAddOpen(false);
+              requestAnimationFrame(() => menuButtonRef.current?.focus());
+            }}
+          />
         )}
 
         <div>
@@ -2159,102 +1514,18 @@ export default function Repuestos() {
             className="mb-3"
           />
           <MobileDataList>
-            {filtered.map((it) => {
-              const draft = drafts[it.id] || {};
-              const rowClass = it.stock_negativo
-                ? "bg-red-50"
-                : it.stock_alerta
-                ? "bg-yellow-50"
-                : "";
-              return (
-                <MobileDataCard key={it.id} className={`space-y-3 ${rowClass}`}>
-                  <div>
-                    <div className="font-mono text-xs text-gray-500">{it.codigo}</div>
-                    <div className="font-semibold text-gray-900">{it.nombre}</div>
-                    <div className="mt-1 flex flex-wrap gap-1">
-                      {it.stock_negativo && <Chip tone="red">Stock negativo</Chip>}
-                      {!it.stock_negativo && it.stock_alerta && <Chip tone="yellow">Stock bajo</Chip>}
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-3">
-                    <label className="block">
-                      <span className="mb-1 block text-[11px] font-semibold uppercase text-gray-500">Mul.</span>
-                      {canManage ? (
-                        <input
-                          type="number"
-                          step="0.01"
-                          className="h-10 w-full rounded border px-2 text-right"
-                          value={draft.multiplicador ?? (it.multiplicador ?? "")}
-                          onChange={(e) => updateDraft(it.id, "multiplicador", e.target.value)}
-                          placeholder={it.multiplicador_aplicado != null ? String(it.multiplicador_aplicado) : ""}
-                        />
-                      ) : (
-                        <div className="text-sm text-gray-900">{it.multiplicador_aplicado != null ? it.multiplicador_aplicado : "-"}</div>
-                      )}
-                    </label>
-                    <label className="block">
-                      <span className="mb-1 block text-[11px] font-semibold uppercase text-gray-500">Stock</span>
-                      {canEditStock ? (
-                        <input
-                          type="number"
-                          step="1"
-                          className="h-10 w-full rounded border px-2 text-right"
-                          value={draft.stock_on_hand ?? (it.stock_on_hand ?? "")}
-                          onChange={(e) => updateDraft(it.id, "stock_on_hand", normalizeIntInput(e.target.value))}
-                        />
-                      ) : (
-                        <div className="text-sm text-gray-900">{it.stock_on_hand ?? "-"}</div>
-                      )}
-                    </label>
-                    <label className="block">
-                      <span className="mb-1 block text-[11px] font-semibold uppercase text-gray-500">Stock min</span>
-                      {canManage ? (
-                        <input
-                          type="number"
-                          step="1"
-                          className="h-10 w-full rounded border px-2 text-right"
-                          value={draft.stock_min ?? (it.stock_min ?? "")}
-                          onChange={(e) => updateDraft(it.id, "stock_min", normalizeIntInput(e.target.value))}
-                        />
-                      ) : (
-                        <div className="text-sm text-gray-900">{it.stock_min ?? "-"}</div>
-                      )}
-                    </label>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
-                    <button
-                      className="rounded border px-3 py-2 text-sm hover:bg-gray-50"
-                      type="button"
-                      onClick={() => toggleDetalle(it.id)}
-                    >
-                      {openId === it.id ? "Ocultar detalle" : "Ver detalle"}
-                    </button>
-                    {(canManage || canEditStock) && (
-                      <button
-                        className="rounded border px-3 py-2 text-sm hover:bg-gray-50 disabled:opacity-50"
-                        onClick={() => saveRow(it)}
-                        disabled={!hasChanges(it)}
-                        type="button"
-                      >
-                        Guardar
-                      </button>
-                    )}
-                  </div>
-                  {openId === it.id && (
-                    <div className="border-t border-gray-100 pt-2">
-                      <MobileDataField label="Detalle">
-                        {detalles[it.id]?.loading
-                          ? "Cargando detalle..."
-                          : detalles[it.id]?.error
-                          ? detalles[it.id].error
-                          : detalles[it.id]?.data?.descripcion || detalles[it.id]?.data?.subrubro_nombre || "Detalle disponible en vista de escritorio."}
-                      </MobileDataField>
-                    </div>
-                  )}
-                </MobileDataCard>
-              );
-            })}
-            {!filtered.length && <MobileDataCard className="text-gray-500">Sin repuestos</MobileDataCard>}
+            {filtered.map((it) => <MobileDataCard key={it.id} className="space-y-3">
+              <div><div className="font-mono text-xs text-slate-500">{codigoOficialRepuesto(it)}{it.bejerman_codigo && it.bejerman_codigo !== it.codigo && <div className="mt-1 text-[11px] text-slate-400">Ficha: {it.codigo}</div>}</div><div className="font-semibold text-slate-900">{it.nombre}</div><div className="mt-1 text-xs text-slate-500">{it.subrubro_nombre || "Sin subrubro"}</div><div className="mt-2"><RepuestoEstado item={it} /></div></div>
+              <RepuestoStockResumen item={it} deposito={depositoFiltro} />
+              {parseEquipoLines(it.estado).length > 0 && <p className="text-xs text-slate-500">Compatible: {parseEquipoLines(it.estado).join(" · ")}</p>}
+              <div className="flex flex-wrap gap-2">
+                {canManage && !esRepuestoUsado(it) && it.bejerman_vinculado && <button type="button" className="rounded-lg border border-blue-200 px-3 py-2 text-sm text-blue-700" onClick={() => { setCompraInitialItem(it); setCompraOpen(true); }}>Registrar compra</button>}
+                {canEditStock && (esRepuestoUsado(it) || it.bejerman_vinculado) && <button type="button" className="rounded-lg border px-3 py-2 text-sm" onClick={() => setGestion({ item: it, mode: "conteo" })}>Registrar conteo</button>}
+                {canManage && !esRepuestoUsado(it) && !it.bejerman_vinculado && <button type="button" className="rounded-lg border border-amber-200 px-3 py-2 text-sm text-amber-800" onClick={() => setGestion({ item: it, mode: "vinculo" })}>Vincular código</button>}
+              </div>
+              <details className="border-t pt-2 text-sm"><summary className="cursor-pointer text-blue-700">Datos del repuesto</summary><dl className="mt-2 grid grid-cols-2 gap-2"><MobileDataField label="Número de parte" value={it.nro_parte || "—"} /><MobileDataField label="Mínimo" value={cantidadRepuesto(it.stock_min)} /><MobileDataField label={esRepuestoUsado(it) ? "Actualizado" : "Sincronizado"} value={formatTs(it.sincronizado_at)} />{it.lote_mas_antiguo && <MobileDataField label="Lote más antiguo" value={`${it.lote_mas_antiguo.partida} · ${fechaLote(it.lote_mas_antiguo.fecha_vto_ingreso) || "sin fecha"}`} />}</dl>{(it.stock_depositos || []).map((row) => <div key={row.deposito} className="mt-3 rounded-lg bg-slate-50 p-2"><div className="mb-1 text-xs font-semibold">{etiquetaDeposito(row.deposito)}</div><RepuestoStockResumen item={it} deposito={row.deposito} compact /></div>)}</details>
+            </MobileDataCard>)}
+            {!filtered.length && <MobileDataCard className="text-slate-500">No hay repuestos para estos filtros.</MobileDataCard>}
           </MobileDataList>
           <DesktopTableWrap className="overflow-auto">
           <table className="min-w-full text-sm">
@@ -2262,20 +1533,14 @@ export default function Repuestos() {
               <tr className="text-left">
                 <SortableTh field="codigo" sort={sort} onSortChange={setSort} className="p-2 w-20 whitespace-nowrap">Código</SortableTh>
                 <SortableTh field="nombre" sort={sort} onSortChange={setSort} className="p-2">Nombre</SortableTh>
-                <SortableTh field="multiplicador" sort={sort} onSortChange={setSort} className="p-2">Mul.</SortableTh>
-                <SortableTh field="stock" sort={sort} onSortChange={setSort} className="p-2">Stock</SortableTh>
-                <SortableTh field="stock_min" sort={sort} onSortChange={setSort} className="p-2">Stock min</SortableTh>
+                <th className="p-3 min-w-[280px]">Stock {depositoFiltro ? etiquetaDeposito(depositoFiltro) : "por depósito"}</th>
+                <SortableTh field="stock_min" sort={sort} onSortChange={setSort} className="p-3">Mínimo</SortableTh>
                 <th className="p-2 text-right">Acciones</th>
               </tr>
             </thead>
             <tbody>
               {filtered.map((it) => {
                 const draft = drafts[it.id] || {};
-                const rowClass = it.stock_negativo
-                  ? "bg-red-50"
-                  : it.stock_alerta
-                  ? "bg-yellow-50"
-                  : "";
                 const isOpen = openId === it.id;
                 const detail = detalles[it.id] || {};
                 const detailTab = detail.tab || "detalle";
@@ -2307,122 +1572,15 @@ export default function Repuestos() {
                     )) ||
                   (canManage &&
                     String(detail.data?.multiplicador ?? "") !== String(detailDraft?.multiplicador ?? ""));
-                const setTab = (tab) => {
-                  updateDetalleState(it.id, { tab });
-                  if (
-                    tab === "movimientos" &&
-                    !detail.movsLoading &&
-                    !(detail.movs || []).length
-                  ) {
-                    loadMovimientosDetalle(it.id);
-                  }
-                };
+                const setTab = (tab) => updateDetalleState(it.id, { tab });
                 return (
                   <Fragment key={it.id}>
-                    <tr
-                      className={`border-t ${rowClass} cursor-pointer`}
-                      onClick={() => toggleDetalle(it.id)}
-                    >
-                      <td className="p-2 font-medium whitespace-nowrap">{it.codigo}</td>
-                      <td className="p-2">
-                        <div className="font-medium">{it.nombre}</div>
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {it.stock_negativo && (
-                            <Chip tone="red">Stock negativo</Chip>
-                          )}
-                          {!it.stock_negativo && it.stock_alerta && (
-                            <Chip tone="yellow">Stock bajo</Chip>
-                          )}
-                        </div>
-                      </td>
-                      <td className="p-2">
-                        {canManage ? (
-                          <input
-                            type="number"
-                            step="0.01"
-                            className="border rounded p-1 w-28 text-right"
-                            value={
-                              draft.multiplicador ??
-                              (it.multiplicador ?? "")
-                            }
-                            onChange={(e) =>
-                              updateDraft(it.id, "multiplicador", e.target.value)
-                            }
-                            onClick={stopRowClick}
-                            placeholder={
-                              it.multiplicador_aplicado != null
-                                ? String(it.multiplicador_aplicado)
-                                : ""
-                            }
-                          />
-                        ) : (
-                          <span>
-                            {it.multiplicador_aplicado != null
-                              ? it.multiplicador_aplicado
-                              : "-"}
-                          </span>
-                        )}
-                      </td>
-                      <td className="p-2">
-                        {canEditStock ? (
-                          <input
-                            type="number"
-                            step="1"
-                            className="border rounded p-1 w-28 text-right"
-                            value={
-                              draft.stock_on_hand ??
-                              (it.stock_on_hand ?? "")
-                            }
-                            onChange={(e) =>
-                              updateDraft(
-                                it.id,
-                                "stock_on_hand",
-                                normalizeIntInput(e.target.value)
-                              )
-                            }
-                            onClick={stopRowClick}
-                          />
-                        ) : (
-                          <span>{it.stock_on_hand ?? "-"}</span>
-                        )}
-                      </td>
-                      <td className="p-2">
-                        {canManage ? (
-                          <input
-                            type="number"
-                            step="1"
-                            className="border rounded p-1 w-28 text-right"
-                            value={draft.stock_min ?? (it.stock_min ?? "")}
-                            onChange={(e) =>
-                              updateDraft(
-                                it.id,
-                                "stock_min",
-                                normalizeIntInput(e.target.value)
-                              )
-                            }
-                            onClick={stopRowClick}
-                          />
-                        ) : (
-                          <span>{it.stock_min ?? "-"}</span>
-                        )}
-                      </td>
-                      <td className="p-2 text-right">
-                        <div className="flex flex-wrap justify-end gap-2">
-                          {(canManage || canEditStock) && (
-                            <button
-                              className="px-2 py-1 border rounded text-xs disabled:opacity-50"
-                              onClick={(e) => {
-                                stopRowClick(e);
-                                saveRow(it);
-                              }}
-                              disabled={!hasChanges(it)}
-                              type="button"
-                            >
-                              Guardar
-                            </button>
-                          )}
-                        </div>
-                      </td>
+                    <tr className="border-t border-slate-100 hover:bg-slate-50">
+                      <td className="p-3 align-top font-mono text-xs text-slate-600 whitespace-nowrap">{codigoOficialRepuesto(it)}{it.bejerman_codigo && it.bejerman_codigo !== it.codigo && <div className="mt-1 text-[11px] text-slate-400">Ficha: {it.codigo}</div>}</td>
+                      <td className="p-3 align-top"><button type="button" className="text-left font-semibold text-slate-900 hover:text-blue-700" onClick={() => toggleDetalle(it.id)} aria-expanded={isOpen}>{it.nombre}</button><div className="mt-1 text-xs text-slate-500">{it.subrubro_nombre || "Sin subrubro"}{it.nro_parte ? ` · N.º de parte: ${it.nro_parte}` : ""}</div>{it.lote_mas_antiguo && <div className="mt-1 text-xs text-slate-500">Lote más antiguo: {it.lote_mas_antiguo.partida} · {fechaLote(it.lote_mas_antiguo.fecha_vto_ingreso) || "sin fecha"} ({it.lote_mas_antiguo.deposito})</div>}<div className="mt-2"><RepuestoEstado item={it} /></div></td>
+                      <td className="p-3 align-top"><RepuestoStockResumen item={it} deposito={depositoFiltro} /><div className="mt-2 text-[11px] text-slate-400">{it.bejerman_vinculado || esRepuestoUsado(it) ? formatTs(stockRepuesto(it, depositoFiltro).sincronizado_at || it.sincronizado_at) : ""}</div></td>
+                      <td className="p-3 align-top">{canManage ? <><input aria-label={`Stock mínimo de ${it.nombre}`} type="number" min="0" step="1" className="w-20 rounded-lg border px-2 py-1 text-right" value={draft.stock_min ?? it.stock_min ?? ""} onChange={(e) => updateDraft(it.id, "stock_min", e.target.value)} />{hasChanges(it) && <button className="mt-1 block text-xs text-blue-700 underline" type="button" onClick={() => saveRow(it)}>Guardar mínimo</button>}</> : cantidadRepuesto(it.stock_min)}</td>
+                      <td className="p-3 align-top"><div className="flex flex-col items-end gap-2"><button type="button" className="text-xs text-blue-700 hover:underline" onClick={() => toggleDetalle(it.id)}>{isOpen ? "Cerrar detalle" : "Ver detalle"}</button>{canManage && !esRepuestoUsado(it) && it.bejerman_vinculado && <button className="rounded-lg border border-blue-200 px-3 py-1.5 text-xs font-medium text-blue-700" type="button" onClick={() => { setCompraInitialItem(it); setCompraOpen(true); }}>Registrar compra</button>}{canEditStock && (esRepuestoUsado(it) || it.bejerman_vinculado) && <button className="text-xs text-slate-600 hover:underline" type="button" onClick={() => setGestion({ item: it, mode: "conteo" })}>Registrar conteo</button>}{canManage && !esRepuestoUsado(it) && !it.bejerman_vinculado && <button className="rounded-lg border border-amber-200 px-3 py-1.5 text-xs text-amber-800" type="button" onClick={() => setGestion({ item: it, mode: "vinculo" })}>Vincular código</button>}</div></td>
                     </tr>
                     {isOpen && (
                       <tr className="border-t">
@@ -2438,33 +1596,33 @@ export default function Repuestos() {
                                   <div className="text-xs text-gray-500">
                                     Código:{" "}
                                     <span className="font-medium text-gray-800">
-                                      {detail.data.codigo || it.codigo}
+                                      {codigoOficialRepuesto(detail.data) || codigoOficialRepuesto(it)}
                                     </span>
                                   </div>
                                   <div className="text-lg font-semibold">
                                     {detail.data.nombre || it.nombre}
                                   </div>
                                   <div className="flex flex-wrap gap-1 mt-2">
-                                    {detail.data.stock_negativo && (
+                                    {(it.stock_bejerman != null && Number(it.stock_bejerman) < 0) && (
                                       <Chip tone="red">Stock negativo</Chip>
                                     )}
-                                    {!detail.data.stock_negativo &&
-                                      detail.data.stock_alerta && (
+                                    {!(it.stock_bejerman != null && Number(it.stock_bejerman) < 0) &&
+                                      cumpleDisponibilidadRepuesto(it, "bajo", depositoFiltro) && (
                                         <Chip tone="yellow">Stock bajo</Chip>
                                       )}
                                     {detail.data.stock_permiso?.activo && (
-                                      <Chip tone="green">Conteo habilitado</Chip>
+                                      <Chip tone="green">Edición habilitada</Chip>
                                     )}
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-3">
-                                  {canDelete && (
+                                  {canDelete && !it.bejerman_vinculado && (
                                     <button
                                       className="text-xs text-red-600 underline"
                                       type="button"
                                       onClick={() => handleDeleteRepuesto(it.id)}
                                     >
-                                      Eliminar
+                                      Desactivar ficha
                                     </button>
                                   )}
                                   <button
@@ -2476,6 +1634,7 @@ export default function Repuestos() {
                                   </button>
                                 </div>
                               </div>
+                              <div className="mb-3 grid gap-3 md:grid-cols-2">{(it.stock_depositos || []).map((stock) => <div key={stock.deposito} className="rounded-lg border bg-white p-3"><div className="mb-2 text-sm font-semibold text-slate-700">{stock.deposito === "TALLER" ? "Taller (usados, sólo NEXORA)" : `Depósito ${stock.deposito}`}</div><RepuestoStockResumen item={it} deposito={stock.deposito} />{stock.partidas?.length > 0 && <details className="mt-2 text-xs text-slate-600"><summary className="cursor-pointer">Partidas ({stock.partidas.length}) · de la más antigua a la más nueva</summary><p className="mt-1 text-[11px] text-slate-500">Fecha del lote en Bejerman: vencimiento o, si no se cargó, ingreso. Conviene usar primero la más antigua.</p><div className="mt-2 max-h-48 overflow-auto">{stock.partidas.map((partida) => <div key={partida.partida} className="flex justify-between gap-3 border-t py-1"><span className="font-mono">{partida.partida}{partida.usar_primero && <span className="ml-2 rounded-full bg-emerald-50 px-2 py-0.5 font-sans text-[10px] font-medium text-emerald-800">Usar primero</span>}</span><span>{fechaLote(partida.fecha_vto_ingreso) || "Sin fecha"} · Disponible: {cantidadRepuesto(partida.disponible)}{Number(partida.ajuste_pendiente || 0) !== 0 ? ` · ajuste pendiente ${Number(partida.ajuste_pendiente) > 0 ? "+" : ""}${cantidadRepuesto(partida.ajuste_pendiente)}` : ""}</span></div>)}</div></details>}</div>)}</div>
                               <Tabs
                                 value={detailTab}
                                 onChange={setTab}
@@ -2584,24 +1743,32 @@ export default function Repuestos() {
                                   )}
                                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                     <div className="md:col-span-2">
-                                      <label className="text-xs text-gray-500">Tipo de articulo</label>
-                                      <Input
-                                        value={detailDraft.tipo_articulo || ""}
+                                      <label className="text-xs text-gray-500">Tipo de artículo</label>
+                                      <select
+                                        className="border rounded p-2 w-full"
+                                        value={detailDraft.tipo_articulo || "nuevo"}
                                         onChange={(e) =>
                                           updateDetalleDraft(it.id, "tipo_articulo", e.target.value)
                                         }
                                         disabled={!canEditDetalle}
-                                      />
-                                    </div>
-                                    <div>
-                                      <label className="text-xs text-gray-500">Categoria</label>
-                                      <Input
-                                        value={detailDraft.categoria || ""}
-                                        onChange={(e) =>
-                                          updateDetalleDraft(it.id, "categoria", e.target.value)
-                                        }
-                                        disabled={!canEditDetalle}
-                                      />
+                                      >
+                                        {TIPO_ARTICULO_OPTIONS.map((opt) => (
+                                          <option
+                                            key={opt.value}
+                                            value={opt.value}
+                                            disabled={opt.value === "usado" && !!it.bejerman_vinculado}
+                                          >
+                                            {opt.label}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <p className="mt-1 text-xs text-gray-500">
+                                        {it.bejerman_vinculado
+                                          ? "Vinculado con Bejerman: es un repuesto nuevo. Para el usado, creá una ficha aparte."
+                                          : (detailDraft.tipo_articulo || "nuevo") === "usado"
+                                            ? "Stock sólo en NEXORA, en el taller. Se carga y se corrige con Registrar conteo."
+                                            : "Stock legal en Bejerman: vinculá el artículo para consultarlo."}
+                                      </p>
                                     </div>
                                     <div>
                                       <label className="text-xs text-gray-500">
@@ -2763,16 +1930,6 @@ export default function Repuestos() {
                                       />
                                     </div>
                                     <div>
-                                      <label className="text-xs text-gray-500">Ubicación depósito</label>
-                                      <Input
-                                        value={detailDraft.ubicacion_deposito || ""}
-                                        onChange={(e) =>
-                                          updateDetalleDraft(it.id, "ubicacion_deposito", e.target.value)
-                                        }
-                                        disabled={!canEditDetalle}
-                                      />
-                                    </div>
-                                    <div>
                                       <label className="text-xs text-gray-500">Fecha última compra</label>
                                       <input
                                         type="date"
@@ -2785,28 +1942,13 @@ export default function Repuestos() {
                                       />
                                     </div>
                                     <div>
-                                      <label className="text-xs text-gray-500">Fecha ultimo conteo</label>
-                                      <input
-                                        type="date"
-                                        className="border rounded p-2 w-full"
-                                        value={detailDraft.fecha_ultimo_conteo || ""}
-                                        onChange={(e) =>
-                                          updateDetalleDraft(it.id, "fecha_ultimo_conteo", e.target.value)
-                                        }
-                                        disabled={!canEditDetalle}
-                                      />
-                                    </div>
-                                    <div>
-                                      <label className="text-xs text-gray-500">Fecha vencimiento</label>
-                                      <input
-                                        type="date"
-                                        className="border rounded p-2 w-full"
-                                        value={detailDraft.fecha_vencimiento || ""}
-                                        onChange={(e) =>
-                                          updateDetalleDraft(it.id, "fecha_vencimiento", e.target.value)
-                                        }
-                                        disabled={!canEditDetalle}
-                                      />
+                                      <div className="text-xs text-gray-500">Último conteo</div>
+                                      <div className="mt-1 rounded border bg-white p-2 text-sm text-slate-700">
+                                        {detail.data?.ultimo_conteo
+                                          ? `${formatTs(detail.data.ultimo_conteo.fecha)} · ${detail.data.ultimo_conteo.usuario || "sin usuario"} · ${etiquetaDeposito(detail.data.ultimo_conteo.deposito)}`
+                                          : "Sin conteos registrados"}
+                                      </div>
+                                      <p className="mt-1 text-xs text-gray-500">Se completa solo al registrar un conteo.</p>
                                     </div>
                                     <div className="md:col-span-2">
                                       <label className="text-xs text-gray-500">Notas</label>
@@ -2947,53 +2089,7 @@ export default function Repuestos() {
                                 </div>
                               )}
                               {detailTab === "movimientos" && (
-                                <div>
-                                  {detail.movsLoading ? (
-                                    <div className="text-sm text-gray-500">Cargando movimientos...</div>
-                                  ) : detail.movsError ? (
-                                    <div className="bg-red-100 text-red-700 p-2 rounded">{detail.movsError}</div>
-                                  ) : (
-                                    <div className="overflow-auto">
-                                      <table className="min-w-full text-xs">
-                                        <thead>
-                                          <tr className="text-left">
-                                            <th className="p-2">Fecha</th>
-                                            <th className="p-2">Fecha compra</th>
-                                            <th className="p-2">Usuario</th>
-                                            <th className="p-2">Proveedor</th>
-                                            <th className="p-2">Tipo</th>
-                                            <th className="p-2">Qty</th>
-                                            <th className="p-2">Stock prev</th>
-                                            <th className="p-2">Stock nuevo</th>
-                                            <th className="p-2">Nota</th>
-                                          </tr>
-                                        </thead>
-                                        <tbody>
-                                          {(detail.movs || []).map((m) => (
-                                            <tr key={m.id} className="border-t">
-                                              <td className="p-2">{formatTs(m.created_at)}</td>
-                                              <td className="p-2">{formatDate(m.fecha_compra)}</td>
-                                              <td className="p-2">{m.created_by_nombre || "-"}</td>
-                                              <td className="p-2">{m.proveedor_nombre || "-"}</td>
-                                              <td className="p-2">{m.tipo}</td>
-                                              <td className="p-2">{m.qty}</td>
-                                              <td className="p-2">{m.stock_prev}</td>
-                                              <td className="p-2">{m.stock_new}</td>
-                                              <td className="p-2">{m.nota || "-"}</td>
-                                            </tr>
-                                          ))}
-                                          {!detail.movs?.length && (
-                                            <tr>
-                                              <td className="p-3 text-gray-500" colSpan={9}>
-                                                Sin movimientos
-                                              </td>
-                                            </tr>
-                                          )}
-                                        </tbody>
-                                      </table>
-                                    </div>
-                                  )}
-                                </div>
+                                <RepuestosMovimientosTabla repuestoId={it.id} limit={50} />
                               )}
                             </div>
                           ) : (
@@ -3018,239 +2114,29 @@ export default function Repuestos() {
         </div>
       </div>
 
-      {compraOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => {
-            setCompraOpen(false);
-            resetCompraForm();
-          }}
-        >
-          <div
-            className="bg-white rounded shadow-xl w-full max-w-2xl max-h-[85vh] overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b p-3">
-              <div className="font-medium">Registrar compra</div>
-              <button
-                className="text-xs text-gray-500 underline"
-                type="button"
-                onClick={() => {
-                  setCompraOpen(false);
-                  resetCompraForm();
-                }}
-              >
-                Cerrar
-              </button>
-            </div>
-            <div className="p-3 space-y-3 overflow-auto max-h-[75vh]">
-              <div>
-                <label className="text-xs text-gray-500">Repuesto *</label>
-                <div className="relative">
-                  <input
-                    className="border rounded p-2 w-full text-sm"
-                    placeholder="Código o nombre"
-                    value={compraForm.repuesto_input}
-                    onFocus={() => setCompraRepuestoOpen(true)}
-                    onBlur={() => {
-                      setTimeout(() => setCompraRepuestoOpen(false), 150);
-                    }}
-                    onChange={(e) => updateCompraRepuestoInput(e.target.value)}
-                  />
-                  {compraRepuestoOpen && (
-                    <div
-                      className="absolute left-0 right-0 mt-1 bg-white border rounded shadow-lg z-20 max-h-56 overflow-auto"
-                      onMouseDown={(e) => e.preventDefault()}
-                    >
-                      {!compraRepuestoSuggestions.length && (
-                        <div className="px-3 py-2 text-xs text-gray-500">Sin resultados</div>
-                      )}
-                      {compraRepuestoSuggestions.map((it) => (
-                        <button
-                          key={it.id}
-                          type="button"
-                          className="w-full text-left px-3 py-2 text-xs hover:bg-gray-100"
-                          onClick={() => selectCompraRepuesto(it)}
-                        >
-                          {repuestoOptionLabel(it)}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <div className="text-xs text-gray-500 mt-1">
-                  {compraSelectedRepuesto
-                    ? `Seleccionado: ${repuestoOptionLabel(compraSelectedRepuesto)} | Stock actual: ${
-                        compraSelectedRepuesto.stock_on_hand ?? "-"
-                      }`
-                    : "Seleccione un repuesto del listado"}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs text-gray-500">Cantidad *</label>
-                  <input
-                    className="border rounded p-2 w-full"
-                    type="number"
-                    min="1"
-                    step="1"
-                    value={compraForm.cantidad}
-                    onChange={(e) =>
-                      setCompraForm((prev) => ({
-                        ...prev,
-                        cantidad: normalizeIntInput(e.target.value).replace("-", ""),
-                      }))
-                    }
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-gray-500">Fecha compra *</label>
-                  <input
-                    className="border rounded p-2 w-full"
-                    type="date"
-                    value={compraForm.fecha_compra}
-                    onChange={(e) =>
-                      setCompraForm((prev) => ({ ...prev, fecha_compra: e.target.value }))
-                    }
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="text-xs text-gray-500">Proveedor (opcional)</label>
-                <input
-                  className="border rounded p-2 w-full"
-                  list="proveedores-compra-list"
-                  placeholder="Seleccionar o escribir proveedor nuevo"
-                  value={compraForm.proveedor_input}
-                  onChange={(e) =>
-                    setCompraForm((prev) => ({ ...prev, proveedor_input: e.target.value }))
-                  }
-                />
-                <datalist id="proveedores-compra-list">
-                  {(proveedores || []).map((p) => (
-                    <option key={p.id} value={p.nombre || ""} />
-                  ))}
-                </datalist>
-              </div>
-
-              <div>
-                <label className="text-xs text-gray-500">Nota (opcional)</label>
-                <textarea
-                  className="border rounded p-2 w-full min-h-[90px]"
-                  value={compraForm.nota}
-                  onChange={(e) =>
-                    setCompraForm((prev) => ({ ...prev, nota: e.target.value }))
-                  }
-                />
-              </div>
-
-              <div className="flex justify-end gap-2">
-                <button
-                  className="px-3 py-2 border rounded text-sm"
-                  type="button"
-                  onClick={() => {
-                    setCompraOpen(false);
-                    resetCompraForm();
-                  }}
-                  disabled={compraSaving}
-                >
-                  Cancelar
-                </button>
-                <button
-                  className="px-3 py-2 rounded bg-blue-600 text-white text-sm disabled:opacity-60"
-                  type="button"
-                  onClick={saveCompra}
-                  disabled={compraSaving}
-                >
-                  {compraSaving ? "Guardando..." : "Registrar compra"}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <RepuestosCompraModal open={compraOpen} items={items} initialItem={compraInitialItem} onClose={() => { setCompraOpen(false); setCompraInitialItem(null); }} onRegistered={loadRepuestos} />
+      {gestion && <RepuestoGestionModal item={gestion.item} mode={gestion.mode} onClose={() => setGestion(null)} onUpdated={async (item) => { if (item?.id) applyItemUpdate(item); setOperacionesKey((value) => value + 1); setDetalles((prev) => { const next = { ...prev }; delete next[gestion.item.id]; return next; }); if (openId === gestion.item.id) setOpenId(null); await loadRepuestos(); }} />}
 
       {movimientosOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
           role="dialog"
           aria-modal="true"
-          onClick={() => {
-            setMovimientosOpen(false);
-            setMovimientos([]);
-          }}
+          aria-label="Movimientos de repuestos"
+          onClick={() => setMovimientosOpen(false)}
         >
           <div
-            className="bg-white rounded shadow-xl w-full max-w-6xl max-h-[85vh] overflow-hidden"
+            className="bg-white rounded shadow-xl w-full max-w-7xl max-h-[85vh] overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b p-3">
               <div className="font-medium">Movimientos de repuestos</div>
-              <button
-                className="text-xs text-gray-500 underline"
-                onClick={() => {
-                  setMovimientosOpen(false);
-                  setMovimientos([]);
-                }}
-                type="button"
-              >
+              <button className="text-xs text-gray-500 underline" onClick={() => setMovimientosOpen(false)} type="button">
                 Cerrar
               </button>
             </div>
             <div className="overflow-auto max-h-[75vh] p-3">
-              <table className="min-w-full text-xs">
-                <thead>
-                  <tr className="text-left">
-                    <th className="p-2">Repuesto</th>
-                    <th className="p-2">Fecha</th>
-                    <th className="p-2">Fecha compra</th>
-                    <th className="p-2">Usuario</th>
-                    <th className="p-2">Proveedor</th>
-                    <th className="p-2">Tipo</th>
-                    <th className="p-2">Qty</th>
-                    <th className="p-2">Stock prev</th>
-                    <th className="p-2">Stock nuevo</th>
-                    <th className="p-2">Nota</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {movimientos.map((m) => (
-                    <tr key={m.id} className="border-t">
-                      <td className="p-2">
-                        <div className="font-medium">{m.codigo || "-"}</div>
-                        <div className="text-gray-500">{m.nombre || "-"}</div>
-                      </td>
-                      <td className="p-2">{formatTs(m.created_at)}</td>
-                      <td className="p-2">{formatDate(m.fecha_compra)}</td>
-                      <td className="p-2">{m.created_by_nombre || "-"}</td>
-                      <td className="p-2">{m.proveedor_nombre || "-"}</td>
-                      <td className="p-2">{m.tipo}</td>
-                      <td className="p-2">{m.qty}</td>
-                      <td className="p-2">{m.stock_prev}</td>
-                      <td className="p-2">{m.stock_new}</td>
-                      <td className="p-2">{m.nota || "-"}</td>
-                    </tr>
-                  ))}
-                  {movimientosLoading && (
-                    <tr>
-                      <td className="p-3 text-gray-500" colSpan={10}>
-                        Cargando...
-                      </td>
-                    </tr>
-                  )}
-                  {!movimientosLoading && !movimientos.length && (
-                    <tr>
-                      <td className="p-3 text-gray-500" colSpan={10}>
-                        Sin movimientos
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
+              <RepuestosMovimientosTabla limit={200} conFiltros />
             </div>
           </div>
         </div>

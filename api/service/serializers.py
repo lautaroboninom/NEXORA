@@ -69,12 +69,18 @@ class IngresoListItemSerializer(serializers.Serializer):
     # Una parte de pago no tiene equipo entregado: sin esta marca el listado la muestra
     # como si el cambio no estuviera registrado.
     cambio_sin_entrega = serializers.BooleanField(required=False, default=False)
+    # La orden de cambio de equipos que tiene a la OS: mientras no se aplique, la OS no sale.
+    cambio_orden_id = serializers.CharField(allow_null=True, allow_blank=True, required=False)
+    cambio_orden_numero = serializers.CharField(allow_null=True, allow_blank=True, required=False)
+    cambio_orden_aplicada = serializers.BooleanField(required=False, default=False)
     motivo = serializers.CharField(required=False, allow_blank=True)
     fecha_ingreso = serializers.DateTimeField(required=False, allow_null=True)
     razon_social = serializers.CharField(allow_blank=True, required=False)
     # 'Particular' y 'MG BIO' son clientes contenedores: sin el dueño, la columna
     # Cliente de los listados no dice de quién es el equipo.
     propietario_nombre = serializers.CharField(allow_blank=True, allow_null=True, required=False)
+    # El cliente con el que entró el equipo: es el de la OS aunque hoy sea de otro.
+    cliente_original_nombre = serializers.CharField(allow_blank=True, allow_null=True, required=False)
     numero_serie = serializers.CharField(allow_blank=True, required=False)
     numero_interno = serializers.CharField(allow_blank=True, required=False)
     marca = serializers.CharField(allow_blank=True, required=False)
@@ -207,6 +213,13 @@ class IngresoDetailSerializer(serializers.Serializer):
     razon_social = serializers.CharField()
     cod_empresa = serializers.CharField(allow_blank=True)
     telefono = serializers.CharField(allow_blank=True)
+    # Cliente con el que entró el equipo, si después pasó a ser de otro (parte de pago, alta
+    # de MG, venta). Es el cliente de la OS; `razon_social` es el dueño de hoy.
+    cliente_original_id = serializers.IntegerField(allow_null=True, required=False)
+    cliente_original_nombre = serializers.CharField(allow_blank=True, allow_null=True, required=False)
+    cliente_original_cod_empresa = serializers.CharField(allow_blank=True, allow_null=True, required=False)
+    cliente_original_cuit = serializers.CharField(allow_blank=True, allow_null=True, required=False)
+    cliente_original_telefono = serializers.CharField(allow_blank=True, allow_null=True, required=False)
 
     # Asignación y propietario (opcionales)
     asignado_a = serializers.IntegerField(allow_null=True, required=False)
@@ -272,7 +285,9 @@ class QuoteItemSerializer(serializers.Serializer):
     subtotal = serializers.DecimalField(max_digits=12, decimal_places=2)
     costo_u_neto = serializers.DecimalField(max_digits=12, decimal_places=2, allow_null=True, required=False)
     costo_total_neto = serializers.DecimalField(max_digits=12, decimal_places=2, allow_null=True, required=False)
-    incluido_precio_final = serializers.BooleanField(required=False, default=False)
+    stock_deposito = serializers.CharField(required=False)
+    stock_partida = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    stock = serializers.JSONField(required=False, allow_null=True)
 
 
 class QuoteVersionSummarySerializer(serializers.Serializer):
@@ -322,10 +337,13 @@ class QuoteDetailSerializer(serializers.Serializer):
     can_revert_rejection = serializers.BooleanField(required=False)
     items = QuoteItemSerializer(many=True)
     versions = QuoteVersionSummarySerializer(many=True, required=False)
+    stock_advertencias = serializers.ListField(child=serializers.CharField(), required=False)
+    stock_operaciones = serializers.JSONField(required=False)
     pdf_url = serializers.CharField(required=False, allow_blank=True)
     
     tot_repuestos = serializers.DecimalField(max_digits=12, decimal_places=2)
     mano_obra = serializers.DecimalField(max_digits=12, decimal_places=2)
+    tot_trabajos = serializers.DecimalField(max_digits=12, decimal_places=2, required=False)
     subtotal = serializers.DecimalField(max_digits=12, decimal_places=2)
     iva_21 = serializers.DecimalField(max_digits=12, decimal_places=2)
     total = serializers.DecimalField(max_digits=12, decimal_places=2)

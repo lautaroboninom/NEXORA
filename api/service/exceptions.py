@@ -1,4 +1,4 @@
-from rest_framework.views import exception_handler as drf_exception_handler
+from rest_framework.views import exception_handler as drf_exception_handler, set_rollback
 from rest_framework.response import Response
 from rest_framework import status
 from rest_framework.exceptions import NotAuthenticated, AuthenticationFailed, PermissionDenied
@@ -28,6 +28,22 @@ def handler(exc, context):
     - Cuerpo JSON estándar: { code, detail }.
     - Agrega WWW-Authenticate en 401 para clientes que lo usen.
     """
+    # El trigger de reservas nunca espera a otra transacción. Convertir su
+    # error concreto en un conflicto transitorio y revertir la solicitud evita
+    # exponer un 500 o confirmar escrituras anteriores de la misma operación.
+    cause = exc
+    seen = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        sqlstate = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+        if sqlstate == "NXP01":
+            set_rollback()
+            return Response({
+                "code": "production_reservation_busy",
+                "detail": "Se está conciliando una orden de producción. Volvé a intentarlo.",
+            }, status=status.HTTP_409_CONFLICT)
+        cause = getattr(cause, "__cause__", None) or getattr(cause, "__context__", None)
+
     response = drf_exception_handler(exc, context)
 
     if response is None:

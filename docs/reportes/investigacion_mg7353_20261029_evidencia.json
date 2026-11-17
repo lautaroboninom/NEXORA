@@ -1,0 +1,839 @@
+{
+  "scope": "Investigación de solo lectura; no se ejecutaron pruebas ni modificaciones de datos.",
+  "fecha": "2026-10-29",
+  "production": {
+    "runtime": {
+      "kind": "runtime",
+      "database": "servicio_tecnico",
+      "read_only": "on",
+      "queried_at": "2026-10-29T10:04:28.613583-03:00"
+    },
+    "devices": {
+      "kind": "devices",
+      "rows": [
+        {
+          "id": 27002,
+          "customer_id": 1598,
+          "marca_id": 7,
+          "model_id": 5,
+          "numero_serie": "N5169830",
+          "propietario": null,
+          "n_de_control": "G0143/44",
+          "alquilado": true,
+          "alquiler_a": "SIMPLE SALUD SA",
+          "numero_interno": "MG 7353",
+          "tipo_equipo": "Concentrador de oxígeno",
+          "variante": "5L",
+          "garantia_vence": null,
+          "ubicacion_id": 10,
+          "propietario_nombre": null,
+          "propietario_contacto": null,
+          "propietario_doc": null,
+          "mg_estado": "activo",
+          "mg_inactivo_desde": null,
+          "mg_venta_fecha": null,
+          "mg_venta_factura_numero": null,
+          "mg_venta_remito_numero": null,
+          "mg_venta_observaciones": null,
+          "mg_venta_usuario_id": null,
+          "mg_venta_customer_id": null,
+          "mg_venta_numero_alternativo": null,
+          "cliente": "SIMPLE SALUD SA"
+        },
+        {
+          "id": 29017,
+          "customer_id": 1598,
+          "marca_id": 7,
+          "model_id": 5,
+          "numero_serie": "N5168930",
+          "propietario": null,
+          "n_de_control": null,
+          "alquilado": true,
+          "alquiler_a": "SIMPLE SALUD SA",
+          "numero_interno": null,
+          "tipo_equipo": "Concentrador de oxígeno",
+          "variante": null,
+          "garantia_vence": null,
+          "ubicacion_id": 10,
+          "propietario_nombre": null,
+          "propietario_contacto": null,
+          "propietario_doc": null,
+          "mg_estado": "activo",
+          "mg_inactivo_desde": null,
+          "mg_venta_fecha": null,
+          "mg_venta_factura_numero": null,
+          "mg_venta_remito_numero": null,
+          "mg_venta_observaciones": null,
+          "mg_venta_usuario_id": null,
+          "mg_venta_customer_id": null,
+          "mg_venta_numero_alternativo": null,
+          "cliente": "SIMPLE SALUD SA"
+        }
+      ]
+    },
+    "ingresos": {
+      "kind": "ingresos",
+      "rows": [
+        {
+          "id": 27002,
+          "device_id": 27002,
+          "estado": "baja",
+          "motivo": "otros",
+          "fecha_ingreso": "2024-12-30T00:00:00-03:00",
+          "fecha_creacion": "2025-09-18T10:34:00-03:00",
+          "fecha_servicio": null,
+          "fecha_entrega": null,
+          "ubicacion_id": 10,
+          "disposicion": "para_repuesto",
+          "informe_preliminar": "PARA DIAGNOSTICAR QUEDA PARA MGBIO N5168930",
+          "accesorios": null,
+          "equipo_variante": "5L",
+          "remito_ingreso": "24598",
+          "remito_salida": null,
+          "factura_numero": null,
+          "recibido_por": null,
+          "comentarios": null,
+          "garantia_reparacion": false,
+          "faja_garantia": "G0143/44",
+          "presupuesto_estado": "no_aplica",
+          "asignado_a": 1000,
+          "etiqueta_qr": null,
+          "alquilado": true,
+          "alquiler_a": "SIMPLE SALUD SA",
+          "alquiler_remito": "25637",
+          "alquiler_fecha": "2025-10-24",
+          "propietario_nombre": null,
+          "propietario_contacto": null,
+          "propietario_doc": null,
+          "descripcion_problema": "cambio de zeolita - cambio de compresor\nzeolita S/N: CAN0002/03",
+          "trabajos_realizados": "Piezas reemplazadas: \n",
+          "resolucion": null,
+          "garantia_fabrica": false,
+          "etiq_garantia_ok": null,
+          "permite_reparacion": true,
+          "empresa_bejerman": "SEPID",
+          "empresa_facturar": "SEPID",
+          "presupuesto_rechazado_cobro_neto": null,
+          "presupuesto_rechazado_quote_id": null,
+          "device_cambio_id": null,
+          "cambio_destino_viejo": null,
+          "cambio_fecha": null,
+          "cambio_registrado_por": null,
+          "cambio_sin_entrega": false,
+          "serial_cambio": null,
+          "cliente_original_id": null
+        },
+        {
+          "id": 29278,
+          "device_id": 29017,
+          "estado": "alquilado",
+          "motivo": "baja alquiler",
+          "fecha_ingreso": "2026-04-28T00:00:00-03:00",
+          "fecha_creacion": "2026-05-13T12:03:52.628746-03:00",
+          "fecha_servicio": null,
+          "fecha_entrega": null,
+          "ubicacion_id": 10,
+          "disposicion": "normal",
+          "informe_preliminar": "",
+          "accesorios": "",
+          "equipo_variante": "5L",
+          "remito_ingreso": "4201",
+          "remito_salida": null,
+          "factura_numero": null,
+          "recibido_por": 7,
+          "comentarios": null,
+          "garantia_reparacion": false,
+          "faja_garantia": null,
+          "presupuesto_estado": "no_aplica",
+          "asignado_a": 1004,
+          "etiqueta_qr": null,
+          "alquilado": true,
+          "alquiler_a": "SIMPLE SALUD SA",
+          "alquiler_remito": "RTA R 00004-00004569",
+          "alquiler_fecha": "2026-06-16",
+          "propietario_nombre": null,
+          "propietario_contacto": null,
+          "propietario_doc": null,
+          "descripcion_problema": null,
+          "trabajos_realizados": null,
+          "resolucion": null,
+          "garantia_fabrica": null,
+          "etiq_garantia_ok": true,
+          "permite_reparacion": true,
+          "empresa_bejerman": "SEPID",
+          "empresa_facturar": "SEPID",
+          "presupuesto_rechazado_cobro_neto": null,
+          "presupuesto_rechazado_quote_id": null,
+          "device_cambio_id": null,
+          "cambio_destino_viejo": null,
+          "cambio_fecha": null,
+          "cambio_registrado_por": null,
+          "cambio_sin_entrega": false,
+          "serial_cambio": null,
+          "cliente_original_id": null
+        }
+      ]
+    },
+    "tables": {
+      "kind": "tables",
+      "rows": [
+        {
+          "table_name": "audit_log"
+        }
+      ]
+    },
+    "device_audit": {
+      "kind": "device_audit",
+      "rows": [
+        {
+          "ts": "2025-10-06T09:26:32.838682-03:00",
+          "user_id": null,
+          "user_role": null,
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "customer_id",
+          "old_value": "1",
+          "new_value": "172",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2025-10-06T10:12:20.938-03:00",
+          "user_id": null,
+          "user_role": null,
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "numero_serie",
+          "old_value": null,
+          "new_value": "MG 7353",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2025-10-30T15:45:54.12043-03:00",
+          "user_id": null,
+          "user_role": null,
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "numero_interno",
+          "old_value": null,
+          "new_value": "\u0001 000\u0002",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2025-10-31T13:25:04.245894-03:00",
+          "user_id": null,
+          "user_role": null,
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "n_de_control",
+          "old_value": null,
+          "new_value": "G0143/44",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2025-10-31T14:09:02.05676-03:00",
+          "user_id": null,
+          "user_role": null,
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "numero_interno",
+          "old_value": "\u0001 000\u0002",
+          "new_value": "MG 7353",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2025-10-31T15:22:38.567308-03:00",
+          "user_id": null,
+          "user_role": null,
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "numero_serie",
+          "old_value": "MG 7353",
+          "new_value": "N5169830",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2025-11-27T09:58:28.471473-03:00",
+          "user_id": null,
+          "user_role": null,
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "alquiler_a",
+          "old_value": null,
+          "new_value": "SIMPLE SALUD",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2025-11-27T09:58:28.471473-03:00",
+          "user_id": null,
+          "user_role": null,
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "alquilado",
+          "old_value": "false",
+          "new_value": "true",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2026-01-30T12:10:06.344794-03:00",
+          "user_id": null,
+          "user_role": null,
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "customer_id",
+          "old_value": "172",
+          "new_value": "1598",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2026-05-13T12:03:52.628746-03:00",
+          "user_id": 7,
+          "user_role": "admin",
+          "table_name": "devices",
+          "record_id": 29017,
+          "column_name": "alquilado",
+          "old_value": null,
+          "new_value": "false",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2026-05-13T12:03:52.628746-03:00",
+          "user_id": 7,
+          "user_role": "admin",
+          "table_name": "devices",
+          "record_id": 29017,
+          "column_name": "numero_serie",
+          "old_value": null,
+          "new_value": "N5168930",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2026-05-13T12:03:52.628746-03:00",
+          "user_id": 7,
+          "user_role": "admin",
+          "table_name": "devices",
+          "record_id": 29017,
+          "column_name": "customer_id",
+          "old_value": null,
+          "new_value": "1598",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2026-06-25T10:48:56.838864-03:00",
+          "user_id": 7,
+          "user_role": "admin",
+          "table_name": "devices",
+          "record_id": 27002,
+          "column_name": "alquiler_a",
+          "old_value": "SIMPLE SALUD",
+          "new_value": "SIMPLE SALUD SA",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2026-07-02T17:22:00.068918-03:00",
+          "user_id": 2,
+          "user_role": "jefe",
+          "table_name": "devices",
+          "record_id": 29017,
+          "column_name": "alquiler_a",
+          "old_value": null,
+          "new_value": "SIMPLE SALUD SA",
+          "ingreso_id": null
+        },
+        {
+          "ts": "2026-07-02T17:22:00.068918-03:00",
+          "user_id": 2,
+          "user_role": "jefe",
+          "table_name": "devices",
+          "record_id": 29017,
+          "column_name": "alquilado",
+          "old_value": "false",
+          "new_value": "true",
+          "ingreso_id": null
+        }
+      ]
+    },
+    "events": {
+      "kind": "events",
+      "rows": [
+        {
+          "id": 97710,
+          "ticket_id": 27002,
+          "ingreso_id": 27002,
+          "de_estado": null,
+          "a_estado": "baja",
+          "usuario_id": null,
+          "ts": "2026-01-12T14:09:23.007908-03:00",
+          "comentario": "Marcado como baja desde la hoja de servicio"
+        },
+        {
+          "id": 98438,
+          "ticket_id": 29278,
+          "ingreso_id": 29278,
+          "de_estado": "ingresado",
+          "a_estado": "alquilado",
+          "usuario_id": 2,
+          "ts": "2026-06-16T12:00:00-03:00",
+          "comentario": "Corrección histórica forzada: alta_alquiler"
+        }
+      ]
+    },
+    "ingresos_relacionados": {
+      "kind": "ingresos_relacionados",
+      "rows": [
+        {
+          "id": 20856,
+          "device_id": 20856,
+          "estado": "entregado",
+          "fecha_ingreso": "2019-11-22T00:00:00-03:00",
+          "remito_ingreso": "16921",
+          "remito_salida": null,
+          "informe_preliminar": null,
+          "numero_serie": "VN5168930",
+          "numero_interno": null,
+          "razon_social": "RESPIROXS S.R.L."
+        },
+        {
+          "id": 27001,
+          "device_id": 27001,
+          "estado": "baja",
+          "fecha_ingreso": "2024-12-30T00:00:00-03:00",
+          "remito_ingreso": "24598",
+          "remito_salida": null,
+          "informe_preliminar": "SE TOMA DE LA EMPRESA RESPIROX NUMERO ORIFGINAL F8486",
+          "numero_serie": "F8811",
+          "numero_interno": "MG 7355",
+          "razon_social": "MGBIO"
+        },
+        {
+          "id": 27002,
+          "device_id": 27002,
+          "estado": "baja",
+          "fecha_ingreso": "2024-12-30T00:00:00-03:00",
+          "remito_ingreso": "24598",
+          "remito_salida": null,
+          "informe_preliminar": "PARA DIAGNOSTICAR QUEDA PARA MGBIO N5168930",
+          "numero_serie": "N5169830",
+          "numero_interno": "MG 7353",
+          "razon_social": "SIMPLE SALUD SA"
+        },
+        {
+          "id": 27003,
+          "device_id": 27003,
+          "estado": "baja",
+          "fecha_ingreso": "2024-12-30T00:00:00-03:00",
+          "remito_ingreso": "24598",
+          "remito_salida": null,
+          "informe_preliminar": "PARA DIAGNOSTICAR QUEDA PARA MGBIO Nº ORIGINAL UBU0115400034",
+          "numero_serie": "F8810",
+          "numero_interno": "MG 7354",
+          "razon_social": "NOVAMED S.A."
+        },
+        {
+          "id": 27004,
+          "device_id": 27004,
+          "estado": "baja",
+          "fecha_ingreso": "2024-12-30T00:00:00-03:00",
+          "remito_ingreso": "24598",
+          "remito_salida": null,
+          "informe_preliminar": "PARA DIAGNOSTICAR",
+          "numero_serie": "N51688279",
+          "numero_interno": null,
+          "razon_social": "RESPIROXS S.R.L."
+        },
+        {
+          "id": 27005,
+          "device_id": 27206,
+          "estado": "baja",
+          "fecha_ingreso": "2024-12-30T00:00:00-03:00",
+          "remito_ingreso": "24598",
+          "remito_salida": null,
+          "informe_preliminar": "PARA DIAGNOSTICAR",
+          "numero_serie": "N5167149",
+          "numero_interno": "MG 7347",
+          "razon_social": "TECNO AGRO VIAL S.A."
+        },
+        {
+          "id": 27007,
+          "device_id": 27007,
+          "estado": "baja",
+          "fecha_ingreso": "2024-12-30T00:00:00-03:00",
+          "remito_ingreso": "24598",
+          "remito_salida": null,
+          "informe_preliminar": "PARA DIAGNOSTICAR",
+          "numero_serie": "F8574",
+          "numero_interno": null,
+          "razon_social": "RESPIROXS S.R.L."
+        },
+        {
+          "id": 27008,
+          "device_id": 27008,
+          "estado": "baja",
+          "fecha_ingreso": "2024-12-30T00:00:00-03:00",
+          "remito_ingreso": "24598",
+          "remito_salida": null,
+          "informe_preliminar": "PARA DIAGNOSTICAR",
+          "numero_serie": "F8575",
+          "numero_interno": null,
+          "razon_social": "RESPIROXS S.R.L."
+        }
+      ]
+    },
+    "related_tables": {
+      "kind": "related_tables",
+      "rows": [
+        {
+          "table_schema": "public",
+          "table_name": "bejerman_sync_jobs"
+        }
+      ]
+    },
+    "media": {
+      "kind": "media",
+      "rows": []
+    },
+    "technical_history": {
+      "kind": "technical_history",
+      "rows": [
+        {
+          "id": 20856,
+          "device_id": 20856,
+          "estado": "entregado",
+          "fecha_ingreso": "2019-11-22T00:00:00-03:00",
+          "remito_ingreso": "16921",
+          "numero_serie": "VN5168930",
+          "numero_interno": null,
+          "razon_social": "RESPIROXS S.R.L."
+        },
+        {
+          "id": 25738,
+          "device_id": 20856,
+          "estado": "entregado",
+          "fecha_ingreso": "2024-02-09T00:00:00-03:00",
+          "remito_ingreso": "22425",
+          "numero_serie": "VN5168930",
+          "numero_interno": null,
+          "razon_social": "RESPIROXS S.R.L."
+        },
+        {
+          "id": 27002,
+          "device_id": 27002,
+          "estado": "baja",
+          "fecha_ingreso": "2024-12-30T00:00:00-03:00",
+          "remito_ingreso": "24598",
+          "numero_serie": "N5169830",
+          "numero_interno": "MG 7353",
+          "razon_social": "SIMPLE SALUD SA"
+        },
+        {
+          "id": 29278,
+          "device_id": 29017,
+          "estado": "alquilado",
+          "fecha_ingreso": "2026-04-28T00:00:00-03:00",
+          "remito_ingreso": "4201",
+          "numero_serie": "N5168930",
+          "numero_interno": null,
+          "razon_social": "SIMPLE SALUD SA"
+        }
+      ]
+    },
+    "jobs": {
+      "kind": "jobs",
+      "rows": [
+        {
+          "detalle": {
+            "id": 137,
+            "status": "succeeded",
+            "lote_id": null,
+            "attempts": 1,
+            "device_id": 29017,
+            "sync_type": "stock_entry_str",
+            "created_at": "2026-05-13T12:03:52.628746-03:00",
+            "ingreso_id": 29278,
+            "last_error": null,
+            "updated_at": "2026-06-22T12:17:50.76873-03:00",
+            "company_key": "SEPID",
+            "article_code": "1115007",
+            "numero_serie": "N5168930",
+            "actor_user_id": null,
+            "source_deposit": "NEXORA",
+            "target_deposit": "STR",
+            "next_attempt_at": "2026-05-13T12:03:52.628746-03:00",
+            "ingreso_event_id": null
+          }
+        }
+      ]
+    }
+  },
+  "access": [
+    {
+      "path": "Z:\\Servicio Tecnico\\1_SISTEMA REPARACIONES\\2025-06\\Tablas2025 MG-SEPID 2.0.accdb",
+      "table": "Servicio",
+      "rows": [
+        {
+          "Id": 20856,
+          "CodEmpresa": "REX",
+          "Fecha Ingreso": "2019-11-22 00:00:00",
+          "Marca": "AIRSEP",
+          "Modelo": "NEW LIFE",
+          "NumeroSerie": "VN5168930",
+          "Informepreliminar": null,
+          "RemitoIngreso": 16921,
+          "FechaEntrega": "2019-11-26 00:00:00",
+          "Remito": 20856,
+          "NFactura": "9552",
+          "NdeControl": "v8812/v8813",
+          "Recibido": "XX"
+        },
+        {
+          "Id": 25738,
+          "CodEmpresa": "REX",
+          "Fecha Ingreso": "2024-02-09 00:00:00",
+          "Marca": "AIRSEP",
+          "Modelo": "NEW LIFE",
+          "NumeroSerie": "VN5168930",
+          "Informepreliminar": null,
+          "RemitoIngreso": 22425,
+          "FechaEntrega": "2024-03-11 00:00:00",
+          "Remito": null,
+          "NFactura": "-",
+          "NdeControl": null,
+          "Recibido": "DANIEL"
+        },
+        {
+          "Id": 27002,
+          "CodEmpresa": "REX",
+          "Fecha Ingreso": "2024-12-30 00:00:00",
+          "Marca": "AIRSEP",
+          "Modelo": "NEW LIFE",
+          "NumeroSerie": "MG 7353",
+          "Informepreliminar": "PARA DIAGNOSTICAR QUEDA PARA MGBIO N5168930",
+          "RemitoIngreso": 24598,
+          "FechaEntrega": null,
+          "Remito": null,
+          "NFactura": null,
+          "NdeControl": null,
+          "Recibido": "DESGUACE"
+        }
+      ]
+    },
+    {
+      "path": "Z:\\Servicio Tecnico\\1_SISTEMA REPARACIONES\\Tablas2018.accdb",
+      "table": "Servicio",
+      "rows": [
+        {
+          "Id": 20856,
+          "CodEmpresa": "REX",
+          "Fecha Ingreso": "2019-11-22 00:00:00",
+          "Marca": "AIR SEP",
+          "Modelo": "NEW  LIFE",
+          "NumeroSerie": "N5168930",
+          "Informepreliminar": null,
+          "RemitoIngreso": 16921,
+          "FechaEntrega": "2019-11-26 00:00:00",
+          "Remito": 20856,
+          "NFactura": "9552",
+          "NdeControl": "v8812/v8813",
+          "Recibido": "XX"
+        }
+      ]
+    }
+  ],
+  "workbooks": [
+    {
+      "path": "Z:\\MG BIO\\MADRES\\MADRE 2025.xlsx",
+      "sheet": "MGBIO",
+      "row": 2542,
+      "serial_cell": "G2542",
+      "mg_cell": "H2542",
+      "values": {
+        "2": "MGB",
+        "3": 769,
+        "4": "CONCENTRADOR DE OXIGENO",
+        "5": "AIR SEP",
+        "6": "NEW LIFE ",
+        "7": "N5169830",
+        "8": "MG 7353",
+        "9": "2025-02-12 00:00:00",
+        "11": "RESPIROX"
+      }
+    },
+    {
+      "path": "Z:\\MG BIO\\MADRES\\MADRE 2026.xlsx",
+      "sheet": "SEPID 2026",
+      "row": 2435,
+      "serial_cell": "G2435",
+      "mg_cell": "H2435",
+      "values": {
+        "2": "MGB",
+        "3": 180,
+        "4": "CONCENTRADOR DE OXIGENO",
+        "5": "AIR SEP",
+        "6": "NEW LIFE ",
+        "7": "N5169830",
+        "8": "MG 7353",
+        "9": "2025-02-12 00:00:00",
+        "11": "RESPIROX"
+      }
+    },
+    {
+      "path": "Z:\\MG BIO\\MADRES\\MADRE 2026.xlsx",
+      "sheet": "POR MG",
+      "row": 5093,
+      "serial_cell": "G5093",
+      "mg_cell": "H5093",
+      "values": {
+        "2": "MGB",
+        "3": 180,
+        "4": "CONCENTRADOR DE OXIGENO",
+        "5": "AIR SEP",
+        "6": "NEW LIFE ",
+        "7": "N5169830",
+        "8": "MG 7353",
+        "9": "2025-02-12 00:00:00",
+        "11": "RESPIROX"
+      }
+    }
+  ],
+  "bejerman": {
+    "SBDASEP": {
+      "stock": [
+        {
+          "stpart_CodGen": "1115007 ",
+          "stpdep_Cod": "STL",
+          "stp_Partida": "N5168930",
+          "stp_CantUM1": "0",
+          "fecha_partida": "2025-10-28 00:00:00.000",
+          "stp_Obs": "MG 7353",
+          "fecha_mod": "2026-06-16 10:34:44.000",
+          "stpusu_Codigo": "SPADM6"
+        },
+        {
+          "stpart_CodGen": "1115007 ",
+          "stpdep_Cod": "STR",
+          "stp_Partida": "N5168930",
+          "stp_CantUM1": "0",
+          "fecha_partida": "2026-04-28 00:00:00.000",
+          "stp_Obs": "MG 7353",
+          "fecha_mod": "2026-06-16 10:32:44.000",
+          "stpusu_Codigo": "SPADM6"
+        }
+      ],
+      "movimientos": [
+        {
+          "cms_ID": "11556",
+          "fecha": "2025-10-24 00:00:00.000",
+          "cmstco_Cod": "RTN",
+          "cms_Letra": "R",
+          "cms_CodPvt": "00001",
+          "cms_Nro": "00025637",
+          "cmscli_Cod": "SIMPLE",
+          "mstart_CodGen": "1115007 ",
+          "mstdep_Cod": "STL",
+          "mststp_Partida": "N5168930",
+          "mst_CantUM1": "-1",
+          "fecha_mod": "2025-10-28 16:23:45.000",
+          "cmsusu_Codigo": "SPADM7"
+        },
+        {
+          "cms_ID": "11553",
+          "fecha": "2025-10-28 00:00:00.000",
+          "cmstco_Cod": "ENT",
+          "cms_Letra": " ",
+          "cms_CodPvt": " ",
+          "cms_Nro": "00000750",
+          "cmscli_Cod": "",
+          "mstart_CodGen": "1115007 ",
+          "mstdep_Cod": "STL",
+          "mststp_Partida": "N5168930",
+          "mst_CantUM1": "1",
+          "fecha_mod": "2025-10-28 15:55:33.000",
+          "cmsusu_Codigo": "SPADM7"
+        },
+        {
+          "cms_ID": "13435",
+          "fecha": "2026-04-28 00:00:00.000",
+          "cmstco_Cod": "RDA",
+          "cms_Letra": "R",
+          "cms_CodPvt": "00004",
+          "cms_Nro": "00004201",
+          "cmscli_Cod": "SIMPLE",
+          "mstart_CodGen": "1115007 ",
+          "mstdep_Cod": "STR",
+          "mststp_Partida": "N5168930",
+          "mst_CantUM1": "1",
+          "fecha_mod": "2026-04-28 10:53:12.000",
+          "cmsusu_Codigo": "SPDEP"
+        },
+        {
+          "cms_ID": "14263",
+          "fecha": "2026-06-16 00:00:00.000",
+          "cmstco_Cod": "TRA",
+          "cms_Letra": " ",
+          "cms_CodPvt": " ",
+          "cms_Nro": "00001520",
+          "cmscli_Cod": "",
+          "mstart_CodGen": "1115007 ",
+          "mstdep_Cod": "STR",
+          "mststp_Partida": "N5168930",
+          "mst_CantUM1": "-1",
+          "fecha_mod": "2026-06-16 10:32:44.000",
+          "cmsusu_Codigo": "SPADM6"
+        },
+        {
+          "cms_ID": "14263",
+          "fecha": "2026-06-16 00:00:00.000",
+          "cmstco_Cod": "TRA",
+          "cms_Letra": " ",
+          "cms_CodPvt": " ",
+          "cms_Nro": "00001520",
+          "cmscli_Cod": "",
+          "mstart_CodGen": "1115007 ",
+          "mstdep_Cod": "STL",
+          "mststp_Partida": "N5168930",
+          "mst_CantUM1": "1",
+          "fecha_mod": "2026-06-16 10:32:44.000",
+          "cmsusu_Codigo": "SPADM6"
+        },
+        {
+          "cms_ID": "14264",
+          "fecha": "2026-06-16 00:00:00.000",
+          "cmstco_Cod": "RTA",
+          "cms_Letra": "R",
+          "cms_CodPvt": "00004",
+          "cms_Nro": "00004569",
+          "cmscli_Cod": " GUARD",
+          "mstart_CodGen": "1115007 ",
+          "mstdep_Cod": "STL",
+          "mststp_Partida": "N5168930",
+          "mst_CantUM1": "-1",
+          "fecha_mod": "2026-06-16 10:34:44.000",
+          "cmsusu_Codigo": "SPADM6"
+        }
+      ],
+      "clientes": [
+        {
+          "cli_Cod": " GUARD",
+          "cli_RazSoc": "GUARDIS RUBEN ALBERTO"
+        },
+        {
+          "cli_Cod": "SIMPLE",
+          "cli_RazSoc": "SIMPLE SALUD SA"
+        }
+      ]
+    },
+    "SBDAMGBI": {
+      "stock": [],
+      "movimientos": [],
+      "clientes": [
+        {
+          "cli_Cod": " GUARD",
+          "cli_RazSoc": "GUARDIS RUBEN ALBERTO"
+        },
+        {
+          "cli_Cod": "SIMPLE",
+          "cli_RazSoc": "SIMPLE SALUD SA"
+        }
+      ]
+    }
+  }
+}

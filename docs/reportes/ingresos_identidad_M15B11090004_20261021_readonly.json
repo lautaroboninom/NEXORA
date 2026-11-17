@@ -1,0 +1,294 @@
+[
+  {
+    "kind": "runtime",
+    "database": "servicio_tecnico",
+    "read_only": "on",
+    "queried_at": "2026-10-21T09:13:02.256835-03:00"
+  },
+  {
+    "kind": "devices",
+    "rows": [
+      {
+        "id": 29368,
+        "customer_id": 9,
+        "customer": "ALCLA S.A.C.I.F.I.Y.A.",
+        "numero_serie": "M15B11090004",
+        "numero_interno": "MG 3358",
+        "tipo_guardado": "Monitor multiparamétrico",
+        "marca_id": 114,
+        "marca": "EDAN",
+        "model_id": 188,
+        "modelo": "M3",
+        "tipo_modelo": "Monitor multiparamétrico",
+        "ubicacion_id": 5,
+        "alquilado": false,
+        "alquiler_a": null,
+        "created_at": null,
+        "fecha_creacion": null,
+        "updated_at": null,
+        "created_by": null
+      }
+    ]
+  },
+  {
+    "kind": "ingresos",
+    "rows": [
+      {
+        "id": 17095,
+        "device_id": 29368,
+        "customer_id": null,
+        "cliente_id": null,
+        "fecha_ingreso": "2017-09-28T00:00:00-03:00",
+        "fecha_creacion": "2025-09-18T10:34:00-03:00",
+        "estado": "alquilado",
+        "recibido_por": null,
+        "recibido_por_id": null,
+        "usuario_id": null,
+        "created_by": null,
+        "equipo_tipo": null,
+        "equipo_modelo": null,
+        "remito_ingreso": "11136"
+      },
+      {
+        "id": 29174,
+        "device_id": 29368,
+        "customer_id": null,
+        "cliente_id": null,
+        "fecha_ingreso": "2026-04-06T00:00:00-03:00",
+        "fecha_creacion": "2026-04-07T12:11:00.976726-03:00",
+        "estado": "alquilado",
+        "recibido_por": 7,
+        "recibido_por_id": null,
+        "usuario_id": null,
+        "created_by": null,
+        "equipo_tipo": null,
+        "equipo_modelo": null,
+        "remito_ingreso": "26066"
+      },
+      {
+        "id": 29872,
+        "device_id": 29368,
+        "customer_id": null,
+        "cliente_id": null,
+        "fecha_ingreso": "2026-10-13T00:00:00-03:00",
+        "fecha_creacion": "2026-10-13T13:42:50.020032-03:00",
+        "estado": "reparado",
+        "recibido_por": 1003,
+        "recibido_por_id": null,
+        "usuario_id": null,
+        "created_by": null,
+        "equipo_tipo": null,
+        "equipo_modelo": null,
+        "remito_ingreso": "RDA R 00004-00005461"
+      }
+    ]
+  },
+  {
+    "kind": "schema",
+    "tables": [
+      {
+        "table_name": "audit_log",
+        "columns": [
+          "id",
+          "ts",
+          "user_id",
+          "role",
+          "method",
+          "path",
+          "ip",
+          "user_agent",
+          "status_code",
+          "body"
+        ]
+      },
+      {
+        "table_name": "bejerman_article_sync_log",
+        "columns": [
+          "id",
+          "article_code",
+          "company_key",
+          "classification",
+          "fields_changed",
+          "applied",
+          "skip_reason",
+          "created_at"
+        ]
+      },
+      {
+        "table_name": "bejerman_particular_customer_log",
+        "columns": [
+          "id",
+          "documento",
+          "company_key",
+          "customer_code",
+          "action",
+          "reason",
+          "created_at"
+        ]
+      },
+      {
+        "table_name": "catalogo_accesorios",
+        "columns": [
+          "id",
+          "nombre",
+          "activo"
+        ]
+      },
+      {
+        "table_name": "catalogo_repuestos",
+        "columns": [
+          "id",
+          "codigo",
+          "nombre",
+          "costo_neto",
+          "activo",
+          "source_mtime",
+          "created_at",
+          "updated_at",
+          "precio_venta",
+          "costo_usd",
+          "multiplicador",
+          "stock_on_hand",
+          "stock_min",
+          "tipo_articulo",
+          "categoria",
+          "unidad_medida",
+          "marca_fabricante",
+          "nro_parte",
+          "ubicacion_deposito",
+          "estado",
+          "notas",
+          "fecha_ultima_compra",
+          "fecha_ultimo_conteo",
+          "fecha_vencimiento",
+          "costo_moneda"
+        ]
+      },
+      {
+        "table_name": "catalogo_tipos_equipo",
+        "columns": [
+          "id",
+          "nombre",
+          "activo",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      {
+        "table_name": "devices",
+        "columns": [
+          "id",
+          "customer_id",
+          "marca_id",
+          "model_id",
+          "numero_serie",
+          "propietario",
+          "n_de_control",
+          "alquilado",
+          "alquiler_a",
+          "numero_interno",
+          "tipo_equipo",
+          "variante",
+          "garantia_vence",
+          "ubicacion_id",
+          "propietario_nombre",
+          "propietario_contacto",
+          "propietario_doc",
+          "mg_estado",
+          "mg_inactivo_desde",
+          "mg_venta_fecha",
+          "mg_venta_factura_numero",
+          "mg_venta_remito_numero",
+          "mg_venta_observaciones",
+          "mg_venta_usuario_id",
+          "mg_venta_customer_id",
+          "mg_venta_numero_alternativo"
+        ]
+      },
+      {
+        "table_name": "ingreso_events",
+        "columns": [
+          "id",
+          "ticket_id",
+          "ingreso_id",
+          "de_estado",
+          "a_estado",
+          "usuario_id",
+          "ts",
+          "comentario"
+        ]
+      },
+      {
+        "table_name": "ingreso_open_conflicts",
+        "columns": [
+          "id",
+          "ingreso_id",
+          "conflicting_ingreso_id",
+          "status",
+          "remito_number",
+          "numero_serie",
+          "tipo_equipo",
+          "evidence",
+          "resolution_note",
+          "resolved_by",
+          "resolved_at",
+          "created_by",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      {
+        "table_name": "ingresos",
+        "columns": [
+          "id",
+          "device_id",
+          "estado",
+          "motivo",
+          "fecha_ingreso",
+          "fecha_creacion",
+          "fecha_servicio",
+          "fecha_entrega",
+          "ubicacion_id",
+          "disposicion",
+          "informe_preliminar",
+          "accesorios",
+          "equipo_variante",
+          "remito_ingreso",
+          "remito_salida",
+          "factura_numero",
+          "recibido_por",
+          "comentarios",
+          "garantia_reparacion",
+          "faja_garantia",
+          "presupuesto_estado",
+          "asignado_a",
+          "etiqueta_qr",
+          "alquilado",
+          "alquiler_a",
+          "alquiler_remito",
+          "alquiler_fecha",
+          "propietario_nombre",
+          "propietario_contacto",
+          "propietario_doc",
+          "descripcion_problema",
+          "trabajos_realizados",
+          "resolucion",
+          "garantia_fabrica",
+          "etiq_garantia_ok",
+          "permite_reparacion",
+          "empresa_bejerman",
+          "empresa_facturar",
+          "presupuesto_rechazado_cobro_neto",
+          "presupuesto_rechazado_quote_id",
+          "device_cambio_id",
+          "cambio_destino_viejo",
+          "cambio_fecha",
+          "cambio_registrado_por",
+          "cambio_sin_entrega",
+          "serial_cambio",
+          "cliente_original_id"
+        ]
+      }
+    ]
+  }
+]

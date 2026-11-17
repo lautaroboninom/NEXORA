@@ -33,9 +33,9 @@ function buildPayload(form) {
         cantidad_realizada: realizado ? cantidad_prevista : Math.min(Number(cantidad_realizada), Number(cantidad_prevista)), observaciones })) };
 }
 
-export function LaborHoursInput({ value, onChange, disabled, label = "Mano de obra (horas)" }) {
+export function LaborHoursInput({ value, onChange, onBlur, disabled, label = "Mano de obra (horas)" }) {
   return <label className="block text-sm font-medium">{label}
-    <input aria-label={label} type="text" inputMode="decimal" className="block border rounded p-2 w-40 mt-1 font-normal" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} placeholder="Ej.: 1,5" />
+    <input aria-label={label} type="text" inputMode="decimal" className="block border rounded p-2 w-40 mt-1 font-normal" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} onBlur={onBlur} onKeyDown={(e) => { if (e.key === "Enter" && onBlur) { e.preventDefault(); e.currentTarget.blur(); } }} placeholder="Ej.: 1,5" />
   </label>;
 }
 

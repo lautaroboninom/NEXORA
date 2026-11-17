@@ -56,11 +56,38 @@ class ApplyOwnerDisplayTests(SimpleTestCase):
         self.assertEqual(head["cliente_cuit"], "30-111")
         self.assertEqual(head["cliente_contacto"], "Compras")
 
-    def test_el_propietario_le_gana_al_snapshot(self):
+    def test_el_cliente_de_entrada_le_gana_al_propietario_de_hoy(self):
+        # El cliente de la OS es con el que entró el equipo: una empresa no tiene
+        # "propietario" y lo cargado en el equipo después no la reemplaza.
         head = {
             "cliente": "MG BIO",
             "propietario_nombre": "Ana Gómez",
             "cliente_original": "Sanatorio Güemes",
+        }
+        _apply_owner_display(head)
+        self.assertEqual(head["cliente"], "Sanatorio Güemes")
+
+    def test_equipo_vendido_despues_sale_a_nombre_del_que_lo_trajo(self):
+        # OS 29313: entró de PAN AS, se tomó en parte de pago y hoy figura vendido a
+        # NOVAMED. El papel de esa OS es de PAN AS, con sus datos y no los del comprador.
+        head = {
+            "cliente": "NOVAMED S.A.",
+            "cliente_cuit": "30-222",
+            "cliente_telefono": "4444",
+            "cliente_original": "PAN AS S.R.L.",
+            "cliente_original_cuit": "30703106524",
+            "cliente_original_telefono": "11 5904 2094",
+        }
+        _apply_owner_display(head)
+        self.assertEqual(head["cliente"], "PAN AS S.R.L.")
+        self.assertEqual(head["cliente_cuit"], "30703106524")
+        self.assertEqual(head["cliente_telefono"], "11 5904 2094")
+
+    def test_si_entro_como_particular_manda_el_propietario(self):
+        head = {
+            "cliente": "MG BIO",
+            "propietario_nombre": "Ana Gómez",
+            "cliente_original": "Particular",
         }
         _apply_owner_display(head)
         self.assertEqual(head["cliente"], "Ana Gómez")

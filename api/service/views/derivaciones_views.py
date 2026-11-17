@@ -120,6 +120,21 @@ class DerivarIngresoView(APIView):
                 {"detail": "No se puede derivar una OS liberada, entregada o cerrada."},
                 status=409,
             )
+        # Mientras la OS está en una orden de cambio pendiente, su equipo tiene que seguir en
+        # STR: es el que figura en el RT como recibido en parte de pago.
+        from ..toma_equipos import toma_de_la_os
+
+        reserva = toma_de_la_os(ingreso_id, solo_pendiente=True)
+        if reserva:
+            return Response(
+                {
+                    "detail": (
+                        f"La OS está en la orden de cambio {reserva.get('order_number')}: no se puede "
+                        "derivar hasta que se emita su RT o se la quite de esa orden."
+                    )
+                },
+                status=409,
+            )
 
         prov = q("SELECT id FROM proveedores_externos WHERE id=%s", [proveedor_id], one=True)
         if not prov:

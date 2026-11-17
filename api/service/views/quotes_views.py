@@ -44,6 +44,13 @@ from .helpers import (
     _email_append_footer_text,
 )
 from ..repuestos import get_repuestos_config, calc_costo_ars, calc_precio_venta
+from ..repuestos_presupuestos import (
+    enqueue_quote_consumption,
+    extend_quote_stock,
+    lock_ingreso,
+    parse_stock_assignment,
+    reverse_quote_consumption,
+)
 
 from .. import technical_interventions as technical
 
@@ -649,7 +656,7 @@ def _get_quote_total_update_columns():
 
 def _get_current_quote_row(ingreso_id: int, *, for_update: bool = False):
     if for_update:
-        q("SELECT id FROM ingresos WHERE id=%s FOR UPDATE", [ingreso_id], one=True)
+        lock_ingreso(ingreso_id)
     return q(
         f"""
         SELECT
@@ -764,6 +771,7 @@ def _ensure_current_quote_editable(ingreso_id: int):
     return current
 
 
+@transaction.atomic
 def marcar_quote_no_aplica(ingreso_id: int) -> bool:
     """Deja en 'no_aplica' la versión vigente del presupuesto. Devuelve si aplicó.
 
@@ -778,6 +786,7 @@ def marcar_quote_no_aplica(ingreso_id: int) -> bool:
     rechazó el cliente, esa historia manda. Es la misma regla del botón "No aplica",
     y evita que un cierre le tape a facturación un presupuesto rechazado.
     """
+    lock_ingreso(ingreso_id)
     current = q(
         """
         SELECT id, estado
@@ -798,6 +807,41 @@ def marcar_quote_no_aplica(ingreso_id: int) -> bool:
     if str(current.get("estado") or "").strip() not in {"", "pendiente"}:
         return False
     exec_void("UPDATE quotes SET estado='no_aplica' WHERE id=%s", [current["id"]])
+    return True
+
+
+@transaction.atomic
+def anular_quote_por_canje(
+    ingreso_id: int,
+    *,
+    actor_user_id: int | None = None,
+    motivo: str = "",
+    dejar_no_aplica: bool = True,
+) -> bool:
+    """Anula el presupuesto emitido cuando el equipo se toma en un cambio.
+
+    Conserva la versión enviada al cliente como historial. Para el canje deja la nueva
+    versión en ``no_aplica`` porque la reparación cotizada ya no corresponde.
+    """
+    if not (_annulled_quote_state_available() and _quote_annulment_columns_available()):
+        raise RuntimeError("Falta aplicar apply_quote_anulacion_schema para anular el presupuesto del canje.")
+    lock_ingreso(ingreso_id)
+    current = _get_current_quote_row(ingreso_id, for_update=True)
+    if not current or _quote_estado_str(current.get("estado")) not in EMITTED_QUOTE_STATES:
+        return False
+    qid = current["id"]
+    exec_void(
+        """
+        UPDATE quotes
+           SET estado='anulado', anulacion_motivo=%s, fecha_anulado=now(), anulado_por=%s
+         WHERE id=%s
+        """,
+        [(motivo or "Anulación automática por cambio de equipo.").strip(), actor_user_id, qid],
+    )
+    nueva_version = _clone_quote_version(qid)
+    if dejar_no_aplica:
+        # El cambio reemplaza la reparación cotizada: no hay una nueva respuesta pendiente.
+        exec_void("UPDATE quotes SET estado='no_aplica' WHERE id=%s", [nueva_version])
     return True
 
 
@@ -882,7 +926,7 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
         """
         SELECT
           qi.id, qi.tipo, qi.repuesto_id, qi.repuesto_codigo, qi.descripcion, qi.qty, qi.precio_u,
-          (qi.precio_u_fuera_precio_final IS NOT NULL) AS incluido_precio_final,
+          qi.stock_deposito, qi.stock_partida,
           ROUND(qi.qty * qi.precio_u, 2) AS subtotal,
           qi.costo_u_neto,
           ROUND(qi.qty * COALESCE(qi.costo_u_neto,0), 2) AS costo_total_neto
@@ -920,6 +964,8 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
         )
         or {"x": 0}
     )["x"]
+    # Con la carga técnica cobrada por trabajos, cada trabajo realizado lleva su precio.
+    tot_trabajos = money(sum((it.get("subtotal") or money(0)) for it in items if it.get("tipo") == "servicio"))
 
     subtotal_calc = money(sum((it.get("subtotal") or money(0)) for it in items))
     iva21_calc = money(subtotal_calc * money("0.21"))
@@ -974,11 +1020,13 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
         ),
         "can_revert_rejection": is_current and head_estado == "rechazado" and not ingreso_closed,
         "items": items,
+        **extend_quote_stock(items, selected["id"]),
         "technical": technical_info,
         "versions": versions,
         "pdf_url": head.get("pdf_url") or "",
         "tot_repuestos": tot_rep,
         "mano_obra": mano_obra,
+        "tot_trabajos": tot_trabajos,
         "subtotal": subtotal_calc,
         "iva_21": iva21_calc,
         "total": total_calc,
@@ -1078,7 +1126,8 @@ def _clone_quote_version(source_quote_id: int) -> int:
           precio_u,
           repuesto_id,
           repuesto_codigo,
-          costo_u_neto
+          costo_u_neto,
+          stock_deposito, stock_partida
         )
         SELECT
           %s,
@@ -1088,7 +1137,8 @@ def _clone_quote_version(source_quote_id: int) -> int:
           precio_u,
           repuesto_id,
           repuesto_codigo,
-          costo_u_neto
+          costo_u_neto,
+          stock_deposito, stock_partida
         FROM quote_items
         WHERE quote_id=%s
         ORDER BY id
@@ -1129,6 +1179,7 @@ class QuoteDetailView(APIView):
 class QuoteItemsView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, ingreso_id: int):
         require_roles(request, ["jefe", "admin", "jefe_veedor", "tecnico"])
         if technical.available() and q("SELECT ingreso_id FROM technical_interventions WHERE ingreso_id=%s", [ingreso_id], one=True):
@@ -1198,13 +1249,14 @@ class QuoteItemsView(APIView):
 
         current = _ensure_current_quote_editable(ingreso_id)
         qid = current["id"]
+        stock_deposito, stock_partida = parse_stock_assignment(d)
         _set_audit_user(request)
         exec_void(
             """
-            INSERT INTO quote_items(quote_id, tipo, descripcion, qty, precio_u, repuesto_id, repuesto_codigo, costo_u_neto)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+            INSERT INTO quote_items(quote_id, tipo, descripcion, qty, precio_u, repuesto_id, repuesto_codigo, costo_u_neto, stock_deposito, stock_partida)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             """,
-            [qid, tipo, desc, qty, precio, rep_id, rep_codigo, costo_to_save],
+            [qid, tipo, desc, qty, precio, rep_id, rep_codigo, costo_to_save, stock_deposito, stock_partida],
         )
         _refresh_quote_totals(qid)
         return _quote_response(request, ingreso_id, status_code=201)
@@ -1213,20 +1265,22 @@ class QuoteItemsView(APIView):
 class QuoteItemDetailView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @transaction.atomic
     def patch(self, request, ingreso_id: int, item_id: int):
         require_roles(request, ["jefe", "admin", "jefe_veedor", "tecnico"])
         current = _ensure_current_quote_editable(ingreso_id)
         current_quote_id = current["id"]
         d = request.data or {}
         structured = technical.available() and q("SELECT ingreso_id FROM technical_interventions WHERE ingreso_id=%s", [ingreso_id], one=True)
-        if structured and set(d) - {'precio_u','costo_u_neto'}:
+        # Con carga técnica, el jefe solo corrige importes y elige de qué depósito y partida sale el repuesto.
+        if structured and set(d) - {'precio_u','costo_u_neto','stock_deposito','stock_partida'}:
             raise ValidationError("Revisá las cantidades y los artículos desde la intervención técnica.")
         sets, params = [], []
         desc_from_rep = None
         auto_precio = _QUOTE_COST_MISSING
         current_item = q(
             """
-            SELECT qi.tipo, qi.repuesto_id, qi.repuesto_codigo,qi.precio_u_fuera_precio_final
+            SELECT qi.tipo, qi.repuesto_id, qi.repuesto_codigo, qi.stock_deposito, qi.stock_partida
             FROM quote_items qi
             WHERE qi.quote_id=%s AND qi.id=%s
             """,
@@ -1235,12 +1289,14 @@ class QuoteItemDetailView(APIView):
         )
         if not current_item:
             raise ValidationError("\u00cdtem no encontrado")
-        if structured and current_item['precio_u_fuera_precio_final'] is not None:
-            raise ValidationError('El repuesto está incluido en el precio final de la reparación. Revisá ese precio completo.')
+        if "stock_deposito" in d or "stock_partida" in d:
+            stock_deposito, stock_partida = parse_stock_assignment(d, current=current_item)
+            sets.extend(["stock_deposito=%s", "stock_partida=%s"])
+            params.extend([stock_deposito, stock_partida])
 
         final_tipo = (current_item.get("tipo") or "").strip()
         if structured and final_tipo != 'repuesto':
-            raise ValidationError("La mano de obra se calcula desde las horas presupuestadas.")
+            raise ValidationError("La mano de obra y los trabajos se cobran desde «Forma de cobro».")
         target_repuesto_id = current_item.get("repuesto_id")
         target_repuesto_codigo = current_item.get("repuesto_codigo")
         custom_cost = _parse_quote_item_cost_input(d, request.user)
@@ -1345,6 +1401,7 @@ class QuoteItemDetailView(APIView):
             _refresh_quote_totals(current_quote_id)
         return _quote_response(request, ingreso_id)
 
+    @transaction.atomic
     def delete(self, request, ingreso_id: int, item_id: int):
         if technical.available() and q("SELECT ingreso_id FROM technical_interventions WHERE ingreso_id=%s", [ingreso_id], one=True):
             raise ValidationError("Quitá el artículo desde la intervención técnica y volvé a enviar la carga.")
@@ -1365,6 +1422,7 @@ class QuoteItemDetailView(APIView):
 class QuoteResumenView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @transaction.atomic
     def patch(self, request, ingreso_id: int):
         require_roles(request, ["jefe", "admin", "jefe_veedor", "tecnico"])
         if technical.available() and q("SELECT ingreso_id FROM technical_interventions WHERE ingreso_id=%s", [ingreso_id], one=True):
@@ -1582,6 +1640,7 @@ class QuoteVersionesView(APIView):
 class EmitirPresupuestoView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, ingreso_id: int):
         if not user_has_permission(request.user, "action.presupuesto.manage"):
             raise PermissionDenied("Se requiere permiso para administrar presupuestos.")
@@ -1722,7 +1781,7 @@ class AprobarPresupuestoView(APIView):
             ) or {}
             should_notify_repair_ready = (
                 not was_approved
-                and _quote_estado_str(ingreso_row.get("estado")).lower() == "reparado"
+                and _quote_estado_str(ingreso_row.get("estado")).lower() in {"reparado", "controlado_sin_defecto"}
             )
             bloqueada_por_cotizacion = _motivo_is_cotizacion_equipo(ingreso_row.get("motivo")) and not bool(
                 ingreso_row.get("permite_reparacion")
@@ -1752,62 +1811,12 @@ class AprobarPresupuestoView(APIView):
                 )
 
             if not was_approved:
-                items = q(
-                    """
-                    SELECT repuesto_id, SUM(qty) AS qty
-                    FROM quote_items
-                    WHERE quote_id=%s
-                      AND tipo='repuesto'
-                      AND repuesto_id IS NOT NULL
-                    GROUP BY repuesto_id
-                    """,
-                    [qid],
-                ) or []
-                if technical.available():
-                    items = technical.approval_stock_delta(ingreso_id, qid)
-                for it in items:
-                    rep_id = it.get("repuesto_id")
-                    if not rep_id:
-                        continue
-                    qty = money(it.get("qty") or 0)
-                    if qty == 0:
-                        continue
-                    rep_row = q(
-                        """
-                        SELECT id, codigo, nombre, stock_on_hand, stock_min, ubicacion_deposito
-                        FROM catalogo_repuestos
-                        WHERE id=%s
-                        FOR UPDATE
-                        """,
-                        [rep_id],
-                        one=True,
-                    )
-                    if not rep_row:
-                        continue
-                    stock_prev = money(rep_row.get("stock_on_hand") or 0)
-                    stock_min = money(rep_row.get("stock_min") or 0)
-                    delta = money(-qty)
-                    stock_new = money(stock_prev + delta)
-                    exec_void(
-                        "UPDATE catalogo_repuestos SET stock_on_hand=%s, updated_at=NOW() WHERE id=%s",
-                        [stock_new, rep_id],
-                    )
-                    exec_void(
-                        """
-                        INSERT INTO repuestos_movimientos
-                          (repuesto_id, tipo, qty, stock_prev, stock_new, ref_tipo, ref_id, created_by)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-                        """,
-                        [rep_id, "egreso_aprobado", delta, stock_prev, stock_new, "quote", qid, request.user.id],
-                    )
-                    if stock_prev > stock_min and stock_new <= stock_min:
-                        alert_items.append({
-                            "codigo": rep_row.get("codigo"),
-                            "nombre": rep_row.get("nombre"),
-                            "stock_on_hand": stock_new,
-                            "stock_min": stock_min,
-                            "ubicacion_deposito": rep_row.get("ubicacion_deposito"),
-                        })
+                superseded = technical.superseded_approval(qid)
+                if superseded:
+                    # Una ampliación aprobada reemplaza a la versión aprobada: se revierte su
+                    # consumo y se consume la nueva completa, sin descontar dos veces.
+                    reverse_quote_consumption(superseded["id"], ingreso_id, getattr(request.user, "id", None))
+                enqueue_quote_consumption(qid, ingreso_id, getattr(request.user, "id", None))
 
             if not was_approved and technical.available():
                 technical.finish_approval(qid)
@@ -1945,63 +1954,11 @@ class AprobarPresupuestoView(APIView):
         return _quote_response(request, ingreso_id)
 
 
-def _return_approved_quote_stock(qid: int, user_id) -> None:
-    """Devuelve al stock los repuestos que descontó la aprobación de una versión."""
-    items = q(
-        """
-        SELECT repuesto_id, SUM(qty) AS qty
-        FROM quote_items
-        WHERE quote_id=%s
-          AND tipo='repuesto'
-          AND repuesto_id IS NOT NULL
-        GROUP BY repuesto_id
-        """,
-        [qid],
-    ) or []
-    for it in items:
-        rep_id = it.get("repuesto_id")
-        if not rep_id:
-            continue
-        qty = money(it.get("qty") or 0)
-        if qty == 0:
-            continue
-
-        rep_row = q(
-            """
-            SELECT id, stock_on_hand
-            FROM catalogo_repuestos
-            WHERE id=%s
-            FOR UPDATE
-            """,
-            [rep_id],
-            one=True,
-        )
-        if not rep_row:
-            continue
-
-        stock_prev = money(rep_row.get("stock_on_hand") or 0)
-        delta = money(qty)
-        stock_new = money(stock_prev + delta)
-
-        exec_void(
-            "UPDATE catalogo_repuestos SET stock_on_hand=%s, updated_at=NOW() WHERE id=%s",
-            [stock_new, rep_id],
-        )
-        exec_void(
-            """
-            INSERT INTO repuestos_movimientos
-              (repuesto_id, tipo, qty, stock_prev, stock_new, ref_tipo, ref_id, created_by)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-            """,
-            [rep_id, "ingreso_anulacion_aprobado", delta, stock_prev, stock_new, "quote", qid, user_id],
-        )
-
-
 def _void_approval_replaced_by(rejected_quote_id: int, version_num, user_id):
     """Rechazar una ampliación rechaza todo el presupuesto.
 
     La versión aprobada que la ampliación reemplazaba deja de valer y sus repuestos
-    vuelven al stock. Si el cliente acepta solo una parte, se arma un presupuesto nuevo
+    vuelven al stock (se revierte su consumo). Si el cliente acepta solo una parte, se arma un presupuesto nuevo
     con lo que aprueba. Devuelve la versión anulada y el motivo, o (None, None).
     """
     superseded = technical.superseded_approval(rejected_quote_id)
@@ -2011,7 +1968,9 @@ def _void_approval_replaced_by(rejected_quote_id: int, version_num, user_id):
         f"El cliente rechazó la ampliación (versión {version_num or 1}): "
         "se rechazó todo el presupuesto."
     )
-    _return_approved_quote_stock(superseded["id"], user_id)
+    # El consumo de la versión aprobada se revierte con el mismo mecanismo que una anulación.
+    ingreso_id = q("SELECT ingreso_id FROM quotes WHERE id=%s", [rejected_quote_id], one=True)["ingreso_id"]
+    reverse_quote_consumption(superseded["id"], ingreso_id, user_id)
     if _quote_annulment_columns_available():
         exec_void(
             """
@@ -2076,7 +2035,7 @@ class AnularPresupuestoView(APIView):
             _set_audit_user(request)
 
             if current_estado == "aprobado":
-                _return_approved_quote_stock(qid, getattr(request.user, "id", None))
+                reverse_quote_consumption(qid, ingreso_id, getattr(request.user, "id", None))
 
             # La versión anulada se conserva como histórica -con su fecha de
             # emisión, la de aprobación, su PDF y sus ítems- y lo que se edita a

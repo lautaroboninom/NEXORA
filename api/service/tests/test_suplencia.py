@@ -254,7 +254,6 @@ class RolSuplenteDadoDeAltaEnTodosLadosTests(SimpleTestCase):
             "_REVISION_ROLES": preventivos_views._REVISION_ROLES,
             "_VIEW_ROLES(preventivos)": preventivos_views._VIEW_ROLES,
             "_EDIT_ROLES(tests)": ingreso_tests_views._EDIT_ROLES,
-            "_VIEW_ROLES(tests)": ingreso_tests_views._VIEW_ROLES,
             "VIEW_ROLES(work)": work_views.VIEW_ROLES,
             "MANAGE_ROLES(work)": work_views.MANAGE_ROLES,
             "ACTIVITY_ACTOR_ROLES": metricas_views.ACTIVITY_ACTOR_ROLES,

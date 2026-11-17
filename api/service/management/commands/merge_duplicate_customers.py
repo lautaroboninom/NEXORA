@@ -14,6 +14,13 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
 
 from service.customer_bejerman_sync import BEJERMAN_CUSTOMER_COLUMNS
+from service.customer_merge import (
+    CUSTOMER_REFERENCE_SPECS,
+    load_customer_codes,
+    merge_conflicts,
+    move_customer_references,
+    record_absorbed_codes,
+)
 from service.models import User
 
 
@@ -32,13 +39,7 @@ BASE_MERGE_FIELDS = (
     "email",
 )
 LOCAL_FILL_FIELDS = ("alias_interno",)
-REF_SPECS = (
-    ("devices_customer", "devices", "customer_id"),
-    ("devices_mg_venta_customer", "devices", "mg_venta_customer_id"),
-    ("device_mg_events_venta_customer", "device_mg_events", "venta_customer_id"),
-    ("delivery_orders_customer", "delivery_orders", "customer_id"),
-    ("preventivo_planes_customer", "preventivo_planes", "customer_id"),
-)
+REF_SPECS = CUSTOMER_REFERENCE_SPECS
 REPORT_FIELDS = (
     "approved",
     "confidence",
@@ -91,6 +92,12 @@ REPORT_FIELDS = (
     "target_preventivo_planes_customer",
     "source_preventivo_planes_customer",
     "total_preventivo_planes_customer",
+    "target_route_locations_customer",
+    "source_route_locations_customer",
+    "total_route_locations_customer",
+    "target_ingresos_cliente_original",
+    "source_ingresos_cliente_original",
+    "total_ingresos_cliente_original",
 )
 
 
@@ -536,18 +543,6 @@ def _update_target(customer_id: int, values: dict[str, Any], columns: set[str]) 
         cur.execute(f"UPDATE customers SET {', '.join(sets)} WHERE id = %s", params)
 
 
-def _move_references(source_id: int, target_id: int) -> dict[str, int]:
-    moved: dict[str, int] = {}
-    with connection.cursor() as cur:
-        for key, table, column in REF_SPECS:
-            if not _table_has_column(table, column):
-                moved[key] = 0
-                continue
-            cur.execute(f"UPDATE {table} SET {column} = %s WHERE {column} = %s", [target_id, source_id])
-            moved[key] = int(cur.rowcount or 0)
-    return moved
-
-
 def _delete_source(source_id: int) -> None:
     with connection.cursor() as cur:
         cur.execute("DELETE FROM customers WHERE id = %s", [source_id])
@@ -570,7 +565,7 @@ def _customer_by_id(customer_id: int) -> dict[str, Any] | None:
     return None
 
 
-def _merge_pair(source_id: int, target_id: int) -> dict[str, Any]:
+def _merge_pair(source_id: int, target_id: int, *, user_id: int | None = None) -> dict[str, Any]:
     if source_id == target_id:
         raise CommandError("source_id y target_id no pueden ser iguales.")
     if target_id != min(source_id, target_id):
@@ -588,10 +583,15 @@ def _merge_pair(source_id: int, target_id: int) -> dict[str, Any]:
         raise CommandError(
             f"Merge bloqueado por alias distinto: source_id={source_id}, target_id={target_id}."
         )
-    moved = _move_references(source_id, target_id)
+    conflicts = merge_conflicts(source_id, target_id)
+    if conflicts:
+        raise CommandError(f"Merge bloqueado: source_id={source_id}, target_id={target_id}. " + " ".join(conflicts))
+    previous_codes = [load_customer_codes(source_id), load_customer_codes(target_id)]
+    moved = move_customer_references(source_id, target_id)
     _delete_source(source_id)
     _update_target(target_id, values, columns)
-    return {"source_id": source_id, "target_id": target_id, **moved}
+    absorbed_codes = record_absorbed_codes(target_id, previous_codes, user_id=user_id)
+    return {"source_id": source_id, "target_id": target_id, "absorbed_codes": absorbed_codes, **moved}
 
 
 class Command(BaseCommand):
@@ -629,7 +629,7 @@ class Command(BaseCommand):
                         target_id = int(row.get("target_id") or 0)
                     except Exception as exc:
                         raise CommandError("source_id y target_id deben ser numericos en el CSV.") from exc
-                    merged.append(_merge_pair(source_id, target_id))
+                    merged.append(_merge_pair(source_id, target_id, user_id=user.id))
             self.stdout.write(
                 "MERGE_DUPLICATE_CUSTOMERS "
                 f"mode=apply approved={len(approved_rows)} merged={len(merged)}"

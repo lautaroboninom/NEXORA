@@ -19,7 +19,7 @@ class TechnicalPricingSeedTests(TestCase):
         exec_void('DELETE FROM technical_data_seeds WHERE nombre=%s',[SEED_NAME])
         exec_void('DELETE FROM technical_labor_rates')
         for name,_ in FIXED_PRICES:
-            exec_void('UPDATE technical_work_catalog SET precio_final=NULL WHERE LOWER(BTRIM(nombre))=LOWER(%s)',[name])
+            exec_void('UPDATE technical_work_catalog SET precio=NULL WHERE LOWER(BTRIM(nombre))=LOWER(%s)',[name])
 
     def apply(self):
         call_command('apply_technical_interventions_schema',stdout=StringIO())
@@ -43,8 +43,8 @@ class TechnicalPricingSeedTests(TestCase):
                 primera_hora=first,hora_adicional=following,hora_desde_septima=seventh) for alias in aliases)
         self.assertCountEqual(self.rates(),expected)
         for name,amount in FIXED_PRICES:
-            row=q('SELECT precio_final FROM technical_work_catalog WHERE nombre=%s',[name],one=True)
-            self.assertEqual(str(row['precio_final']),amount)
+            row=q('SELECT precio FROM technical_work_catalog WHERE nombre=%s',[name],one=True)
+            self.assertEqual(str(row['precio']),amount)
         self.assertIsNotNone(q('SELECT applied_at FROM technical_data_seeds WHERE nombre=%s',[SEED_NAME],one=True))
         self.assertEqual(counts,q('''SELECT (SELECT COUNT(*) FROM users) AS users,
             (SELECT COUNT(*) FROM ingresos) AS ingresos,
@@ -56,26 +56,26 @@ class TechnicalPricingSeedTests(TestCase):
         exec_void("""INSERT INTO technical_labor_rates(tipo_equipo,marca,primera_hora,hora_adicional)
             VALUES ('cpap',NULL,999,444),('referencia-inogen-propia','inogen',888,333)""")
         name,_=FIXED_PRICES[0]
-        exec_void('UPDATE technical_work_catalog SET precio_final=777,activo=FALSE WHERE nombre=%s',[name])
+        exec_void('UPDATE technical_work_catalog SET precio=777,activo=FALSE WHERE nombre=%s',[name])
         exec_void('UPDATE technical_billing_config SET diagnostico_limpieza=12345 WHERE id=1')
         self.apply()
         row=q("SELECT primera_hora,hora_adicional,hora_desde_septima FROM technical_labor_rates WHERE tipo_equipo='cpap'",one=True)
         self.assertEqual(row,dict(primera_hora=999,hora_adicional=444,hora_desde_septima=None))
         self.assertIsNone(q("SELECT tipo_equipo FROM technical_labor_rates WHERE tipo_equipo='inogen'",one=True))
         self.assertEqual(q("SELECT primera_hora FROM technical_labor_rates WHERE marca='inogen'",one=True)['primera_hora'],888)
-        self.assertEqual(q('SELECT precio_final,activo FROM technical_work_catalog WHERE nombre=%s',[name],one=True),dict(precio_final=777,activo=False))
+        self.assertEqual(q('SELECT precio,activo FROM technical_work_catalog WHERE nombre=%s',[name],one=True),dict(precio=777,activo=False))
         self.assertEqual(q('SELECT diagnostico_limpieza FROM technical_billing_config WHERE id=1',one=True)['diagnostico_limpieza'],12345)
 
     def test_repeated_preparation_preserves_edits_retired_prices_and_deleted_rates(self):
         self.apply()
         exec_void("UPDATE technical_labor_rates SET primera_hora=222,hora_desde_septima=NULL WHERE tipo_equipo='cpap'")
         exec_void("DELETE FROM technical_labor_rates WHERE tipo_equipo='aspirador'")
-        exec_void('UPDATE technical_work_catalog SET precio_final=NULL,activo=FALSE WHERE nombre=%s',[FIXED_PRICES[0][0]])
-        exec_void('UPDATE technical_work_catalog SET precio_final=123 WHERE nombre=%s',[FIXED_PRICES[1][0]])
+        exec_void('UPDATE technical_work_catalog SET precio=NULL,activo=FALSE WHERE nombre=%s',[FIXED_PRICES[0][0]])
+        exec_void('UPDATE technical_work_catalog SET precio=123 WHERE nombre=%s',[FIXED_PRICES[1][0]])
         rates=self.rates()
-        works=q('SELECT id,nombre,precio_final,activo FROM technical_work_catalog ORDER BY id')
+        works=q('SELECT id,nombre,precio,activo FROM technical_work_catalog ORDER BY id')
         marker=q('SELECT applied_at FROM technical_data_seeds WHERE nombre=%s',[SEED_NAME],one=True)
         self.apply();self.apply()
         self.assertEqual(rates,self.rates())
-        self.assertEqual(works,q('SELECT id,nombre,precio_final,activo FROM technical_work_catalog ORDER BY id'))
+        self.assertEqual(works,q('SELECT id,nombre,precio,activo FROM technical_work_catalog ORDER BY id'))
         self.assertEqual(marker,q('SELECT applied_at FROM technical_data_seeds WHERE nombre=%s',[SEED_NAME],one=True))

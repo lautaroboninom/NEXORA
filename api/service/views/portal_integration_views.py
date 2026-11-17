@@ -21,6 +21,7 @@ from rest_framework.views import APIView
 from service.notifications import emit_notification
 from service.pdf import render_quote_pdf
 from service.ip_utils import get_client_ip
+from service.repuestos_presupuestos import enqueue_quote_consumption, lock_ingreso, reverse_quote_consumption
 
 from .helpers import _fetchall_dicts, _motivo_is_cotizacion_equipo, exec_void, money, os_label, q
 from .ingreso_tests_views import (
@@ -470,8 +471,7 @@ def _budget_summary_payload(row):
         if stored and stored['technical_snapshot']:
             snapshot = technical.json_object(stored['technical_snapshot'])
             payload['diagnosis'] = snapshot.get('diagnostico','')
-            # Una OS que pasó al método nuevo conserva primero el texto que tenía escrito.
-            payload['workToDo'] = '\n'.join(filter(None, [_clean(row.get('trabajos_realizados')), technical.work_text(snapshot)]))
+            payload['workToDo'] = technical.work_text(snapshot)
     return payload
 
 
@@ -1152,7 +1152,7 @@ def _approve_budget_from_portal(row):
     qid = row.get("quote_id")
     alert_items = []
     with transaction.atomic():
-        q("SELECT id FROM ingresos WHERE id=%s FOR UPDATE", [ingreso_id], one=True)
+        lock_ingreso(ingreso_id)
         locked = q("SELECT estado FROM quotes WHERE id=%s FOR UPDATE", [qid], one=True) or {}
         if (locked.get("estado") or "").strip() != "presupuestado":
             return False, "conflict"
@@ -1203,65 +1203,12 @@ def _approve_budget_from_portal(row):
                 [ingreso_id],
             )
 
-        items = q(
-            """
-            SELECT repuesto_id, SUM(qty) AS qty
-            FROM quote_items
-            WHERE quote_id=%s
-              AND tipo='repuesto'
-              AND repuesto_id IS NOT NULL
-            GROUP BY repuesto_id
-            """,
-            [qid],
-        ) or []
-        if technical.available():
-            items = technical.approval_stock_delta(ingreso_id, qid)
-        for item in items:
-            rep_id = item.get("repuesto_id")
-            if not rep_id:
-                continue
-            qty = money(item.get("qty") or 0)
-            if qty == 0:
-                continue
-            rep_row = q(
-                """
-                SELECT id, codigo, nombre, stock_on_hand, stock_min, ubicacion_deposito
-                FROM catalogo_repuestos
-                WHERE id=%s
-                FOR UPDATE
-                """,
-                [rep_id],
-                one=True,
-            )
-            if not rep_row:
-                continue
-            stock_prev = money(rep_row.get("stock_on_hand") or 0)
-            stock_min = money(rep_row.get("stock_min") or 0)
-            delta = money(-qty)
-            stock_new = money(stock_prev + delta)
-            exec_void(
-                "UPDATE catalogo_repuestos SET stock_on_hand=%s, updated_at=NOW() WHERE id=%s",
-                [stock_new, rep_id],
-            )
-            exec_void(
-                """
-                INSERT INTO repuestos_movimientos
-                  (repuesto_id, tipo, qty, stock_prev, stock_new, ref_tipo, ref_id, created_by)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-                """,
-                [rep_id, "egreso_aprobado", delta, stock_prev, stock_new, "quote", qid, None],
-            )
-            if stock_prev > stock_min and stock_new <= stock_min:
-                alert_items.append(
-                    {
-                        "id": rep_row.get("id"),
-                        "codigo": rep_row.get("codigo"),
-                        "nombre": rep_row.get("nombre"),
-                        "stock_on_hand": stock_new,
-                        "stock_min": stock_min,
-                        "ubicacion_deposito": rep_row.get("ubicacion_deposito"),
-                    }
-                )
+        superseded = technical.superseded_approval(qid)
+        if superseded:
+            # Una ampliación aprobada reemplaza a la versión aprobada: se revierte su consumo
+            # y se consume la nueva completa, sin descontar dos veces.
+            reverse_quote_consumption(superseded["id"], ingreso_id, None)
+        enqueue_quote_consumption(qid, ingreso_id, None)
 
         if technical.available():
             technical.finish_approval(qid)
@@ -1283,9 +1230,8 @@ def _reject_budget_from_portal(row, reason=""):
     ingreso_id = row.get("id")
     qid = row.get("quote_id")
     with transaction.atomic():
-        # Primero la OS y después el presupuesto, en el mismo orden que el resto de los
-        # caminos: al revés, dos operaciones simultáneas podían trabarse entre sí.
-        q("SELECT id FROM ingresos WHERE id=%s FOR UPDATE", [ingreso_id], one=True)
+        # Primero la OS y después el presupuesto, en el mismo orden que el resto de los caminos.
+        lock_ingreso(ingreso_id)
         locked = q("SELECT estado, version_num FROM quotes WHERE id=%s FOR UPDATE", [qid], one=True) or {}
         if (locked.get("estado") or "").strip() != "presupuestado":
             return False

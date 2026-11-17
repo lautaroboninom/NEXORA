@@ -18,6 +18,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from .delivery_orders import sync_service_release_orders_invoice_from_ingreso
 from .notifications import active_users_for_notification, emit_notification, notification_email_recipients_for_users
 from .notification_email_outbox import queue_notification_email
+from .pdf import QUOTE_STATES_WITHOUT_CHARGE
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,19 @@ def _col(columns: set[str], alias: str, name: str, default: str = "''", *, cast_
     if cast_text:
         expr = f"CAST({expr} AS TEXT)"
     return f"{expr} AS {name}"
+
+
+def _not_taken_in_part_payment_sql() -> str:
+    """Deja afuera las OS cuyo equipo se tomó en parte de pago.
+
+    Ese equipo ya es nuestro y su OS no le factura nada al cliente: un presupuesto
+    pendiente pasa a «no aplica» y uno aprobado impide la toma. Sin este corte, la toma
+    con destino venta (que cierra la OS como entregada) y la de parque propio (que se
+    libera después) aparecían en cobranzas como OS a facturar.
+    """
+    if "cambio_destino_viejo" not in _table_columns("ingresos"):
+        return "TRUE"
+    return "COALESCE(t.cambio_destino_viejo, '') NOT IN ('mg', 'venta', 'desguace')"
 
 
 def _event_liberation_join() -> tuple[str, str]:
@@ -495,6 +509,10 @@ def _format_service_order_item(
     ingreso_id = int(row.get("ingreso_id"))
     remito = _clean(row.get("remito_salida")) or _clean(row.get("service_order_remito_number"))
     quote_id = row.get("presupuesto_quote_id")
+    # Un presupuesto que no aplica no se factura aunque conserve ítems: anular deja una
+    # copia con los mismos precios y el cierre "no se repara" la pasa a 'no_aplica'.
+    # Sin este corte, a Cobranzas le llegaba el importe del presupuesto anulado.
+    sin_cargo = _clean(row.get("presupuesto_estado")).lower() in QUOTE_STATES_WITHOUT_CHARGE
     item = {
         "id": ingreso_id,
         "ingresoId": ingreso_id,
@@ -530,9 +548,9 @@ def _format_service_order_item(
         "presupuestoVersion": row.get("presupuesto_version"),
         "presupuestoEstado": _clean(row.get("presupuesto_estado")),
         "presupuestoMoneda": _clean(row.get("presupuesto_moneda")) or "ARS",
-        "presupuestoNeto": row.get("presupuesto_neto"),
-        "presupuestoIva21": row.get("presupuesto_iva_21"),
-        "presupuestoTotal": row.get("presupuesto_total"),
+        "presupuestoNeto": Decimal("0.00") if sin_cargo else row.get("presupuesto_neto"),
+        "presupuestoIva21": Decimal("0.00") if sin_cargo else row.get("presupuesto_iva_21"),
+        "presupuestoTotal": Decimal("0.00") if sin_cargo else row.get("presupuesto_total"),
         "presupuestoFormaPago": _clean(row.get("presupuesto_forma_pago")),
         "presupuestoPlazoEntrega": _clean(row.get("presupuesto_plazo_entrega")),
         "presupuestoRechazadoCobroNeto": row.get("presupuesto_rechazado_cobro_neto"),
@@ -540,7 +558,7 @@ def _format_service_order_item(
         "href": f"/cobranzas/facturacion?serviceOrderId={ingreso_id}",
         "pdfUrl": f"/api/cobranzas/os-a-facturar/{ingreso_id}/pdf/",
     }
-    if include_budget_items:
+    if include_budget_items and not sin_cargo:
         item["presupuestoItems"] = _quote_items(quote_id)
     return item
 
@@ -551,6 +569,7 @@ def list_service_orders_to_bill(filters: dict[str, Any] | None = None) -> dict[s
     where = [
         "CAST(t.estado AS TEXT) IN ('liberado', 'entregado')",
         "NULLIF(TRIM(COALESCE(t.factura_numero, '')), '') IS NULL",
+        _not_taken_in_part_payment_sql(),
     ]
     search = _clean(filters.get("q") or filters.get("search"))
     if search:
@@ -593,6 +612,7 @@ def get_service_order_billing_item(ingreso_id: int, *, include_invoiced: bool = 
     params.append(int(ingreso_id))
     if not include_invoiced:
         where.append("NULLIF(TRIM(COALESCE(t.factura_numero, '')), '') IS NULL")
+        where.append(_not_taken_in_part_payment_sql())
     row = q(f"{sql} WHERE {' AND '.join(where)} LIMIT 1", params, one=True)
     return _format_service_order_item(_with_performed_work([row])[0], include_budget_items=True) if row else None
 

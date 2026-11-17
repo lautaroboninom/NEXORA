@@ -24,7 +24,6 @@ export const WORK_QUEUE_AGE_OPTIONS = [
 export const WORK_QUEUE_PROPERTY_OPTIONS = [
   { value: "MG BIO", label: "MG BIO" },
   { value: "Cliente", label: "Cliente" },
-  { value: "Cliente (MG histórico)", label: "Cliente (MG histórico)" },
 ];
 
 export function uniqueOptions(rows, accessor, emptyLabel = "") {

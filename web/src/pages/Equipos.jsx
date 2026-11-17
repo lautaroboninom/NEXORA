@@ -47,11 +47,22 @@ import {
   locationNameKey,
 } from "../lib/ui-helpers";
 import { DEVICE_ACTION, canRequestDeviceBaja, getDeviceActions } from "../lib/device-actions.js";
+import {
+  editableDeviceForm,
+  matchingRentalCustomerId,
+  deviceEditTypeOptions,
+  deviceEditModelOptions,
+  deviceEditLocationOptions,
+  deviceEditRentalName,
+  deviceEditPayload,
+} from "../lib/device-edit.js";
 import DeviceIdentifier from "../components/DeviceIdentifier.jsx";
 import ActionMenu, { ActionButtons } from "../components/ActionMenu.jsx";
 import DeviceBajaModal from "../components/DeviceBajaModal.jsx";
+import AltaEquiposPropiosPanel from "../components/AltaEquiposPropiosPanel.jsx";
 import { DesktopTableWrap, MobileDataCard, MobileDataField, MobileDataList } from "../components/Responsive.jsx";
 import { MobileSortControl, SortableTh } from "../components/TableSortControls.jsx";
+import VarianteInput from "../components/VarianteInput.jsx";
 import { sortRows } from "../lib/table-sort.js";
 
 const TAB_ITEMS = [
@@ -86,7 +97,6 @@ const PROPERTY_FILTER_OPTIONS = [
   { value: "", label: "Todas" },
   { value: "mg", label: "Propio MG/BIO" },
   { value: "cliente", label: "Cliente" },
-  { value: "mg_historico", label: "Cliente (MG histórico)" },
 ];
 
 const RENTAL_FILTER_OPTIONS = [
@@ -162,7 +172,7 @@ function PropiedadBadge({ row }) {
   const alquilado = !!row?.alquilado;
   const hasNumeroInterno = !!String(row?.numero_interno || "").trim();
   if (mgInactivoVenta) {
-    return <span className="px-2 py-1 text-xs rounded bg-gray-100 text-gray-700">Cliente (MG histórico)</span>;
+    return <span className="px-2 py-1 text-xs rounded bg-gray-100 text-gray-700">Cliente</span>;
   }
   if (isMg) {
     if (hasNumeroInterno) return <span className="px-2 py-1 text-xs rounded bg-emerald-100 text-emerald-800">Propio (MG)</span>;
@@ -253,7 +263,7 @@ function initialDeviceFilters(searchParams) {
   const legacyPropio = String(searchParams.get("propio") || "").trim().toLowerCase();
   const propiedad = searchParams.get("propiedad") || (["1", "true", "yes", "y", "t"].includes(legacyPropio) ? "mg" : "");
   return {
-    propiedad,
+    propiedad: propiedad === "mg_historico" ? "cliente" : propiedad,
     tipo_equipo: searchParams.get("tipo_equipo") || "",
     marca_id: searchParams.get("marca_id") || "",
     modelo: searchParams.get("modelo") || "",
@@ -278,7 +288,10 @@ function mergeCustomerRows(...lists) {
   );
 }
 
-function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
+function EditModal({ deviceId, onClose, onSaved, onResolveConflict, canEdit, customers = [] }) {
+  const [device, setDevice] = useState(null);
+  const [conflict, setConflict] = useState(null);
+  const rentalSelectedExplicitly = useRef(false);
   const [form, setForm] = useState({
     customer_id: "",
     tipo_equipo: "",
@@ -307,6 +320,9 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
   const [marcaId, setMarcaId] = useState(null);
 
   const tipoSel = (form.tipo_equipo || "").trim();
+  const modelOptions = deviceEditModelOptions(modelos, form, device || {});
+  const locationOptions = deviceEditLocationOptions(ubicaciones, form.ubicacion_id, device || {});
+  const changes = device ? deviceEditPayload(form, device, customerOptions) : {};
 
   useEffect(() => {
     setCustomerOptions((prev) => mergeCustomerRows(prev, customers));
@@ -334,6 +350,9 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
     (async () => {
       try {
         setLoading(true);
+        setDevice(null);
+        setConflict(null);
+        rentalSelectedExplicitly.current = false;
         setErr("");
         setCatalogErr("");
         const [deviceRes, marcasRows, tiposRows, ubicRows] = await Promise.all([
@@ -358,24 +377,13 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
         setTiposEquipo(Array.from(new Set(tipoList)));
         setUbicaciones(Array.isArray(ubicRows) ? ubicRows : []);
 
-        const alquilerA = String(dev?.alquiler_a || "").trim();
-        const matchedAlquiler = mergeCustomerRows(customers, customerOptions).find(
-          (c) => String(c?.razon_social || "").trim().toLowerCase() === alquilerA.toLowerCase()
-        );
-
-        setForm({
-          customer_id: dev?.customer_id ? String(dev.customer_id) : "",
-          tipo_equipo: String(dev?.tipo_equipo || ""),
-          marca_id: dev?.marca_id ? String(dev.marca_id) : "",
-          modelo_id: dev?.model_id ? String(dev.model_id) : "",
-          variante: String(dev?.variante || ""),
-          numero_serie: String(dev?.numero_serie || ""),
-          numero_interno: String(dev?.numero_interno || ""),
-          ubicacion_id: dev?.ubicacion_id ? String(dev.ubicacion_id) : "",
-          alquilado: !!dev?.alquilado,
-          alquiler_customer_id: matchedAlquiler?.id ? String(matchedAlquiler.id) : "",
-          alquiler_a: alquilerA,
-        });
+        setDevice(dev);
+        setCustomerOptions((prev) => mergeCustomerRows([{
+          id: dev.customer_id,
+          razon_social: dev.customer_nombre,
+          cod_empresa: dev.cod_empresa,
+        }], prev));
+        setForm(editableDeviceForm(dev, mergeCustomerRows(customers, customerOptions)));
         setMarcaId(dev?.marca_id ? Number(dev.marca_id) : null);
         setMarcaTxt(String(dev?.marca || ""));
       } catch (e) {
@@ -391,14 +399,10 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
   }, [deviceId]);
 
   useEffect(() => {
-    if (!form.alquilado || form.alquiler_customer_id) return;
-    const alquilerA = String(form.alquiler_a || "").trim().toLowerCase();
-    if (!alquilerA) return;
-    const match = (customerOptions || []).find(
-      (c) => String(c?.razon_social || "").trim().toLowerCase() === alquilerA
-    );
-    if (match?.id) {
-      setForm((prev) => ({ ...prev, alquiler_customer_id: String(match.id) }));
+    if (!form.alquilado || rentalSelectedExplicitly.current) return;
+    const matchedId = matchingRentalCustomerId(form.alquiler_a, customerOptions);
+    if (matchedId !== form.alquiler_customer_id) {
+      setForm((prev) => ({ ...prev, alquiler_customer_id: matchedId }));
     }
   }, [form.alquilado, form.alquiler_a, form.alquiler_customer_id, customerOptions]);
 
@@ -441,9 +445,7 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
         const rows = await getModelosByBrand(marcaId);
         if (!active) return;
         const list = Array.isArray(rows) ? rows : [];
-        const norm = (s) => (s || "").toString().trim().toUpperCase();
-        const filtered = tipoSel ? list.filter((m) => norm(m?.tipo_equipo) === norm(tipoSel)) : list;
-        setModelos(filtered);
+        setModelos(list);
       } catch (e) {
         if (!active) return;
         setCatalogErr(e?.message || "No se pudieron cargar modelos.");
@@ -469,7 +471,8 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
 
     (async () => {
       try {
-        const vars = await getVariantesPorModelo(modeloId);
+        // Sin caché: la variante pudo agregarse recién en el catálogo, incluso desde otra pestaña.
+        const vars = await getVariantesPorModelo(modeloId, true);
         if (!active) return;
         const seen = new Set();
         const names = (Array.isArray(vars) ? vars : [])
@@ -494,7 +497,8 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
     };
   }, [form.modelo_id]);
 
-  const update = (key, value) =>
+  const update = (key, value) => {
+    if (key === "alquiler_customer_id" || key === "alquilado") rentalSelectedExplicitly.current = true;
     setForm((prev) => {
       const next = { ...prev, [key]: value };
       if (key === "alquilado" && !value) {
@@ -507,6 +511,7 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
       }
       return next;
     });
+  };
 
   const onMarcaInput = (value) => {
     setMarcaTxt(value);
@@ -536,6 +541,26 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
         <div className="text-lg font-semibold mb-2">Editar datos del equipo</div>
         <div className="text-sm text-gray-600 mb-3">Equipo #{deviceId}</div>
         {err && <div className="bg-red-100 text-red-800 border border-red-300 rounded p-2 mb-3">{err}</div>}
+        {conflict?.conflict_device_id && onResolveConflict && (
+          <div className="mb-3 text-sm">
+            <button
+              className="px-3 py-1.5 rounded border hover:bg-gray-50 disabled:opacity-50"
+              disabled={saving}
+              onClick={async () => {
+                try {
+                  setSaving(true);
+                  await onResolveConflict(device, conflict.conflict_device_id);
+                } catch (e) {
+                  setErr(e?.message || "No se pudieron cargar los equipos para comparar.");
+                } finally {
+                  setSaving(false);
+                }
+              }}
+            >
+              Comparar con equipo #{conflict.conflict_device_id}
+            </button>
+          </div>
+        )}
         {catalogErr && <div className="bg-amber-100 border border-amber-300 text-amber-900 rounded p-2 mb-3">{catalogErr}</div>}
 
         {loading ? (
@@ -579,7 +604,7 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
                 disabled={!canEdit || saving}
               >
                 <option value="">-- Seleccionar --</option>
-                {(tiposEquipo || []).map((t, i) => (
+                {deviceEditTypeOptions(tiposEquipo, form.tipo_equipo).map((t, i) => (
                   <option key={`${t}-${i}`} value={t}>{t}</option>
                 ))}
               </select>
@@ -614,7 +639,7 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
                 disabled={!canEdit || !marcaId || saving}
               >
                 <option value="">{!marcaId ? "Seleccione marca primero" : "Seleccione modelo"}</option>
-                {(modelos || []).map((m) => (
+                {modelOptions.map((m) => (
                   <option key={m.id} value={m.id}>{m.nombre}</option>
                 ))}
               </select>
@@ -622,18 +647,12 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
 
             <label className="block md:col-span-2">
               <div className="text-sm text-gray-700 mb-1">Variante / detalle</div>
-              <input
-                list={`edit-device-variantes-list-${deviceId}`}
-                className="border rounded p-2 w-full"
+              <VarianteInput
                 value={form.variante}
-                onChange={(e) => update("variante", e.target.value)}
+                onChange={(value) => update("variante", value)}
+                options={varianteSugeridas}
                 disabled={!canEdit || saving}
               />
-              <datalist id={`edit-device-variantes-list-${deviceId}`}>
-                {(varianteSugeridas || []).map((v, i) => (
-                  <option key={`${v}-${i}`} value={v} />
-                ))}
-              </datalist>
             </label>
 
             <label className="block">
@@ -665,7 +684,7 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
                 disabled={!canEdit || saving}
               >
                 <option value="">Sin ubicación</option>
-                {deduplicatedLocationOptions(ubicaciones, { excludeVirtual: true }).map((u) => (
+                {locationOptions.map((u) => (
                   <option key={u.id} value={u.id}>{u.label || locationDisplayName(u.nombre)}</option>
                 ))}
               </select>
@@ -688,11 +707,14 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
                 <div className="text-sm text-gray-700 mb-1">Alquilado a (cliente) *</div>
                 <select
                   className="border rounded p-2 w-full"
-                  value={form.alquiler_customer_id}
+                  value={form.alquiler_customer_id || (form.alquiler_a ? "existing-rental" : "")}
                   onChange={(e) => update("alquiler_customer_id", e.target.value)}
                   disabled={!canEdit || saving}
                 >
                   <option value="">Seleccione cliente</option>
+                  {!form.alquiler_customer_id && form.alquiler_a && (
+                    <option value="existing-rental">{form.alquiler_a}</option>
+                  )}
                   {(customerOptions || []).map((c) => (
                     <option key={c.id} value={c.id}>
                       {customerOptionLabel(c)}
@@ -711,9 +733,10 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
           {canEdit && (
             <button
               className="px-3 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-              disabled={saving || loading}
+              disabled={saving || loading || !device || !Object.keys(changes).length}
               onClick={async () => {
                 setErr("");
+                setConflict(null);
                 const customerId = Number(form.customer_id || 0);
                 if (!customerId) {
                   setErr("Debe seleccionar una institución.");
@@ -723,36 +746,19 @@ function EditModal({ deviceId, onClose, onSaved, canEdit, customers = [] }) {
                   setErr("Debe elegir una marca válida de las sugerencias.");
                   return;
                 }
-                let alquilerA = "";
-                if (form.alquilado) {
-                  const alquilerCustomer = (customerOptions || []).find(
-                    (c) => String(c.id) === String(form.alquiler_customer_id)
-                  );
-                  if (!alquilerCustomer?.razon_social) {
-                    setErr("Debe seleccionar a qué cliente está alquilado el equipo.");
-                    return;
-                  }
-                  alquilerA = String(alquilerCustomer.razon_social || "").trim();
+                if (form.alquilado && !deviceEditRentalName(form, customerOptions)) {
+                  setErr("Debe seleccionar a qué cliente está alquilado el equipo.");
+                  return;
                 }
 
                 try {
                   setSaving(true);
-                  await patchDeviceEditable(deviceId, {
-                    customer_id: customerId,
-                    tipo_equipo: (form.tipo_equipo || "").trim(),
-                    marca_id: form.marca_id ? Number(form.marca_id) : null,
-                    model_id: form.modelo_id ? Number(form.modelo_id) : null,
-                    variante: (form.variante || "").trim(),
-                    numero_serie: (form.numero_serie || "").trim(),
-                    numero_interno: (form.numero_interno || "").trim(),
-                    ubicacion_id: form.ubicacion_id ? Number(form.ubicacion_id) : null,
-                    alquilado: !!form.alquilado,
-                    alquiler_a: alquilerA,
-                  });
+                  await patchDeviceEditable(deviceId, changes);
                   if (onSaved) await onSaved();
                   onClose();
                 } catch (e) {
                   const ctype = e?.data?.conflict_type;
+                  if (ctype === "NS_DUPLICATE" || ctype === "MG_DUPLICATE") setConflict(e.data);
                   // Un equipo es su número de serie **más** su tipo: el humidificador entra
                   // con la serie del CPAP, así que el choque es sólo contra el mismo tipo.
                   if (ctype === "NS_DUPLICATE")
@@ -1811,7 +1817,22 @@ function AddPreventivoEquipoModal({ onClose, onSelect, onCreateManaged }) {
   );
 }
 
-function AddManagedDeviceModal({ onClose, onSubmit, customers = [], saving = false, error = "" }) {
+function AddManagedDeviceModal({
+  onClose,
+  onSubmit,
+  onPropioDone,
+  customers = [],
+  saving = false,
+  error = "",
+  canCreateClient = true,
+  canCreateOwn = false,
+}) {
+  // Equipo propio: queda a nombre de MG BIO en la Estantería de Alquiler y su partida pasa de VAL a
+  // STL. Se cargan uno o varios con la misma validación contra Bejerman (AltaEquiposPropiosPanel).
+  // Quien sólo puede dar de alta equipos propios no tiene la otra opción.
+  const [propio, setPropio] = useState(canCreateOwn && !canCreateClient);
+  const [propioBusy, setPropioBusy] = useState(false);
+  const [propioHecho, setPropioHecho] = useState(false);
   const [form, setForm] = useState({
     customer_id: "",
     tipo_equipo: "",
@@ -1990,167 +2011,218 @@ function AddManagedDeviceModal({ onClose, onSubmit, customers = [], saving = fal
     setMarcaId(match ? Number(match.id) : null);
   };
 
+  const cabeceraBloqueada = saving || propioBusy;
+
+  // Tipo, marca, modelo y variante: los mismos campos para un equipo de cliente y para uno propio.
+  // En el modo propio los envuelve el panel, para que la empresa se elija antes que el modelo.
+  const camposModelo = (
+    <>
+      <label className="block md:col-span-2">
+        <div className="text-sm text-gray-700 mb-1">Tipo de equipo{propio ? " *" : ""}</div>
+        <select
+          className="border rounded p-2 w-full"
+          value={form.tipo_equipo}
+          onChange={(e) => update("tipo_equipo", e.target.value || "")}
+          disabled={cabeceraBloqueada}
+        >
+          <option value="">-- Seleccionar --</option>
+          {(tiposEquipo || []).map((t, i) => (
+            <option key={`${t}-${i}`} value={t}>{t}</option>
+          ))}
+        </select>
+      </label>
+
+      <label className="block">
+        <div className="text-sm text-gray-700 mb-1">Marca *</div>
+        <input
+          list="managed-device-marcas-list"
+          className="border rounded p-2 w-full"
+          value={marcaTxt}
+          onChange={(e) => onMarcaInput(e.target.value)}
+          placeholder="Marca"
+          disabled={cabeceraBloqueada}
+        />
+        <datalist id="managed-device-marcas-list">
+          {(tipoSel && marcasPorTipo.length ? marcasPorTipo : marcas).map((m) => (
+            <option key={m.id} value={m.nombre} />
+          ))}
+        </datalist>
+        {marcaTxt && !marcaId && (
+          <div className="text-xs text-red-600 mt-1">Elija una marca de las sugeridas.</div>
+        )}
+      </label>
+
+      <label className="block">
+        <div className="text-sm text-gray-700 mb-1">Modelo *</div>
+        <select
+          className="border rounded p-2 w-full"
+          value={form.modelo_id}
+          onChange={(e) => update("modelo_id", e.target.value)}
+          disabled={!marcaId || !modelos.length || cabeceraBloqueada}
+        >
+          <option value="">{!marcaId ? "Seleccione marca primero" : "Seleccione modelo"}</option>
+          {modelos.map((m) => (
+            <option key={m.id} value={m.id}>{m.nombre}</option>
+          ))}
+        </select>
+      </label>
+
+      <label className="block md:col-span-2">
+        <div className="text-sm text-gray-700 mb-1">Variante / detalle</div>
+        <VarianteInput
+          value={form.variante}
+          onChange={(value) => update("variante", value)}
+          options={varianteSugeridas}
+          disabled={cabeceraBloqueada}
+        />
+      </label>
+    </>
+  );
+
   return (
-    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50">
-      <div className="bg-white rounded shadow-lg w-full max-w-xl p-4">
+    <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50 p-4">
+      <div
+        className={`bg-white rounded shadow-lg w-full ${propio ? "max-w-3xl" : "max-w-xl"} p-4 max-h-[90vh] overflow-y-auto`}
+      >
         <div className="text-lg font-semibold mb-2">Agregar equipo al sistema</div>
         <div className="text-sm text-gray-600 mb-3">
           Esta alta registra el equipo en inventario sin generar ingreso ni remito.
         </div>
-        {error && <div className="bg-red-100 border border-red-300 text-red-800 rounded p-2 mb-3">{error}</div>}
+        {!propio && error && (
+          <div className="bg-red-100 border border-red-300 text-red-800 rounded p-2 mb-3">{error}</div>
+        )}
         {catalogErr && <div className="bg-amber-100 border border-amber-300 text-amber-900 rounded p-2 mb-3">{catalogErr}</div>}
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <label className="block md:col-span-2">
-            <div className="text-sm text-gray-700 mb-1">Institución / Cliente *</div>
-            <select
-              className="border rounded p-2 w-full"
-              value={form.customer_id}
-              onChange={(e) => update("customer_id", e.target.value)}
-              disabled={saving}
-            >
-              <option value="">Seleccione una institución</option>
-              {customers.map((c) => (
-                <option key={c.customer_id} value={c.customer_id}>
-                  {customerOptionLabel(c)}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="block md:col-span-2">
-            <div className="text-sm text-gray-700 mb-1">Tipo de equipo</div>
-            <select
-              className="border rounded p-2 w-full"
-              value={form.tipo_equipo}
-              onChange={(e) => update("tipo_equipo", e.target.value || "")}
-              disabled={saving}
-            >
-              <option value="">-- Seleccionar --</option>
-              {(tiposEquipo || []).map((t, i) => (
-                <option key={`${t}-${i}`} value={t}>{t}</option>
-              ))}
-            </select>
-          </label>
-
-          <label className="block">
-            <div className="text-sm text-gray-700 mb-1">Marca *</div>
-            <input
-              list="managed-device-marcas-list"
-              className="border rounded p-2 w-full"
-              value={marcaTxt}
-              onChange={(e) => onMarcaInput(e.target.value)}
-              placeholder="Marca"
-              disabled={saving}
-            />
-            <datalist id="managed-device-marcas-list">
-              {(tipoSel && marcasPorTipo.length ? marcasPorTipo : marcas).map((m) => (
-                <option key={m.id} value={m.nombre} />
-              ))}
-            </datalist>
-            {marcaTxt && !marcaId && (
-              <div className="text-xs text-red-600 mt-1">Elija una marca de las sugeridas.</div>
-            )}
-          </label>
-
-          <label className="block">
-            <div className="text-sm text-gray-700 mb-1">Modelo *</div>
-            <select
-              className="border rounded p-2 w-full"
-              value={form.modelo_id}
-              onChange={(e) => update("modelo_id", e.target.value)}
-              disabled={!marcaId || !modelos.length || saving}
-            >
-              <option value="">{!marcaId ? "Seleccione marca primero" : "Seleccione modelo"}</option>
-              {modelos.map((m) => (
-                <option key={m.id} value={m.id}>{m.nombre}</option>
-              ))}
-            </select>
-          </label>
-
-          <label className="block md:col-span-2">
-            <div className="text-sm text-gray-700 mb-1">Variante / detalle</div>
-            <input
-              list="managed-device-variantes-list"
-              className="border rounded p-2 w-full"
-              value={form.variante}
-              onChange={(e) => update("variante", e.target.value)}
-              disabled={saving}
-            />
-            <datalist id="managed-device-variantes-list">
-              {(varianteSugeridas || []).map((v, i) => (
-                <option key={`${v}-${i}`} value={v} />
-              ))}
-            </datalist>
-          </label>
-
-          <label className="block">
-            <div className="text-sm text-gray-700 mb-1">Número de serie</div>
-            <input
-              className="border rounded p-2 w-full"
-              value={form.numero_serie}
-              onChange={(e) => update("numero_serie", e.target.value)}
-              disabled={saving}
-            />
-          </label>
-          <label className="block">
-            <div className="text-sm text-gray-700 mb-1">Número interno (MG)</div>
-            <input
-              className="border rounded p-2 w-full"
-              value={form.numero_interno}
-              onChange={(e) => update("numero_interno", e.target.value)}
-              disabled={saving}
-            />
-          </label>
-
-          <label className="block md:col-span-2">
-            <span className="inline-flex items-center gap-2 text-sm">
+        {canCreateOwn && !propioHecho && (
+          <div className="mb-3 rounded border border-emerald-200 bg-emerald-50 p-2">
+            <label className="inline-flex items-center gap-2 text-sm font-medium text-emerald-900">
               <input
                 type="checkbox"
-                checked={!!form.alquilado}
-                onChange={(e) => update("alquilado", e.target.checked)}
-                disabled={saving}
+                checked={propio}
+                onChange={(e) => setPropio(e.target.checked)}
+                disabled={!canCreateClient || cabeceraBloqueada}
               />
-              Equipo alquilado
-            </span>
-          </label>
-          {form.alquilado && (
-            <label className="block md:col-span-2">
-              <div className="text-sm text-gray-700 mb-1">Alquilado a (cliente) *</div>
-              <select
-                className="border rounded p-2 w-full"
-                value={form.alquiler_customer_id}
-                onChange={(e) => update("alquiler_customer_id", e.target.value)}
+              Equipo propio
+            </label>
+            <div className="text-xs text-emerald-900 mt-1">
+              {propio
+                ? "Queda como equipo propio en la Estantería de Alquiler, y su partida pasa de VAL a STL en la empresa que elijas (SEPID o MG BIO). Se puede cargar uno o una lista."
+                : "Para equipos nuevos nuestros que van a alquiler, de SEPID o de MG BIO: uno o varios a la vez, con su número interno."}
+            </div>
+          </div>
+        )}
+
+        {propio ? (
+          <AltaEquiposPropiosPanel
+            tipo={tipoSel}
+            marcaId={marcaId}
+            modeloId={form.modelo_id}
+            variante={form.variante}
+            equipoManualLabel={[
+              tipoSel,
+              [marcaTxt, modelos.find((m) => String(m.id) === String(form.modelo_id))?.nombre].filter(Boolean).join(" "),
+              (form.variante || "").trim(),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+            onCancel={onClose}
+            onDone={onPropioDone}
+            onBusyChange={setPropioBusy}
+            onResultado={() => setPropioHecho(true)}
+          >
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">{camposModelo}</div>
+          </AltaEquiposPropiosPanel>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label className="block md:col-span-2">
+                <div className="text-sm text-gray-700 mb-1">Institución / Cliente *</div>
+                <select
+                  className="border rounded p-2 w-full"
+                  value={form.customer_id}
+                  onChange={(e) => update("customer_id", e.target.value)}
+                  disabled={saving}
+                >
+                  <option value="">Seleccione una institución</option>
+                  {customers.map((c) => (
+                    <option key={c.customer_id} value={c.customer_id}>
+                      {customerOptionLabel(c)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {camposModelo}
+
+              <label className="block">
+                <div className="text-sm text-gray-700 mb-1">Número de serie</div>
+                <input
+                  className="border rounded p-2 w-full"
+                  value={form.numero_serie}
+                  onChange={(e) => update("numero_serie", e.target.value)}
+                  disabled={saving}
+                />
+              </label>
+              <label className="block">
+                <div className="text-sm text-gray-700 mb-1">Número interno (MG)</div>
+                <input
+                  className="border rounded p-2 w-full"
+                  value={form.numero_interno}
+                  onChange={(e) => update("numero_interno", e.target.value)}
+                  disabled={saving}
+                />
+              </label>
+
+              <label className="block md:col-span-2">
+                <span className="inline-flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={!!form.alquilado}
+                    onChange={(e) => update("alquilado", e.target.checked)}
+                    disabled={saving}
+                  />
+                  Equipo alquilado
+                </span>
+              </label>
+              {form.alquilado && (
+                <label className="block md:col-span-2">
+                  <div className="text-sm text-gray-700 mb-1">Alquilado a (cliente) *</div>
+                  <select
+                    className="border rounded p-2 w-full"
+                    value={form.alquiler_customer_id}
+                    onChange={(e) => update("alquiler_customer_id", e.target.value)}
+                    disabled={saving}
+                  >
+                    <option value="">Seleccione cliente</option>
+                    {customers.map((c) => (
+                      <option key={c.customer_id} value={c.customer_id}>
+                        {customerOptionLabel(c)}
+                      </option>
+                    ))}
+                  </select>
+                  {!customers.length && (
+                    <div className="text-xs text-amber-700 mt-1">
+                      No hay clientes cargados para seleccionar.
+                    </div>
+                  )}
+                </label>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 mt-4">
+              <button className="px-3 py-1.5 rounded border" onClick={onClose} disabled={saving}>
+                Cancelar
+              </button>
+              <button
+                className="px-3 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                onClick={() => onSubmit(form)}
                 disabled={saving}
               >
-                <option value="">Seleccione cliente</option>
-                {customers.map((c) => (
-                  <option key={c.customer_id} value={c.customer_id}>
-                    {customerOptionLabel(c)}
-                  </option>
-                ))}
-              </select>
-              {!customers.length && (
-                <div className="text-xs text-amber-700 mt-1">
-                  No hay clientes cargados para seleccionar.
-                </div>
-              )}
-            </label>
-          )}
-        </div>
-
-        <div className="flex justify-end gap-2 mt-4">
-          <button className="px-3 py-1.5 rounded border" onClick={onClose} disabled={saving}>
-            Cancelar
-          </button>
-          <button
-            className="px-3 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-            onClick={() => onSubmit(form)}
-            disabled={saving}
-          >
-            Guardar equipo
-          </button>
-        </div>
+                Guardar equipo
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
@@ -2164,6 +2236,8 @@ export default function Equipos() {
   // Recepción da de alta equipos en el mostrador sin poder editar ni tocar preventivos.
   const canCreateDevices =
     canManageDevices || can(user, PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_CREATE);
+  // El alta de equipos propios mueve stock real de VAL a STL en Bejerman: tiene permiso aparte.
+  const canCreateOwnDevices = can(user, PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_CREATE_OWN);
   const canPlanEdit = canManageDevices;
   const canBajaAlta = can(user, PERMISSION_CODES.ACTION_INGRESO_BAJA_ALTA);
   // El backend rechaza la solicitud si el usuario ya puede dar la baja directa.
@@ -2907,6 +2981,15 @@ export default function Equipos() {
     }
   };
 
+  // El alta de equipos propios (uno o varios) se graba en el panel del modal; acá sólo se cierra y
+  // se recarga la lista para que aparezcan las fichas nuevas.
+  const onPropioDevicesCreated = async () => {
+    setAddManagedDeviceOpen(false);
+    setAddManagedDeviceContext("general");
+    if (activeTab !== "equipos") setActiveTab("equipos");
+    await loadDevices(1, { reset: true });
+  };
+
   const runMergeSearch = async () => {
     const term = (mergeSearch || "").trim();
     if (!term) {
@@ -2939,7 +3022,7 @@ export default function Equipos() {
             Gestión de equipos, mantenimientos preventivos e instituciones.
           </p>
         </div>
-        {canCreateDevices && (
+        {(canCreateDevices || canCreateOwnDevices) && (
           <button
             className="btn"
             onClick={() => {
@@ -3589,6 +3672,17 @@ export default function Equipos() {
           canEdit={canEdit}
           customers={sortedInstituciones}
           onClose={() => setEditDeviceId(null)}
+          onResolveConflict={canEdit ? async (current, otherId) => {
+            const res = await getDeviceEditable(otherId);
+            const other = res?.device;
+            if (!current?.id || !other?.id) throw new Error("No se pudieron cargar los equipos para comparar.");
+            openMergeFor(current);
+            setMergeEquipo2(other);
+            setMergeNsChoice(current.numero_serie ? "equipo1" : "equipo2");
+            setMergeMgChoice(current.numero_interno ? "equipo1" : "equipo2");
+            setMergeStep(2);
+            setEditDeviceId(null);
+          } : undefined}
           onSaved={async () => {
             setReloadDevicesKey(Date.now());
             if (activeTab === "preventivos") await loadAgenda();
@@ -3675,14 +3769,17 @@ export default function Equipos() {
           customers={sortedInstituciones}
           onClose={() => setAddManagedDeviceOpen(false)}
           onSubmit={onCreateManagedDevice}
+          onPropioDone={onPropioDevicesCreated}
           saving={addManagedDeviceSaving}
           error={addManagedDeviceErr}
+          canCreateClient={canCreateDevices}
+          canCreateOwn={canCreateOwnDevices && addManagedDeviceContext === "general"}
         />
       )}
 
       {mergeOpen && mergeEquipo1 && (
         <div className="fixed inset-0 bg-black/30 flex items-center justify-center z-50">
-          <div className="bg-white rounded shadow-lg w-full max-w-4xl p-4">
+          <div className="bg-white rounded shadow-lg w-full max-w-4xl p-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-start justify-between mb-3 gap-3">
               <div>
                 <div className="text-lg font-semibold">Unificar equipos</div>
@@ -3726,6 +3823,33 @@ export default function Equipos() {
               <div className="space-y-4 text-sm">
                 {mergeEquipo2 ? (
                   <>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {[mergeEquipo1, mergeEquipo2].map((row, index) => (
+                        <div key={row.id} className={`border rounded p-3 ${index === 0 ? "border-blue-300 bg-blue-50" : ""}`}>
+                          <div className="font-medium mb-2">{index === 0 ? "Ficha destino" : "Ficha a unificar"}: #{row.id}</div>
+                          <div>{row.tipo_equipo || "Sin tipo"} · {[row.marca, deviceModelTitle(row)].filter(Boolean).join(" ")}</div>
+                          <div className="mt-1">Cliente: {row.customer_nombre || deviceCustomerTitle(row)}</div>
+                          <div>Ubicación: {locationDisplayName(row.ubicacion_nombre) || "Sin ubicación"}</div>
+                          <div>Alquiler: {row.alquilado ? (row.alquiler_a || "Sí") : "No"}</div>
+                          {index === 1 && (
+                            <button
+                              className="mt-2 px-2 py-1 rounded border hover:bg-gray-50"
+                              disabled={mergeSaving}
+                              onClick={() => {
+                                setMergeEquipo1(mergeEquipo2);
+                                setMergeEquipo2(mergeEquipo1);
+                                setMergeNsChoice((prev) => prev === "equipo1" ? "equipo2" : "equipo1");
+                                setMergeMgChoice((prev) => prev === "equipo1" ? "equipo2" : "equipo1");
+                                setMergeErr("");
+                              }}
+                            >
+                              Conservar esta ficha
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    <p className="text-gray-700">Se conservará la ficha destino y se trasladarán los ingresos y referencias de la otra. La ubicación y el alquiler se actualizarán según el último ingreso de ambas. Los cambios de edición sin guardar no se aplicarán.</p>
                     <div className="border rounded p-3">
                       <div className="text-sm font-medium mb-2">N/S final</div>
                       <label className="flex items-center gap-2">
@@ -3736,7 +3860,7 @@ export default function Equipos() {
                           checked={mergeNsChoice === "equipo1"}
                           onChange={() => setMergeNsChoice("equipo1")}
                         />
-                        Equipo 1: {mergeEquipo1?.numero_serie || "(vacío)"}
+                        Equipo 1 (#{mergeEquipo1.id}): {mergeEquipo1?.numero_serie || "(vacío)"}
                       </label>
                       <label className="flex items-center gap-2 mt-2">
                         <input
@@ -3746,7 +3870,7 @@ export default function Equipos() {
                           checked={mergeNsChoice === "equipo2"}
                           onChange={() => setMergeNsChoice("equipo2")}
                         />
-                        Equipo 2: {mergeEquipo2?.numero_serie || "(vacío)"}
+                        Equipo 2 (#{mergeEquipo2.id}): {mergeEquipo2?.numero_serie || "(vacío)"}
                       </label>
                     </div>
                     <div className="border rounded p-3">
@@ -3759,7 +3883,7 @@ export default function Equipos() {
                           checked={mergeMgChoice === "equipo1"}
                           onChange={() => setMergeMgChoice("equipo1")}
                         />
-                        Equipo 1: {mergeEquipo1?.numero_interno || "(vacío)"}
+                        Equipo 1 (#{mergeEquipo1.id}): {mergeEquipo1?.numero_interno || "(vacío)"}
                       </label>
                       <label className="flex items-center gap-2 mt-2">
                         <input
@@ -3769,7 +3893,7 @@ export default function Equipos() {
                           checked={mergeMgChoice === "equipo2"}
                           onChange={() => setMergeMgChoice("equipo2")}
                         />
-                        Equipo 2: {mergeEquipo2?.numero_interno || "(vacío)"}
+                        Equipo 2 (#{mergeEquipo2.id}): {mergeEquipo2?.numero_interno || "(vacío)"}
                       </label>
                     </div>
                   </>

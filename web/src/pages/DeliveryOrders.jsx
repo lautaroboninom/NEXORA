@@ -4,6 +4,7 @@ import {
   getBlob,
   getDeliveryOrder,
   getDeliveryOrders,
+  getIngreso,
   patchDeliveryOrderItemPartidas,
   patchDeliveryOrderPriority,
   patchDeliveryOrderRemitoLocation,
@@ -19,13 +20,17 @@ import DeliveryOrderCreateForm from "../components/DeliveryOrderCreateForm.jsx";
 import DeliveryOrderCommercialCorrectionModal from "../components/DeliveryOrderCommercialCorrectionModal.jsx";
 import DeliveryOrderManualRemitoModal from "../components/DeliveryOrderManualRemitoModal.jsx";
 import DeliveryOrderRemitoModal from "../components/DeliveryOrderRemitoModal.jsx";
+import DeliveryOrderSwapReceivedPanel from "../components/DeliveryOrderSwapReceivedPanel.jsx";
 import {
+  isSwapOrder,
+  swapOrderState,
   deliveryOrderBejermanCustomerLabel,
   deliveryOrderCompanyLabel,
   deliveryOrderCommercialLabel,
   deliveryOrderItemCanOmitPartida,
   deliveryOrderItemsSummary,
   deliveryOrderItemPriceCurrency,
+  deliveryOrderPendingDeliveryDays,
   deliveryOrderPriceCurrency,
   deliveryOrderServiceReleaseIngresoIds,
   deliveryOrderServiceReleaseReferences,
@@ -80,6 +85,7 @@ const PENDING_STOCK_ROW_CLASS = "bg-sky-50/90";
 
 const TYPE_LABELS = {
   sale: "Venta",
+  swap: "Cambio de equipos",
   service_release: "Servicio técnico",
   rental: "Alquiler",
   demo: "Demo",
@@ -97,6 +103,12 @@ const EDITABLE_STATUSES = new Set(["pendiente_stock", "pendiente_armado", "armad
 const COMMERCIAL_CORRECTION_BLOCKED_STATUSES = new Set(["entregado_no_facturable", "facturado", "cancelado"]);
 const REMITO_LOCATIONS = new Set(["recepcion", "oficina"]);
 const STUCK_REMITO_GROUP_STATUSES = new Set(["sent_unknown", "failed_review", "failed"]);
+
+// El recordatorio de cada mañana abre la lista ya filtrada con `?estado=armado_pendiente_entrega`.
+function statusFilterFromSearch(search) {
+  const estado = String(new URLSearchParams(search || "").get("estado") || "").trim();
+  return STATUS_LABELS[estado] ? estado : "";
+}
 
 const REMITO_STATUS_LABELS = {
   pending: "Pendiente",
@@ -306,11 +318,48 @@ function StatusChip({ status }) {
   );
 }
 
+function SwapStateChip({ order }) {
+  if (!isSwapOrder(order) || order.status === "cancelado") return null;
+  const state = swapOrderState(order);
+  if (state.destinationsPending) {
+    return (
+      <span className="rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800">
+        Falta destino ({state.destinationsPending})
+      </span>
+    );
+  }
+  if (state.errors) {
+    return (
+      <span className="rounded border border-red-300 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-700">
+        Toma sin aplicar ({state.errors})
+      </span>
+    );
+  }
+  return null;
+}
+
+// El remito ya salió y la orden sigue sin «Entregar»: es lo que Recepción se olvida de cerrar.
+function PendingDeliveryChip({ order }) {
+  const days = deliveryOrderPendingDeliveryDays(order);
+  if (!days) return null;
+  const since = days === 1 ? "desde ayer" : `hace ${days} días`;
+  return (
+    <span
+      className="inline-flex whitespace-nowrap rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800"
+      title="El remito ya está emitido. Si el pedido salió, apretá «Entregar»."
+    >
+      Falta «Entregar» · {since}
+    </span>
+  );
+}
+
 function OrderStatusCell({ order }) {
   return (
     <div className="flex flex-col items-start gap-1">
       {isUrgentOrder(order) && <UrgentChip />}
       <StatusChip status={order.status} />
+      <PendingDeliveryChip order={order} />
+      <SwapStateChip order={order} />
     </div>
   );
 }
@@ -505,7 +554,11 @@ export default function DeliveryOrders() {
   const { user } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
-  const [filters, setFilters] = useState({ status: PENDING_DELIVERY_STATUS_FILTER, q: "", deliveryType: "" });
+  const [filters, setFilters] = useState(() => ({
+    status: statusFilterFromSearch(location.search) || PENDING_DELIVERY_STATUS_FILTER,
+    q: "",
+    deliveryType: "",
+  }));
   const [searchText, setSearchText] = useState("");
   const [orders, setOrders] = useState([]);
   const [page, setPage] = useState(0);
@@ -519,6 +572,8 @@ export default function DeliveryOrders() {
   const [driveSyncMessage, setDriveSyncMessage] = useState("");
   const [manualInvoicePrint, setManualInvoicePrint] = useState(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  // Orden de cambio armada desde una OS ("Crear orden de cambio con esta OS").
+  const [createPrefill, setCreatePrefill] = useState(null);
   const [editingOrder, setEditingOrder] = useState(null);
   const [reviewReturnTo, setReviewReturnTo] = useState("");
   const [detailOrder, setDetailOrder] = useState(null);
@@ -666,6 +721,21 @@ export default function DeliveryOrders() {
     load();
   }, [filters.status, filters.deliveryType, filters.q, page, sort]);
 
+  // El link del aviso puede llegar con la pantalla ya abierta: el estado pisa el filtro y se saca
+  // de la dirección, así no vuelve a pisarlo cuando otro link (?orderId=) cambie la búsqueda.
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (!params.has("estado")) return;
+    const status = statusFilterFromSearch(location.search);
+    if (status) {
+      setFilters((current) => (current.status === status ? current : { ...current, status }));
+      setPage(0);
+    }
+    params.delete("estado");
+    const nextSearch = params.toString();
+    navigate({ pathname: location.pathname, search: nextSearch ? `?${nextSearch}` : "" }, { replace: true });
+  }, [location.pathname, location.search, navigate]);
+
   useEffect(() => {
     if (!user) return;
     const params = new URLSearchParams(location.search);
@@ -710,6 +780,51 @@ export default function DeliveryOrders() {
         );
       });
   }, [canAssignArticles, location.pathname, location.search, navigate, user]);
+
+  // Desde la OS se llega con ?nueva=swap&ingreso=ID: se abre el alta como cambio de equipos,
+  // con el cliente, la empresa y esa OS ya cargados entre lo que se recibe.
+  useEffect(() => {
+    if (!user) return;
+    const params = new URLSearchParams(location.search);
+    if (params.get("nueva") !== "swap") return;
+    const ingresoId = String(params.get("ingreso") || "").trim();
+    params.delete("nueva");
+    params.delete("ingreso");
+    const nextSearch = params.toString();
+    navigate({ pathname: location.pathname, search: nextSearch ? `?${nextSearch}` : "" }, { replace: true });
+    if (!canCreate) {
+      setError("No tiene permiso para crear órdenes de entrega.");
+      return;
+    }
+    const abrir = (prefill) => {
+      setCreatePrefill(prefill);
+      setCreateModalOpen(true);
+    };
+    if (!ingresoId) {
+      abrir({ deliveryType: "swap" });
+      return;
+    }
+    getIngreso(ingresoId)
+      .then((ingreso) =>
+        abrir({
+          deliveryType: "swap",
+          customerId: ingreso?.customer_id,
+          customerName: ingreso?.razon_social,
+          companyKey: ingreso?.empresa_bejerman,
+          receivedDevices: [
+            {
+              ingresoId: Number(ingresoId),
+              destino: "",
+              numeroInternoMg: "",
+              osLabel: `OS ${ingresoId}`,
+              equipmentLabel: [ingreso?.marca, ingreso?.modelo].filter(Boolean).join(" "),
+              equipmentSerial: ingreso?.numero_serie || "",
+            },
+          ],
+        })
+      )
+      .catch((err) => setError(err?.message || "No se pudo leer la OS para armar el cambio de equipos."));
+  }, [canCreate, location.pathname, location.search, navigate, user]);
 
   const updateFilter = (field) => (event) => {
     setFilters((prev) => ({ ...prev, [field]: event.target.value }));
@@ -1514,6 +1629,11 @@ export default function DeliveryOrders() {
         onCorrectCommercialTerms={() => openCommercialCorrection(detailOrder)}
         onPrintInvoice={() => handlePrintInvoice(detailOrder)}
         onPrintExitOrder={openExitRemito}
+        onOrderChanged={(updated) => {
+          if (!updated?.id) return;
+          setDetailOrder(updated);
+          mergeRefreshedOrders([updated]);
+        }}
         onClose={() => setDetailOrder(null)}
       />
       <DeliveryOrderCommercialCorrectionModal
@@ -1524,8 +1644,11 @@ export default function DeliveryOrders() {
       />
       <NewDeliveryOrderModal
         open={createModalOpen}
-        onClose={() => setCreateModalOpen(false)}
-        formProps={{ canEditItemDiscounts: canEditItemDiscounts(user) }}
+        onClose={() => {
+          setCreateModalOpen(false);
+          setCreatePrefill(null);
+        }}
+        formProps={{ canEditItemDiscounts: canEditItemDiscounts(user), prefill: createPrefill }}
         onCreated={() => {
           setError("");
           load();
@@ -1600,6 +1723,7 @@ function DeliveryOrderDetailModal({
   onPrintInvoice,
   onPrintExitOrder,
   onGenerateRemito,
+  onOrderChanged,
   onClose,
 }) {
   const navigate = useNavigate();
@@ -1697,6 +1821,7 @@ function DeliveryOrderDetailModal({
             <DetailField label="Vendedor" value={order.sellerName || order.sellerCode || "-"} />
             <DetailField label="Fecha" value={order.orderDate || "-"} />
             <DetailField label="Condición" value={order.commercialCondition || "-"} />
+            <DetailField label="Plazo comercial" value={order.commercialDeadline || "-"} />
             <DetailField label="Moneda" value={currency === "USD" ? "U$S" : "$"} />
             <DetailField label="TC" value={order.commercialExchangeRate || "-"} />
             <DetailField label="Prioridad">
@@ -1725,8 +1850,14 @@ function DeliveryOrderDetailModal({
             />
           </div>
 
+          {isSwapOrder(order) ? (
+            <DeliveryOrderSwapReceivedPanel order={order} onOrderChanged={onOrderChanged} />
+          ) : null}
+
           <div className="mt-4">
-            <h3 className="text-sm font-semibold text-gray-900">Artículos</h3>
+            <h3 className="text-sm font-semibold text-gray-900">
+              {isSwapOrder(order) ? "Lo que se entrega en venta" : "Artículos"}
+            </h3>
             <div className="mt-2 overflow-hidden rounded border">
               <table className="min-w-full text-left text-sm">
                 <thead className="bg-gray-50 text-xs uppercase text-gray-500">

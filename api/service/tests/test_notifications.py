@@ -20,6 +20,7 @@ from service.bejerman_delivery import (
     list_rental_available_equipment,
     register_delivery_order_remitos,
     reissue_corrected_bejerman_remito_review,
+    resolve_bejerman_remito_review,
     verify_bejerman_remito_review,
 )
 from service.delivery_orders import (
@@ -55,7 +56,7 @@ from service.notifications import (
 )
 from service.permissions import apply_overrides
 from service.remito_pdf_notifications import notify_bejerman_remito_pdf_issued
-from service.bejerman_sdk import BejermanSdkResponseError
+from service.bejerman_sdk import BejermanSdkResponseError, BejermanSdkUnavailable, normalize_date
 from service.repair_ready_notifications import (
     notify_no_se_repara_for_remito,
     notify_repair_ready_for_remito,
@@ -397,6 +398,8 @@ class NotificationsAPITest(TestCase):
         invoice_number: str | None = None,
         attach_bejerman_group: bool = True,
         billing_required: bool = True,
+        price_currency: str = "ARS",
+        exchange_rate: str | None = None,
     ) -> dict:
         order = create_delivery_order(
             {
@@ -409,6 +412,8 @@ class NotificationsAPITest(TestCase):
                 "companyKey": "SEPID",
                 "sellerName": "Ventas",
                 "commercialDeadline": "15 días",
+                "commercialExchangeRate": exchange_rate,
+                "priceCurrency": price_currency,
                 "status": status,
                 "remitoNumber": remito_number,
                 "invoiceNumber": invoice_number or "",
@@ -418,7 +423,7 @@ class NotificationsAPITest(TestCase):
                         "description": "Equipo de prueba",
                         "quantity": 2,
                         "unitPrice": "1000.00",
-                        "priceCurrency": "ARS",
+                        "priceCurrency": price_currency,
                         "discountPercent": "0",
                     }
                 ],
@@ -515,6 +520,38 @@ class NotificationsAPITest(TestCase):
 
         self.client.force_authenticate(user=self.tecnico)
         resp = self.client.post(f"/api/ingresos/{self.ingreso_id}/reparado/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 200)
+        mock_notify.assert_called_once()
+        args, kwargs = mock_notify.call_args
+        self.assertEqual(args[0], self.ingreso_id)
+        self.assertIn("request", kwargs)
+
+    @patch("service.views.ingresos_views.require_roles", return_value=None)
+    @patch("service.views.ingresos_views.ingreso_targets_rental_stock", return_value=False)
+    @patch("service.views.ingresos_views.ingreso_is_demo_return", return_value=False)
+    @patch("service.views.ingresos_views.notify_repair_ready_for_remito")
+    def test_marcar_controlado_sin_defecto_con_presupuesto_aprobado_dispara_aviso_de_remito(
+        self,
+        mock_notify,
+        _mock_demo_return,
+        _mock_internal_equipment,
+        _mock_roles,
+    ):
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ingresos
+                   SET estado='reparar',
+                       presupuesto_estado='aprobado',
+                       asignado_a=%s
+                 WHERE id=%s
+                """,
+                [self.tecnico.id, self.ingreso_id],
+            )
+
+        self.client.force_authenticate(user=self.tecnico)
+        resp = self.client.post(f"/api/ingresos/{self.ingreso_id}/controlado-sin-defecto/", {}, format="json")
 
         self.assertEqual(resp.status_code, 200)
         mock_notify.assert_called_once()
@@ -2298,7 +2335,10 @@ class NotificationsAPITest(TestCase):
                 }
 
         with patch("service.bejerman_delivery.BejermanSDKClient", FakeManualRemitoClient):
-            prepared = mark_prepared(order["id"], self.recepcion.id, "RT R 00001-00022345")
+            prepared = mark_prepared(
+                order["id"], self.recepcion.id, "RT R 00001-00022345",
+                issue_date="2026-10-20", seller_code="TOM",
+            )
 
         self.assertEqual(prepared["remitoNumber"], "RT R 00001-00022345")
         self.assertEqual(init_kwargs[0]["company_key"], "SEPID")
@@ -2307,6 +2347,8 @@ class NotificationsAPITest(TestCase):
         self.assertEqual(sent_comprobantes[0]["Comprobante_PtoVenta"], "00001")
         self.assertEqual(sent_comprobantes[0]["Comprobante_Numero"], "00022345")
         self.assertEqual(sent_comprobantes[0]["Comprobante_ActualizaStock"], "S")
+        self.assertEqual(normalize_date(sent_comprobantes[0]["Comprobante_FechaEmision"]), "2026-10-20")
+        self.assertEqual(sent_comprobantes[0]["Vendedor_Codigo"], "TOM")
         article_lines = [item for item in sent_comprobantes[0]["Comprobante_Items"] if item["Item_Tipo"] == "A"]
         self.assertEqual(article_lines[0]["Item_Deposito"], "VAL")
         self.assertEqual(article_lines[0]["Item_Partida"], "P-do-manual-pv1")
@@ -2379,13 +2421,16 @@ class NotificationsAPITest(TestCase):
         )
         item_ids = [item["id"] for item in order["items"]]
         payload = {
+            "sellerCode": "TOM",
             "remitos": [
                 {
                     "remitoNumber": "RT R 00001-00088101",
+                    "issueDate": "2026-10-20",
                     "allocations": [{"itemId": item_ids[0], "quantity": 1}],
                 },
                 {
                     "remitoNumber": "RT R 00001-00088102",
+                    "issueDate": "2026-10-21",
                     "allocations": [{"itemId": item_ids[1], "quantity": 1}],
                 },
             ]
@@ -2409,15 +2454,20 @@ class NotificationsAPITest(TestCase):
         self.assertTrue(partial["partial"])
         self.assertEqual(partial["remitoSetStatus"], "partial")
         self.assertEqual(partial["remitoNumbers"], ["RT R 00001-00088101"])
+        self.assertEqual(partial["order"]["sellerCode"], "TOM")
+        self.assertEqual(partial["order"]["remitos"][0]["issueDate"], "2026-10-20")
 
         changed_payload = {
+            "sellerCode": "TOM",
             "remitos": [
                 {
                     "remitoNumber": "RT R 00001-00088101",
+                    "issueDate": "2026-10-20",
                     "allocations": [{"itemId": item_ids[1], "quantity": 1}],
                 },
                 {
                     "remitoNumber": "RT R 00001-00088102",
+                    "issueDate": "2026-10-21",
                     "allocations": [{"itemId": item_ids[0], "quantity": 1}],
                 },
             ]
@@ -5782,6 +5832,325 @@ class NotificationsAPITest(TestCase):
             state = cur.fetchone()
         self.assertEqual(state, (None, "failed_review", "ready_for_correction", "confirmed_not_imported"))
 
+    # -- Timeout con el importador de Bejerman trabado (OE-00675, 21/10/2026) ---------
+    #
+    # El RT se mandó, Bejerman no contestó en 30 s porque su importador esperaba un lock
+    # de un reporte Crystal colgado, y la importación siguió viva: el RT entró 41 minutos
+    # después. En el medio se marcó «no se emitió» y la orden quedó libre para otro RT.
+
+    TIMEOUT_20261021 = (
+        "Error HTTP Bejerman: HTTPConnectionPool(host='45.173.2.155', port=80): "
+        "Read timed out. (read timeout=30)"
+    )
+
+    def _orden_para_timeout(self, order_id, order_number):
+        with self._delivery_partida_stock_patch(
+            [{"articleCode": "1202014", "depositCode": "VAL", "partida": "D2507112H", "availableQuantity": 20}]
+        ):
+            return create_delivery_order(
+                {
+                    "id": order_id,
+                    "orderNumber": order_number,
+                    "customerId": self.customer_id,
+                    "deliveryType": "sale",
+                    "companyKey": "MGBIO",
+                    "sellerName": "Ventas",
+                    "sellerCode": "EZE",
+                    "status": "armado_pendiente_entrega",
+                    "items": [
+                        {
+                            "articleCode": "1202014",
+                            "articleName": "Máscara buconasal",
+                            "articleRequiresPartida": True,
+                            "description": "Máscara buconasal",
+                            "quantity": 1,
+                            "unitPrice": "29",
+                            "partidas": [
+                                {"partida": "D2507112H", "assignedQuantity": 1, "stockDepositCode": "VAL"}
+                            ],
+                        }
+                    ],
+                },
+                self.jefe.id,
+            )
+
+    def _cliente_con_timeout(self):
+        timeout_message = self.TIMEOUT_20261021
+
+        class TimeoutClient:
+            def __init__(self):
+                self.ingresar_count = 0
+                self.lookup_count = 0
+
+            def list_clientes(self):
+                return {
+                    "DatosJSON": [
+                        {
+                            "Cliente_Codigo": "CLI-NOTIF",
+                            "Cliente_RazonSocial": "Clínica Notificaciones",
+                            "Cliente_NroDocumento": "30700000000",
+                            "Cliente_Provincia": "02",
+                            "Cliente_TipoDocumento": "1",
+                            "Cliente_SitIVA": "6",
+                        }
+                    ]
+                }
+
+            def list_articulos(self, filters=None, limit=20):
+                return {
+                    "DatosJSON": [
+                        {
+                            "Articulo_Codigo": "1202014",
+                            "Articulo_Descripcion": "Máscara buconasal",
+                            "Art_TipoTasaVentas": "1",
+                            "Art_CodTasaIVAVentas": "01",
+                        }
+                    ]
+                }
+
+            def list_comprobantes_ventas(self, filters):
+                self.lookup_count += 1
+                return {"DatosJSON": []}
+
+            def ingresar_comprobante_ventas_json(self, comprobante, **kwargs):
+                self.ingresar_count += 1
+                if self.ingresar_count == 1:
+                    raise BejermanSdkUnavailable(timeout_message)
+                return {
+                    "Resultado": "OK",
+                    "DatosJSON": {
+                        "Comprobante_Tipo": "RT",
+                        "Comprobante_Letra": "R",
+                        "Comprobante_PtoVenta": "00007",
+                        "Comprobante_Numero": "00000140",
+                    },
+                }
+
+        return TimeoutClient()
+
+    def _emitir_con_timeout(self, order, fake_client):
+        with patch("service.bejerman_delivery.BejermanSDKClient", return_value=fake_client):
+            with self.assertRaises(DeliveryOrderError) as ctx:
+                generate_bejerman_remito([order["id"]], self.jefe.id, {"issueDate": "2026-10-21"})
+        self.assertEqual(ctx.exception.code, "BEJERMAN_REMITO_REQUIRES_REVIEW")
+        with connection.cursor() as cur:
+            cur.execute("SELECT bejerman_remito_group_id FROM delivery_orders WHERE id = %s", [order["id"]])
+            group_id = cur.fetchone()[0]
+        self.assertTrue(group_id)
+        return group_id
+
+    @staticmethod
+    def _sql_con_el_rt_sellado(group_id, numero="00000131"):
+        """Lo que devuelve el SQL directo de Bejerman cuando el RT del intento sí entró."""
+
+        mensaje = f"NEXORA {group_id}"[:40]  # Bejerman recorta el mensaje a 40 caracteres.
+
+        def lookup(*args, lookup_outcome=None, **kwargs):
+            if lookup_outcome is not None:
+                lookup_outcome.update({"status": "success", "rowCount": 1})
+            return [
+                {
+                    "Comprobante_ID": "20871",
+                    "Comprobante_Tipo": "RT",
+                    "Comprobante_Letra": "R",
+                    "Comprobante_PtoVenta": "00007",
+                    "Comprobante_Numero": numero,
+                    "Comprobante_FechaEmision": "2026-10-21",
+                    "Cliente_Codigo": "CLI-NOTIF",
+                    "Comprobante_TipoOperacion": "MC",
+                    "Comprobante_Mensaje": mensaje,
+                    "Item_CodigoArticulo": "1202014",
+                    "Item_Partida": "D2507112H",
+                    "Item_Deposito": "VAL",
+                    "Item_CantidadUM1": "1",
+                    "Item_DescripArticulo": "Máscara buconasal",
+                    "Recovery_Text": f"{mensaje} Máscara buconasal 1202014 D2507112H",
+                }
+            ]
+
+        return lookup
+
+    def _remito_y_grupo(self, order_id, group_id):
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT o.remito_number, o.bejerman_remito_group_id, g.status,
+                       g.response_summary->>'reviewState'
+                  FROM delivery_orders o
+                  CROSS JOIN bejerman_remito_groups g
+                 WHERE o.id = %s AND g.id = %s
+                """,
+                [order_id, group_id],
+            )
+            return cur.fetchone()
+
+    def test_timeout_con_bejerman_trabado_no_deja_marcar_no_emitido(self):
+        order = self._orden_para_timeout("do-remito-trabado-no-emitido", "OE-TRABA-01")
+        fake_client = self._cliente_con_timeout()
+        group_id = self._emitir_con_timeout(order, fake_client)
+
+        trabada = {
+            "status": "success",
+            "stuck": {
+                "spid": 151,
+                "command": "INSERT",
+                "seconds": 1560,
+                "startedAt": "2026-10-21 10:34:09",
+                "waitType": "LCK_M_X",
+                "blockingSpid": 58,
+                "blockingProgram": "SBRptRdoEXE",
+                "blockingSince": "2026-10-21 08:43:17",
+                "count": 1,
+            },
+        }
+        with (
+            patch("service.bejerman_delivery.BejermanSDKClient", return_value=fake_client),
+            patch("service.bejerman_delivery.bejerman_stuck_sdk_imports", return_value=trabada),
+            self.assertRaises(DeliveryOrderError) as ctx,
+        ):
+            resolve_bejerman_remito_review(
+                group_id,
+                self.jefe.id,
+                {"decision": "not_emitted", "confirm": True, "reason": "Lo busqué en Bejerman y no está."},
+            )
+
+        self.assertEqual(ctx.exception.code, "BEJERMAN_REMITO_IMPORT_IN_PROGRESS")
+        self.assertIn("«SBRptRdoEXE» (sesión 58", str(ctx.exception))
+        # La orden sigue atada al proceso: nadie puede emitir otro remito encima.
+        remito, linked_group, status, review_state = self._remito_y_grupo(order["id"], group_id)
+        self.assertIsNone(remito)
+        self.assertEqual(linked_group, group_id)
+        self.assertEqual(status, "failed_review")
+        self.assertNotEqual(review_state, "ready_for_correction")
+        self.assertEqual(fake_client.ingresar_count, 1)
+
+    def test_no_emitido_adopta_el_remito_que_bejerman_tiene_con_el_sello(self):
+        order = self._orden_para_timeout("do-remito-no-emitido-adopta", "OE-TRABA-02")
+        fake_client = self._cliente_con_timeout()
+        group_id = self._emitir_con_timeout(order, fake_client)
+        lookups_antes = fake_client.lookup_count
+
+        with (
+            patch("service.bejerman_delivery.BejermanSDKClient", return_value=fake_client),
+            patch("service.bejerman_delivery._bejerman_remote_recovery_enabled", return_value=True),
+            patch(
+                "service.bejerman_delivery._remote_sales_recovery_records",
+                side_effect=self._sql_con_el_rt_sellado(group_id),
+            ),
+            patch(
+                "service.bejerman_delivery.bejerman_stuck_sdk_imports",
+                return_value={"status": "success", "stuck": None},
+            ),
+        ):
+            result = resolve_bejerman_remito_review(
+                group_id,
+                self.jefe.id,
+                {"decision": "not_emitted", "confirm": True, "reason": "Lo busqué en Bejerman y no está."},
+            )
+
+        self.assertTrue(result["notEmittedRejected"])
+        self.assertEqual(result["remitoNumber"], "RT R 00007-00000131")
+        self.assertIn("No se marcó como no emitido", result["detail"])
+        # Con el SQL directo disponible no se paga el listado del SDK, que está roto.
+        self.assertEqual(fake_client.lookup_count, lookups_antes)
+        self.assertEqual(fake_client.ingresar_count, 1)
+        remito, linked_group, status, _review_state = self._remito_y_grupo(order["id"], group_id)
+        self.assertEqual(remito, "RT R 00007-00000131")
+        self.assertEqual(linked_group, group_id)
+        self.assertEqual(status, "reconciled")
+
+    def test_emitir_de_nuevo_tras_no_emitido_adopta_el_remito_que_aparecio(self):
+        order = self._orden_para_timeout("do-remito-reemision-adopta", "OE-TRABA-03")
+        fake_client = self._cliente_con_timeout()
+        group_id = self._emitir_con_timeout(order, fake_client)
+
+        # «No se emitió»: Bejerman todavía no lo tiene y la orden queda libre.
+        with patch("service.bejerman_delivery.BejermanSDKClient", return_value=fake_client):
+            resolve_bejerman_remito_review(
+                group_id,
+                self.jefe.id,
+                {"decision": "not_emitted", "confirm": True, "reason": "Lo busqué en Bejerman y no está."},
+            )
+        remito, linked_group, status, review_state = self._remito_y_grupo(order["id"], group_id)
+        self.assertEqual((remito, linked_group, review_state), (None, None, "ready_for_correction"))
+
+        # La importación trabada termina después: el RT aparece con el sello del intento.
+        # Emitir de nuevo desde la orden tiene que adoptarlo, no sacar un segundo RT.
+        with (
+            patch("service.bejerman_delivery.BejermanSDKClient", return_value=fake_client),
+            patch("service.bejerman_delivery._bejerman_remote_recovery_enabled", return_value=True),
+            patch(
+                "service.bejerman_delivery._remote_sales_recovery_records",
+                side_effect=self._sql_con_el_rt_sellado(group_id),
+            ),
+            patch(
+                "service.bejerman_delivery.bejerman_stuck_sdk_imports",
+                return_value={"status": "success", "stuck": None},
+            ),
+        ):
+            result = generate_bejerman_remito([order["id"]], self.jefe.id, {"issueDate": "2026-10-21"})
+
+        self.assertEqual(result["remitoNumber"], "RT R 00007-00000131")
+        self.assertEqual(result["adoptedFromPreviousAttempt"], group_id)
+        self.assertEqual(fake_client.ingresar_count, 1)
+        remito, linked_group, status, _review_state = self._remito_y_grupo(order["id"], group_id)
+        self.assertEqual(remito, "RT R 00007-00000131")
+        self.assertEqual(linked_group, group_id)
+        self.assertEqual(status, "reconciled")
+
+    def test_emitir_de_nuevo_tras_no_emitido_espera_si_bejerman_sigue_trabado(self):
+        order = self._orden_para_timeout("do-remito-reemision-trabada", "OE-TRABA-04")
+        fake_client = self._cliente_con_timeout()
+        group_id = self._emitir_con_timeout(order, fake_client)
+        with patch("service.bejerman_delivery.BejermanSDKClient", return_value=fake_client):
+            resolve_bejerman_remito_review(
+                group_id,
+                self.jefe.id,
+                {"decision": "not_emitted", "confirm": True, "reason": "Lo busqué en Bejerman y no está."},
+            )
+
+        trabada = {"status": "success", "stuck": {"spid": 151, "command": "INSERT", "seconds": 300}}
+        with (
+            patch("service.bejerman_delivery.BejermanSDKClient", return_value=fake_client),
+            patch("service.bejerman_delivery.bejerman_stuck_sdk_imports", return_value=trabada),
+            self.assertRaises(DeliveryOrderError) as ctx,
+        ):
+            generate_bejerman_remito([order["id"]], self.jefe.id, {"issueDate": "2026-10-21"})
+
+        self.assertEqual(ctx.exception.code, "BEJERMAN_REMITO_IMPORT_IN_PROGRESS")
+        self.assertEqual(fake_client.ingresar_count, 1)
+        self.assertIsNone(self._remito_y_grupo(order["id"], group_id)[0])
+
+    def test_reemision_tras_timeout_acepta_el_mismo_comprobante(self):
+        # Exigir un comprobante distinto es para cuando Bejerman rechazó los datos. Tras un
+        # timeout confirmado como no emitido, reenviar el mismo es lo que corresponde; antes
+        # «Emitir corregido» respondía «el comprobante no cambió» y no había salida.
+        order = self._orden_para_timeout("do-remito-reemision-timeout", "OE-TRABA-05")
+        fake_client = self._cliente_con_timeout()
+        group_id = self._emitir_con_timeout(order, fake_client)
+
+        with patch("service.bejerman_delivery.BejermanSDKClient", return_value=fake_client):
+            resolve_bejerman_remito_review(
+                group_id,
+                self.jefe.id,
+                {"decision": "not_emitted", "confirm": True, "reason": "Lo busqué en Bejerman y no está."},
+            )
+            result = reissue_corrected_bejerman_remito_review(
+                group_id,
+                self.jefe.id,
+                {"confirm": True, "issueDate": "2026-10-21"},
+            )
+
+        self.assertEqual(fake_client.ingresar_count, 2)
+        self.assertEqual(result["remitoNumber"], "RT R 00007-00000140")
+        self.assertEqual(result["previousGroupId"], group_id)
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT response_summary->>'reviewState' FROM bejerman_remito_groups WHERE id = %s",
+                [group_id],
+            )
+            self.assertEqual(cur.fetchone()[0], "superseded")
+
     def test_remito_bejerman_revision_bloquea_reemision_forzada_sin_perder_auditoria(self):
         with self._delivery_partida_stock_patch(
             [{"articleCode": "1202014", "depositCode": "VAL", "partida": "D2507112H", "availableQuantity": 20}]
@@ -6357,16 +6726,15 @@ class NotificationsAPITest(TestCase):
         PUBLIC_WEB_URL="https://nexora.test",
         DEFAULT_FROM_EMAIL="noreply@nexora.test",
     )
-    def test_supervisor_corrige_precio_plazo_solo_en_nexora_y_notifica_cobranzas(self):
+    def test_supervisor_corrige_precio_en_bejerman_y_notifica_cobranzas(self):
         order = self._create_commercial_correction_order()
         mail.outbox = []
         item = order["items"][0]
         self.client.force_authenticate(user=self.supervisor)
 
         with patch(
-            "service.delivery_orders.perform_bejerman_remito_price_fix",
-            create=True,
-            side_effect=AssertionError("La corrección local no debe consultar ni modificar Bejerman"),
+            "service.bejerman_remito_commercial_correction.sync_delivery_order_commercial_correction",
+            return_value={"bejermanSync": {"verified": True, "pricesVerified": True, "deadlineSynced": False}},
         ) as bejerman_price_fix:
             resp = self.client.patch(
                 f"/api/ordenes-entrega/{order['id']}/correccion-comercial/",
@@ -6385,7 +6753,10 @@ class NotificationsAPITest(TestCase):
             )
 
         self.assertEqual(resp.status_code, 200, resp.data)
-        bejerman_price_fix.assert_not_called()
+        bejerman_price_fix.assert_called_once()
+        before, after = bejerman_price_fix.call_args.args
+        self.assertEqual(Decimal(str(before["items"][0]["unitPrice"])), Decimal("1000.00"))
+        self.assertEqual(Decimal(str(after["items"][0]["unitPrice"])), Decimal("1500.00"))
         self.assertEqual(resp.data["commercialDeadline"], "30 días")
         self.assertEqual(Decimal(str(resp.data["items"][0]["unitPrice"])), Decimal("1500.00"))
         self.assertEqual(Decimal(str(resp.data["items"][0]["discountPercent"])), Decimal("10.00"))
@@ -6435,8 +6806,9 @@ class NotificationsAPITest(TestCase):
         self.assertEqual(metadata["newDeadline"], "30 días")
         self.assertEqual(event_actor_user_id, self.supervisor.id)
         self.assertEqual(metadata["remitoNumber"], order["remitoNumber"])
-        self.assertEqual(metadata["correctionScope"], "nexora_only")
-        self.assertFalse(metadata["bejermanRemitoModified"])
+        self.assertEqual(metadata["correctionScope"], "nexora_and_bejerman")
+        self.assertTrue(metadata["bejermanRemitoModified"])
+        self.assertTrue(metadata["bejermanSync"]["pricesVerified"])
         self.assertEqual(Decimal(metadata["items"][0]["previousUnitPrice"]), Decimal("1000.00"))
         self.assertEqual(Decimal(metadata["items"][0]["newUnitPrice"]), Decimal("1500.00"))
         self.assertEqual(Decimal(metadata["items"][0]["previousDiscountPercent"]), Decimal("0"))
@@ -6450,10 +6822,133 @@ class NotificationsAPITest(TestCase):
         self.assertEqual(message.to, ["cobranzas@notif.test"])
         self.assertIn(order["remitoNumber"], message.body)
         self.assertIn("30 días", message.body)
-        self.assertIn("el RT emitido en Bejerman no fue modificado", message.body)
+        self.assertIn("se verificaron en el remito de Bejerman", message.body)
+        self.assertIn("El plazo comercial y el TC se registran en NEXORA", message.body)
+        self.assertNotIn("TC anterior", message.body)
         self.assertIn("https://nexora.test/cobranzas/facturacion?orderId=do-commercial-correction", message.body)
 
-    def test_correccion_comercial_local_permite_remito_pendiente_sin_grupo_bejerman(self):
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+        PUBLIC_WEB_URL="https://nexora.test",
+        DEFAULT_FROM_EMAIL="noreply@nexora.test",
+    )
+    def test_correccion_de_plazo_y_tc_queda_visible_en_facturacion(self):
+        order = self._create_commercial_correction_order("do-commercial-exchange-rate")
+        mail.outbox = []
+        item = order["items"][0]
+        self.assertIsNone(order["lastCommercialCorrection"])
+        self.client.force_authenticate(user=self.supervisor)
+
+        with patch(
+            "service.bejerman_remito_commercial_correction.sync_delivery_order_commercial_correction",
+            return_value={"bejermanSync": {"verified": True, "pricesVerified": True, "deadlineSynced": False}},
+        ):
+            resp = self.client.patch(
+                f"/api/ordenes-entrega/{order['id']}/correccion-comercial/",
+                {
+                    "commercialDeadline": "30/60/90ff",
+                    "commercialExchangeRate": " 1570 ",
+                    "items": [
+                        {"id": item["id"], "unitPrice": "1000.00", "priceCurrency": "ARS", "discountPercent": "0"}
+                    ],
+                },
+                format="json",
+            )
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["commercialDeadline"], "30/60/90ff")
+        self.assertEqual(resp.data["commercialExchangeRate"], "1570")
+        self.assertEqual(resp.data["lastCommercialCorrection"]["actorName"], self.supervisor.nombre)
+        self.assertTrue(resp.data["lastCommercialCorrection"]["correctedAt"])
+        # Facturación lista los remitos pendientes con los valores vigentes y la última corrección.
+        pending = {
+            pending_order["id"]: pending_order
+            for pending_order in list_delivery_orders({"pendingBilling": True, "limit": 50})["items"]
+        }
+        listed = pending[order["id"]]
+        self.assertEqual(listed["commercialDeadline"], "30/60/90ff")
+        self.assertEqual(listed["commercialExchangeRate"], "1570")
+        self.assertEqual(listed["lastCommercialCorrection"], resp.data["lastCommercialCorrection"])
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT commercial_deadline, commercial_exchange_rate FROM delivery_orders WHERE id = %s",
+                [order["id"]],
+            )
+            self.assertEqual(cur.fetchone(), ("30/60/90ff", "1570"))
+            cur.execute(
+                """
+                SELECT metadata
+                  FROM delivery_order_events
+                 WHERE order_id = %s
+                   AND event_type = 'delivery_order_commercial_correction'
+                """,
+                [order["id"]],
+            )
+            metadata = cur.fetchone()[0]
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            cur.execute(
+                """
+                SELECT body
+                  FROM notifications
+                 WHERE notification_key = 'sales_order_commercial_terms_updated'
+                """,
+            )
+            notification_bodies = [row[0] for row in cur.fetchall()]
+        self.assertEqual(metadata["previousExchangeRate"], "")
+        self.assertEqual(metadata["newExchangeRate"], "1570")
+        self.assertEqual(metadata["previousDeadline"], "15 días")
+        self.assertEqual(metadata["newDeadline"], "30/60/90ff")
+        self.assertEqual(len(notification_bodies), 1)
+        self.assertIn("Plazo: 15 días -> 30/60/90ff.", notification_bodies[0])
+        self.assertIn("TC: - -> 1570.", notification_bodies[0])
+        self.assertEqual(len(mail.outbox), 1)
+        body = mail.outbox[0].body
+        self.assertIn("Plazo nuevo: 30/60/90ff", body)
+        self.assertIn("TC anterior: -", body)
+        self.assertIn("TC nuevo: 1570", body)
+
+    def test_correccion_comercial_en_dolares_exige_tc_numerico(self):
+        order = self._create_commercial_correction_order(
+            "do-commercial-usd-exchange-rate",
+            price_currency="USD",
+            exchange_rate="1450",
+        )
+        item = order["items"][0]
+        self.client.force_authenticate(user=self.supervisor)
+
+        def correction(exchange_rate):
+            return self.client.patch(
+                f"/api/ordenes-entrega/{order['id']}/correccion-comercial/",
+                {
+                    "commercialExchangeRate": exchange_rate,
+                    "items": [
+                        {"id": item["id"], "unitPrice": "1000.00", "priceCurrency": "USD", "discountPercent": "0"}
+                    ],
+                },
+                format="json",
+            )
+
+        with patch(
+            "service.bejerman_remito_commercial_correction.sync_delivery_order_commercial_correction",
+            return_value={"bejermanSync": {"verified": True, "pricesVerified": True, "deadlineSynced": False}},
+        ) as sync_mock:
+            for invalid in ("", "TC a confirmar", "0", "NaN"):
+                with self.subTest(exchange_rate=invalid):
+                    resp = correction(invalid)
+                    self.assertEqual(resp.status_code, 400, resp.data)
+                    self.assertEqual(resp.data["code"], "DELIVERY_ORDER_EXCHANGE_RATE_REQUIRED")
+            sync_mock.assert_not_called()
+            self.assertEqual(get_delivery_order(order["id"])["commercialExchangeRate"], "1450")
+
+            resp = correction("1570,50")
+
+        self.assertEqual(resp.status_code, 200, resp.data)
+        sync_mock.assert_called_once()
+        self.assertEqual(resp.data["commercialExchangeRate"], "1570,50")
+        self.assertEqual(resp.data["priceCurrency"], "USD")
+
+    def test_correccion_comercial_sin_grupo_envia_el_remito_a_sincronizar(self):
         order = self._create_commercial_correction_order(
             order_id="do-commercial-without-bejerman-group",
             status="armado_pendiente_entrega",
@@ -6464,9 +6959,8 @@ class NotificationsAPITest(TestCase):
         self.client.force_authenticate(user=self.supervisor)
 
         with patch(
-            "service.delivery_orders.perform_bejerman_remito_price_fix",
-            create=True,
-            side_effect=AssertionError("La corrección local no debe consultar ni modificar Bejerman"),
+            "service.bejerman_remito_commercial_correction.sync_delivery_order_commercial_correction",
+            return_value={"bejermanSync": {"verified": True, "pricesVerified": True, "deadlineSynced": False}},
         ) as bejerman_price_fix:
             resp = self.client.patch(
                 f"/api/ordenes-entrega/{order['id']}/correccion-comercial/",
@@ -6485,11 +6979,15 @@ class NotificationsAPITest(TestCase):
             )
 
         self.assertEqual(resp.status_code, 200, resp.data)
-        bejerman_price_fix.assert_not_called()
+        bejerman_price_fix.assert_called_once()
         self.assertEqual(resp.data["commercialDeadline"], "45 días")
         self.assertEqual(Decimal(str(resp.data["items"][0]["unitPrice"])), Decimal("1750.00"))
 
-    def test_correccion_comercial_local_permite_rt_con_billing_required_false(self):
+    @patch(
+        "service.bejerman_remito_commercial_correction.sync_delivery_order_commercial_correction",
+        return_value={"bejermanSync": {"verified": True, "pricesVerified": True, "deadlineSynced": False}},
+    )
+    def test_correccion_comercial_sincroniza_rt_con_billing_required_false(self, sync_mock):
         order = self._create_commercial_correction_order(
             order_id="do-commercial-rt-billing-false",
             status="armado_pendiente_entrega",
@@ -6516,10 +7014,15 @@ class NotificationsAPITest(TestCase):
         )
 
         self.assertEqual(resp.status_code, 200, resp.data)
+        sync_mock.assert_called_once()
         self.assertEqual(resp.data["commercialDeadline"], "30 días")
         self.assertEqual(Decimal(str(resp.data["items"][0]["unitPrice"])), Decimal("1495.50"))
 
-    def test_correccion_comercial_permite_usuario_con_permiso_individual(self):
+    @patch(
+        "service.bejerman_remito_commercial_correction.sync_delivery_order_commercial_correction",
+        return_value={"bejermanSync": {"verified": True, "pricesVerified": True, "deadlineSynced": False}},
+    )
+    def test_correccion_comercial_permite_usuario_con_permiso_individual(self, sync_mock):
         order = self._create_commercial_correction_order("do-commercial-individual-permission")
         item = order["items"][0]
         apply_overrides(
@@ -6546,8 +7049,68 @@ class NotificationsAPITest(TestCase):
         )
 
         self.assertEqual(resp.status_code, 200, resp.data)
+        sync_mock.assert_called_once()
         self.assertEqual(resp.data["commercialDeadline"], "30 días")
         self.assertEqual(Decimal(str(resp.data["items"][0]["unitPrice"])), Decimal("1500.00"))
+
+    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+    def test_correccion_comercial_fallida_en_bejerman_revierte_nexora_y_no_notifica(self):
+        from service.bejerman_remito_price_fix import BejermanRemitoPriceFixError
+
+        order = self._create_commercial_correction_order("do-commercial-sync-failed")
+        item = order["items"][0]
+        self.client.force_authenticate(user=self.supervisor)
+        mail.outbox = []
+
+        with patch(
+            "service.bejerman_remito_commercial_correction.sync_delivery_order_commercial_correction",
+            side_effect=BejermanRemitoPriceFixError(
+                "BEJERMAN_PRICE_FIX_NOT_VERIFIED", "No se confirmó el precio en Bejerman.",
+            ),
+        ):
+            response = self.client.patch(
+                f"/api/ordenes-entrega/{order['id']}/correccion-comercial/",
+                {
+                    "commercialDeadline": "30 días",
+                    "items": [{"id": item["id"], "unitPrice": "5000", "discountPercent": "10"}],
+                },
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(response.data["code"], "BEJERMAN_PRICE_FIX_NOT_VERIFIED")
+        unchanged = get_delivery_order(order["id"])
+        self.assertEqual(unchanged["commercialDeadline"], "15 días")
+        self.assertEqual(Decimal(str(unchanged["items"][0]["unitPrice"])), Decimal("1000"))
+        self.assertEqual(Decimal(str(unchanged["items"][0]["discountPercent"])), Decimal("0"))
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM delivery_order_events WHERE order_id = %s AND event_type = %s",
+                [order["id"], "delivery_order_commercial_correction"],
+            )
+            self.assertEqual(cur.fetchone()[0], 0)
+            cur.execute(
+                "SELECT COUNT(*) FROM notifications WHERE notification_key = %s",
+                ["sales_order_commercial_terms_updated"],
+            )
+            self.assertEqual(cur.fetchone()[0], 0)
+        self.assertEqual(mail.outbox, [])
+
+    def test_correccion_comercial_rechaza_importes_no_finitos_sin_consultar_bejerman(self):
+        order = self._create_commercial_correction_order("do-commercial-invalid-price")
+        item = order["items"][0]
+        self.client.force_authenticate(user=self.supervisor)
+        with patch("service.bejerman_remito_commercial_correction.sync_delivery_order_commercial_correction") as sync_mock:
+            for field, value in (("unitPrice", "NaN"), ("unitPrice", "Infinity"), ("discountPercent", "NaN")):
+                with self.subTest(field=field, value=value):
+                    corrected_item = {"id": item["id"], "unitPrice": "5000", "discountPercent": "0", field: value}
+                    response = self.client.patch(
+                        f"/api/ordenes-entrega/{order['id']}/correccion-comercial/",
+                        {"items": [corrected_item]},
+                        format="json",
+                    )
+                    self.assertEqual(response.status_code, 400, response.data)
+            sync_mock.assert_not_called()
 
     def test_correccion_comercial_rechaza_usuarios_sin_el_permiso(self):
         roles = [self.admin, self.ventas, self.recepcion, self.cobranzas]
@@ -7062,6 +7625,101 @@ class NotificationsAPITest(TestCase):
         call_command("send_billing_pending_notifications", stdout=out)
         self.assertIn("omitidos=1", out.getvalue())
         self.assertEqual(len(mail.outbox), 1)
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+        PUBLIC_WEB_URL="https://nexora.test",
+        DEFAULT_FROM_EMAIL="noreply@nexora.test",
+    )
+    def test_recordatorio_de_entregas_avisa_remitos_de_dias_anteriores_sin_entregar(self):
+        base = {
+            "customerId": self.customer_id,
+            "deliveryType": "sale",
+            "sellerName": "Ventas",
+            "operationCompanyLabel": "SEPID",
+            "status": "armado_pendiente_entrega",
+            "items": [{"articleCode": "ART-PEND", "description": "Equipo pendiente", "quantity": 1, "unitPrice": "100"}],
+        }
+        # Crear la orden con remito ya la da por entregada: el remito se carga después, como queda
+        # una orden cuando Recepción lo emite desde la pantalla y no aprieta «Entregar».
+        for order_id, order_number in (
+            ("do-pend-vieja", "OE-PEND-001"),
+            ("do-pend-hoy", "OE-PEND-002"),
+            ("do-pend-sin-remito", "OE-PEND-003"),
+        ):
+            create_delivery_order({**base, "id": order_id, "orderNumber": order_number}, self.jefe.id)
+        hace_tres_dias = timezone.now() - timedelta(days=3)
+        with connection.cursor() as cur:
+            # Remito de hace tres días: es la que se olvidó.
+            cur.execute(
+                "UPDATE delivery_orders SET remito_number = 'RT R 00004-00005595', prepared_at = %s "
+                "WHERE id = 'do-pend-vieja'",
+                [hace_tres_dias],
+            )
+            # Remito de hoy: todavía puede salir en el día.
+            cur.execute(
+                "UPDATE delivery_orders SET remito_number = 'RT R 00004-00005700', prepared_at = CURRENT_TIMESTAMP "
+                "WHERE id = 'do-pend-hoy'"
+            )
+            # Armada hace días pero sin remito: no es un olvido de «Entregar».
+            cur.execute(
+                "UPDATE delivery_orders SET prepared_at = %s WHERE id = 'do-pend-sin-remito'",
+                [hace_tres_dias],
+            )
+        mail.outbox = []
+
+        out = StringIO()
+        call_command("send_delivery_pending_alerts", stdout=out)
+
+        self.assertIn("ordenes=1", out.getvalue())
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT user_id, title, body, href, read_at
+                  FROM notifications
+                 WHERE notification_key = 'sales_order_delivery_pending'
+                """
+            )
+            rows = cur.fetchall()
+        # Le llega a Recepción por defecto; al jefe y a supervisión sólo si lo prenden.
+        self.assertEqual([row[0] for row in rows], [self.recepcion.id])
+        _, title, body, href, read_at = rows[0]
+        self.assertEqual(title, "Órdenes con remito sin «Entregar»: 1")
+        self.assertIn("OE-PEND-001", body)
+        self.assertIn("hace 3 días", body)
+        self.assertNotIn("OE-PEND-002", body)
+        self.assertNotIn("OE-PEND-003", body)
+        self.assertEqual(href, "/administracion/ordenes-entrega?estado=armado_pendiente_entrega")
+        self.assertIsNone(read_at)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["recepcion@notif.test"])
+        self.assertIn("RT R 00004-00005595", mail.outbox[0].body)
+        self.assertIn("apretá «Entregar»", mail.outbox[0].body)
+        self.assertIn(
+            "https://nexora.test/administracion/ordenes-entrega?estado=armado_pendiente_entrega",
+            mail.outbox[0].body,
+        )
+
+        # El mismo día no vuelve a mandar el correo.
+        out = StringIO()
+        call_command("send_delivery_pending_alerts", stdout=out)
+        self.assertIn("omitidos=1", out.getvalue())
+        self.assertEqual(len(mail.outbox), 1)
+
+        # Cuando Recepción la entrega, la corrida siguiente cierra el aviso sola.
+        with connection.cursor() as cur:
+            cur.execute(
+                "UPDATE delivery_orders SET status = 'entregado_pendiente_facturacion', delivered_at = CURRENT_TIMESTAMP "
+                "WHERE id = 'do-pend-vieja'"
+            )
+        out = StringIO()
+        call_command("send_delivery_pending_alerts", stdout=out)
+        self.assertIn("Sin órdenes con remito pendientes", out.getvalue())
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM notifications WHERE notification_key = 'sales_order_delivery_pending' AND read_at IS NULL"
+            )
+            self.assertEqual(cur.fetchone()[0], 0)
 
     def test_orden_entrega_preparada_permite_editar_items_y_partidas(self):
         order = create_delivery_order(

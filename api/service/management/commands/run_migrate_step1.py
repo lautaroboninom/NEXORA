@@ -17,7 +17,7 @@ class Command(BaseCommand):
                     WITH cand AS (
                       SELECT d.id,
                              UPPER(REGEXP_REPLACE(NULLIF(d.n_de_control,''),
-                               '^(MG|NM|NV|CE)\s*(\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS norm
+                               '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS norm
                         FROM devices d
                        WHERE (d.numero_interno IS NULL OR d.numero_interno = '')
                          AND NULLIF(d.n_de_control,'') IS NOT NULL
@@ -32,7 +32,7 @@ class Command(BaseCommand):
                            FROM devices x
                           WHERE x.id <> d.id
                             AND UPPER(REGEXP_REPLACE(x.numero_interno,
-                                '^(MG|NM|NV|CE)\s*(\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) = c.norm
+                                '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) = c.norm
                        )
                     """
                 )

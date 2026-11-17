@@ -273,11 +273,12 @@ import { apiErrorMessage, errorTextFromData, looksLikeHtmlResponse } from "./htt
   }
 
   /* ===== Wrapper HTTP ===== */
-  async function http(path, { method = "GET", body, headers, skipBejermanActivity = false, bejermanActivity = null, keepalive = false } = {}) {
+  async function http(path, { method = "GET", body, headers, signal, skipBejermanActivity = false, bejermanActivity = null, keepalive = false } = {}) {
     const endBejermanActivity = beginBejermanActivity(path, { method, skipBejermanActivity, bejermanActivity });
     try {
       const res = await fetch(`${BASE}${path}`, {
         method,
+        signal,
         // keepalive: el pedido termina aunque se cierre la pestaña (autoguardado al salir).
         keepalive,
         credentials: "include",
@@ -563,14 +564,20 @@ export const postCatalogSerie = postCatalogModelo;
 export const patchCatalogSerie = patchCatalogModelo;
 export const deleteCatalogSerie = deleteCatalogModelo;
 
+// Las variantes quedan en caché por modelo: al cambiarlas se descartan para que los formularios vean la lista nueva.
+const clearVariantesCache = (data) => {
+  catalogCache.variantes.clear();
+  return data;
+};
+
 export const postCatalogVariante = (payload) =>
-  api.post("/api/catalogo/variantes/", payload);
+  api.post("/api/catalogo/variantes/", payload).then(clearVariantesCache);
 
 export const patchCatalogVariante = (varianteId, payload) =>
-  api.patch(`/api/catalogo/variantes/${varianteId}/`, payload);
+  api.patch(`/api/catalogo/variantes/${varianteId}/`, payload).then(clearVariantesCache);
 
 export const deleteCatalogVariante = (varianteId) =>
-  api.del(`/api/catalogo/variantes/${varianteId}/`);
+  api.del(`/api/catalogo/variantes/${varianteId}/`).then(clearVariantesCache);
 
 
   export const getClientes = (params = {}) => {
@@ -733,6 +740,14 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const deleteRepuesto = (repuestoId) =>
     api.del(`/api/repuestos/${repuestoId}/`);
 
+  export const getProduccionCatalogo = () => api.get("/api/produccion/catalogo/");
+  export const postProduccionPreflight = (payload) => api.post("/api/produccion/preflight/", payload);
+  export const getProduccionOrdenes = () => api.get("/api/produccion/ordenes/");
+  export const getProduccionOrden = (id) => api.get(`/api/produccion/ordenes/${id}/`);
+  export const postProduccionOrden = (payload) => api.post("/api/produccion/ordenes/", payload);
+  export const postProduccionConfirmar = (id, payload = {}) => api.post(`/api/produccion/ordenes/${id}/confirmar/`, payload);
+  export const postProduccionAnular = (id) => api.post(`/api/produccion/ordenes/${id}/anular/`, {});
+
   export const getProveedoresExternos = () =>
     api.get("/api/catalogos/proveedores-externos/");
   export const postProveedorExterno = (payload) =>
@@ -797,6 +812,28 @@ export const postModelo = (brandId, payloadOrNombre) => {
     const qs = new URLSearchParams(params).toString();
     return api.get(`/api/ingresos/${ingresoId}/fotos/${qs ? `?${qs}` : ""}`);
   };
+
+  export async function postLeerPlanillaXls(file, contexto) {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("contexto", contexto);
+    const response = await fetch(`${BASE}/api/planillas/xls/leer/`, {
+      method: "POST",
+      credentials: "include",
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: form,
+    });
+    const contentType = response.headers.get("content-type") || "";
+    const data = contentType.includes("application/json") ? await response.json() : null;
+    if (response.status === 401) forceLogout();
+    if (!response.ok) {
+      const error = new Error(data?.detail || "No se pudo leer el archivo XLS.");
+      error.status = response.status;
+      error.data = data;
+      throw error;
+    }
+    return data;
+  }
 
   export async function uploadIngresoFotos(ingresoId, files) {
     const form = new FormData();
@@ -907,6 +944,10 @@ export const postModelo = (brandId, payloadOrNombre) => {
     // `device_id` fija cuál, cuando el operador ya eligió.
     const deviceId = opts?.device_id || opts?.deviceId || "";
     if (deviceId) params.set("device_id", String(deviceId));
+    // La fecha del ingreso que se está cargando: si la OS abierta del equipo es de ese mismo
+    // día (o posterior), es la misma entrada cargada dos veces.
+    const fechaIngreso = opts?.fecha_ingreso || opts?.fechaIngreso || "";
+    if (fechaIngreso) params.set("fecha_ingreso", String(fechaIngreso));
     return api.get(`/api/scan/lookup/?${params.toString()}`);
   };
   // Entregar (requiere remito; opcional factura y fecha; si resolucion=cambio: serial_confirm requerido)
@@ -1185,6 +1226,25 @@ export const postModelo = (brandId, payloadOrNombre) => {
       { partidas }
     );
 
+  // Cambio de equipos: OS del cliente que se pueden recibir en parte de pago (con el motivo
+  // cuando no se puede), destino de cada equipo recibido y reintento de la toma tras el RT.
+  export const getDeliveryOrderSwapCandidates = ({ customerId, companyKey, orderId } = {}) => {
+    const params = new URLSearchParams();
+    if (customerId) params.set("customerId", String(customerId));
+    if (companyKey) params.set("companyKey", String(companyKey));
+    if (orderId) params.set("orderId", String(orderId));
+    return api.get(`/api/ordenes-entrega/cambio/candidatos/?${params.toString()}`);
+  };
+
+  export const patchDeliveryOrderReceivedDevice = (orderId, receivedId, payload = {}) =>
+    api.patch(
+      `/api/ordenes-entrega/${encodeURIComponent(orderId)}/equipos-recibidos/${encodeURIComponent(receivedId)}/`,
+      payload
+    );
+
+  export const postDeliveryOrderSwapApply = (orderId) =>
+    api.post(`/api/ordenes-entrega/${encodeURIComponent(orderId)}/aplicar-cambio/`, {});
+
   // Devuelve `{jobId, status}`, no el remito: la emisión corre fuera del request.
   // Ver `lib/delivery-remito-job.js` para el porqué (pestañas congeladas).
   export const postDeliveryOrderBejermanRemito = (payload = {}) =>
@@ -1300,9 +1360,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
     return getBlob(`/api/cobranzas/facturacion/documentos/${encodeURIComponent(documentId)}/pdf/${qs ? `?${qs}` : ""}`);
   };
 
-  export const getBillingRemitos = (params = {}) => {
+  export const getBillingRemitos = (params = {}, options = {}) => {
     const qs = buildQuery(params);
-    return api.get(`/api/cobranzas/remitos/${qs ? `?${qs}` : ""}`);
+    return api.get(`/api/cobranzas/remitos/${qs ? `?${qs}` : ""}`, { skipBejermanActivity: true, ...options });
   };
 
   export const billingRemitoPdfUrl = (documentId, params = {}) => {
@@ -1353,6 +1413,14 @@ export const postModelo = (brandId, payloadOrNombre) => {
   export const postDeviceAltaMasivaValidar = (payload) =>
     api.post("/api/devices/alta-masiva/validar/", payload);
   export const postDeviceAltaMasiva = (payload) => api.post("/api/devices/alta-masiva/", payload);
+  // Artículos de equipo de Bejerman para el alta de propios, por código o descripción, con las
+  // unidades en el depósito de origen y los equipos de NEXORA asociados en esa empresa.
+  export const getDeviceAltaMasivaArticulos = ({ q = "", empresa = "", deposito = "" } = {}) =>
+    api.get(
+      `/api/devices/alta-masiva/articulos/?q=${encodeURIComponent(q || "")}` +
+        `&empresa=${encodeURIComponent(empresa || "")}` +
+        `&deposito=${encodeURIComponent(deposito || "")}`
+    );
   export const postDevicePreventivoPlan = (deviceId, payload) =>
     api.post(`/api/equipos/${deviceId}/preventivo-plan/`, payload);
   export const patchDevicePreventivoPlan = (deviceId, payload) =>
@@ -1389,6 +1457,8 @@ export const postModelo = (brandId, payloadOrNombre) => {
     api.post(`/api/clientes/${customerId}/preventivo-revisiones/`, payload);
   export const getPreventivoRevision = (revisionId) =>
     api.get(`/api/preventivos/revisiones/${revisionId}/`);
+  export const patchPreventivoRevision = (revisionId, payload) =>
+    api.patch(`/api/preventivos/revisiones/${revisionId}/`, payload);
   export const postPreventivoRevisionItem = (revisionId, payload) =>
     api.post(`/api/preventivos/revisiones/${revisionId}/items/`, payload);
   export const patchPreventivoRevisionItem = (revisionId, itemId, payload) =>
@@ -1600,17 +1670,9 @@ export const postModelo = (brandId, payloadOrNombre) => {
     return api.post(`/api/ingresos/${id}/cerrar/`, body);
   }
 
-  // Cambio de equipo (permuta / parte de pago): se entrega otro equipo y el que trajo el
-  // cliente queda para SEPID. Vincula el equipo entregado de verdad, no una serie suelta.
-  // Lista el stock real de Bejerman (partidas de artículos de equipo), no la tabla local
-  // de equipos: lo que se entrega en un cambio es una unidad vendible.
-  export const getCambioEquipoCandidatos = (ingresoId, term = "", deposito = "") =>
-    api.get(
-      `/api/ingresos/${ingresoId}/cambio-equipo/candidatos/?q=${encodeURIComponent(term || "")}` +
-        `&deposito=${encodeURIComponent(deposito || "")}`
-    );
-
-  // body = { device_id } o { partida, article_code } + destino_viejo y numero_interno_mg
+  // Parte de pago sin entrega: el cliente deja su equipo y no se lleva otro. Si se lleva
+  // otro, el cambio se arma como orden de entrega de cambio de equipos.
+  // body = { sin_entrega: true, destino_viejo, numero_interno_mg }
   export const postCambioEquipo = (ingresoId, body) =>
     api.post(`/api/ingresos/${ingresoId}/cambio-equipo/`, body);
 

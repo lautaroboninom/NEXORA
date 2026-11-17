@@ -2567,9 +2567,14 @@ export default function BejermanSync() {
           adopt: `Se adoptó el comprobante indicado para ${remitoDocumentLabel(row)}.`,
           duplicate: `${remitoDocumentLabel(row)} se cerró como duplicado.`,
         };
+        // «No se emitió» puede volver como adopción: antes de aceptarlo, NEXORA mira
+        // Bejerman otra vez y, si el remito sí entró con el sello del proceso, lo carga.
+        const adoptadoEnLugarDeNoEmitido = Boolean(response?.result?.notEmittedRejected);
         setMsg(
-          mensajePorDecision[extraPayload?.decision]
-            || `${remitoDocumentLabel(row)} quedó habilitado para corregir y reemitir.`,
+          adoptadoEnLugarDeNoEmitido
+            ? `${remitoDocumentLabel(row)}: no se marcó como no emitido porque Bejerman tiene el remito ${response.result.remitoNumber || ""} con el sello de este proceso. Quedó cargado en la orden.`
+            : mensajePorDecision[extraPayload?.decision]
+              || `${remitoDocumentLabel(row)} quedó habilitado para corregir y reemitir.`,
         );
       } else if (action === "verify" && row.source === "ingreso") {
         const found = Array.isArray(response?.result?.candidates) ? response.result.candidates : [];

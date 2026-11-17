@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -7,6 +8,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from service.models import User
+from service.repuestos_presupuestos import get_reservations
 
 
 class QuoteAnularAPITest(TestCase):
@@ -393,7 +395,7 @@ class QuoteAnularAPITest(TestCase):
     MOTIVO = "Se cargó un repuesto que no se usó en la reparación."
 
     @patch("service.views.quotes_views.notify_quote_approved_annulled")
-    def test_anular_aprobado_revierte_stock_y_vuelve_a_diagnosticado(self, mock_notify):
+    def test_anular_aprobado_legacy_no_inventa_devolucion_y_reserva_solo_la_copia(self, mock_notify):
         mock_notify.return_value = {"notified": False, "skipped": "sin_facturacion"}
         ingreso_id, quote_id, repuesto_id = self._seed_case(
             ingreso_estado="reparar",
@@ -439,7 +441,7 @@ class QuoteAnularAPITest(TestCase):
 
             cur.execute("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s", [repuesto_id])
             stock = Decimal(str(cur.fetchone()[0]))
-            self.assertEqual(stock, Decimal("5"))
+            self.assertEqual(stock, Decimal("3"))
 
             cur.execute(
                 """
@@ -452,16 +454,15 @@ class QuoteAnularAPITest(TestCase):
                 [repuesto_id],
             )
             mov = cur.fetchone()
-            self.assertIsNotNone(mov)
-            self.assertEqual(mov[0], "ingreso_anulacion_aprobado")
-            self.assertEqual(Decimal(str(mov[1])), Decimal("2"))
-            self.assertEqual(Decimal(str(mov[2])), Decimal("3"))
-            self.assertEqual(Decimal(str(mov[3])), Decimal("5"))
-            self.assertEqual(mov[4], "quote")
-            self.assertEqual(int(mov[5]), quote_id)
-            self.assertEqual(int(mov[6]), self.jefe_user.id)
+            self.assertIsNone(mov)
+            # Esta aprobación histórica no tiene una salida gestionada por
+            # NEXORA: la anulación no puede inventar su ENT inversa.
+            cur.execute("SELECT COUNT(*) FROM repuestos_presupuesto_operaciones WHERE quote_id=%s", [quote_id])
+            self.assertEqual(cur.fetchone()[0], 0)
 
-        self._assert_nueva_version_editable(ingreso_id, quote_id)
+        nueva_id = self._assert_nueva_version_editable(ingreso_id, quote_id)
+        self.assertEqual(get_reservations([repuesto_id]), {(repuesto_id, "VAL"): Decimal("2")})
+        self.assertEqual(get_reservations([repuesto_id], exclude_quote_id=nueva_id), {})
 
     def test_anular_deja_la_version_en_el_historial_y_abre_una_nueva(self):
         ingreso_id, quote_id, _repuesto_id = self._seed_case(
@@ -545,7 +546,7 @@ class QuoteAnularAPITest(TestCase):
             with self.subTest(estado_final=estado_final):
                 self._reset_tables()
                 mock_notify.reset_mock()
-                ingreso_id, quote_id, repuesto_id = self._seed_case(
+                ingreso_id, quote_id, _repuesto_id = self._seed_case(
                     ingreso_estado=estado_final,
                     presupuesto_estado="aprobado",
                     quote_estado="aprobado",
@@ -563,8 +564,6 @@ class QuoteAnularAPITest(TestCase):
                     self.assertEqual(cur.fetchone(), (estado_final, "pendiente"))
                     cur.execute("SELECT estado, anulacion_motivo FROM quotes WHERE id=%s", [quote_id])
                     self.assertEqual(cur.fetchone(), ("anulado", self.MOTIVO))
-                    cur.execute("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s", [repuesto_id])
-                    self.assertEqual(Decimal(str(cur.fetchone()[0])), Decimal("6"))
 
                 self._assert_nueva_version_editable(ingreso_id, quote_id)
 
@@ -716,7 +715,7 @@ class QuoteAnularAPITest(TestCase):
         self.assertEqual(Decimal(str(cobro_neto)), Decimal("12800"))
         self.assertEqual(int(linked_quote_id), quote_id)
 
-    def test_aprobar_emitido_legacy_descuenta_stock(self):
+    def test_aprobar_emitido_legacy_encola_consumo_unico_sin_restar_saldo_legal(self):
         ingreso_id, quote_id, repuesto_id = self._seed_case(
             ingreso_estado="diagnosticado",
             presupuesto_estado="pendiente",
@@ -724,6 +723,8 @@ class QuoteAnularAPITest(TestCase):
             stock=10,
             qty=2,
         )
+        with connection.cursor() as cur:
+            cur.execute("UPDATE catalogo_repuestos SET bejerman_codigo=codigo,bejerman_controla_stock=TRUE WHERE id=%s", [repuesto_id])
 
         with patch("service.views.quotes_views.render_quote_pdf", return_value=("quote.pdf", b"%PDF-1.4")):
             resp = self.client.post(self._url_aprobar(ingreso_id), {}, format="json")
@@ -742,12 +743,57 @@ class QuoteAnularAPITest(TestCase):
         self.assertEqual(ingreso_presu, "aprobado")
         self.assertEqual(q_estado, "aprobado")
         self.assertIsNotNone(q_fecha_aprob)
-        self.assertEqual(stock, Decimal("8"))
+        self.assertEqual(stock, Decimal("10"))
+        with connection.cursor() as cur:
+            cur.execute("SELECT id,tipo,estado,request_payload FROM repuestos_presupuesto_operaciones WHERE quote_id=%s", [quote_id])
+            operations = cur.fetchall()
+        self.assertEqual(len(operations), 1)
+        operation_id, operation_type, operation_state, payload = operations[0]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        self.assertEqual(operation_type, "consumo")
+        self.assertEqual(operation_state, "pending")
+        self.assertEqual(len(payload["items"]), 1)
+        item = payload["items"][0]
+        self.assertEqual(item["repuesto_id"], repuesto_id)
+        self.assertEqual(item["codigo"], "R-001")
+        self.assertEqual(Decimal(item["cantidad"]), Decimal("2"))
+        self.assertEqual(item["deposito"], "VAL")
+        self.assertTrue(item["vinculado"])
+        self.assertEqual(get_reservations([repuesto_id]), {})
+
+        again = self.client.post(self._url_aprobar(ingreso_id), {}, format="json")
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(again.data.get("estado"), "aprobado")
+        with connection.cursor() as cur:
+            cur.execute("SELECT id FROM repuestos_presupuesto_operaciones WHERE quote_id=%s", [quote_id])
+            self.assertEqual(cur.fetchall(), [(operation_id,)])
+            cur.execute("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s", [repuesto_id])
+            self.assertEqual(Decimal(str(cur.fetchone()[0])), Decimal("10"))
+            cur.execute("SELECT COUNT(*) FROM repuestos_movimientos WHERE repuesto_id=%s", [repuesto_id])
+            self.assertEqual(cur.fetchone()[0], 0)
 
     @patch("service.views.quotes_views.notify_repair_ready_for_remito")
     def test_aprobar_reparado_dispara_aviso_de_remito(self, mock_notify):
         ingreso_id, _quote_id, _repuesto_id = self._seed_case(
             ingreso_estado="reparado",
+            presupuesto_estado="presupuestado",
+            quote_estado="presupuestado",
+        )
+
+        with patch("service.views.quotes_views.render_quote_pdf", return_value=("quote.pdf", b"%PDF-1.4")):
+            resp = self.client.post(self._url_aprobar(ingreso_id), {}, format="json")
+
+        self.assertEqual(resp.status_code, 200)
+        mock_notify.assert_called_once()
+        args, kwargs = mock_notify.call_args
+        self.assertEqual(args[0], ingreso_id)
+        self.assertIn("request", kwargs)
+
+    @patch("service.views.quotes_views.notify_repair_ready_for_remito")
+    def test_aprobar_controlado_sin_defecto_dispara_aviso_de_remito(self, mock_notify):
+        ingreso_id, _quote_id, _repuesto_id = self._seed_case(
+            ingreso_estado="controlado_sin_defecto",
             presupuesto_estado="presupuestado",
             quote_estado="presupuestado",
         )

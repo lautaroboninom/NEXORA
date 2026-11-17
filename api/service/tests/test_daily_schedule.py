@@ -92,13 +92,18 @@ class AlertasDiariasAlArrancarTests(SimpleTestCase):
                 call_command("run_daily_alerts", at="07:30", **extra)
         return comando
 
-    def test_arranque_tardio_corre_las_tres_alertas(self):
+    def test_arranque_tardio_corre_todas_las_alertas(self):
         comando = self._correr(datetime(2026, 7, 14, 10, 0, tzinfo=ZONA))
 
         corridas = [llamada.args[0] for llamada in comando.call_args_list]
         self.assertEqual(
             corridas,
-            ["send_presupuesto_alerts", "send_preventivo_alerts", "send_work_alerts"],
+            [
+                "send_presupuesto_alerts",
+                "send_preventivo_alerts",
+                "send_work_alerts",
+                "send_delivery_pending_alerts",
+            ],
         )
 
     def test_arranque_temprano_no_corre_nada_todavia(self):
@@ -112,12 +117,12 @@ class AlertasDiariasAlArrancarTests(SimpleTestCase):
             f"{self.RUNNER}.time.sleep", side_effect=_CorteDelLoop
         ), patch(f"{self.RUNNER}.close_old_connections"), patch(
             f"{self.RUNNER}.call_command",
-            side_effect=[RuntimeError("Bejerman no responde"), None, None],
+            side_effect=[RuntimeError("Bejerman no responde"), None, None, None],
         ) as comando:
             with self.assertRaises(_CorteDelLoop):
                 call_command("run_daily_alerts", at="07:30")
 
-        self.assertEqual(comando.call_count, 3)
+        self.assertEqual(comando.call_count, 4)
 
     def test_recicla_la_conexion_antes_de_correr(self):
         # Es el punto del arreglo: si Postgres se reinició mientras dormíamos, la

@@ -1,13 +1,14 @@
-import { Link } from "react-router-dom";
 import { useEffect, useState } from "react";
 import { formatDateOnly, localDateInputValue } from "../../../lib/ui-helpers";
 import { getDerivacionesPorIngreso, postDerivacionDevuelto } from "../../../lib/api";
 import { estadoLabel } from "../../../lib/constants";
+import DerivarIngresoModal, { esDerivacionActiva } from "../../../components/DerivarIngresoModal.jsx";
 
-export default function DerivacionesTab({ id, canManage = false, setErr, refreshIngreso }) {
+export default function DerivacionesTab({ id, ingreso = null, canManage = false, setErr, refreshIngreso }) {
   const [derivs, setDerivs] = useState([]);
   const [fechaDevStr, setFechaDevStr] = useState(() => localDateInputValue());
   const [savingDev, setSavingDev] = useState(false);
+  const [derivarOpen, setDerivarOpen] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -21,10 +22,6 @@ export default function DerivacionesTab({ id, canManage = false, setErr, refresh
     })();
   }, [id, setErr]);
 
-  const esDerivacionActiva = (derivacion) => (
-    !derivacion?.fecha_entrega
-    && ["derivado", "en_servicio"].includes(String(derivacion?.estado || "").toLowerCase())
-  );
   const hayDerivAbierta = Array.isArray(derivs) && derivs.find(esDerivacionActiva);
   return (
     <div className="border rounded p-4"> 
@@ -32,7 +29,13 @@ export default function DerivacionesTab({ id, canManage = false, setErr, refresh
         <h2 className="font-semibold">Derivaciones</h2>
         {canManage && (
           <div className="ml-auto flex items-center gap-2">
-            <Link to={`/ingresos/${id}/derivar`} className="bg-neutral-800 text-white px-3 py-2 rounded">Derivar</Link>
+            <button
+              type="button"
+              onClick={() => setDerivarOpen(true)}
+              className="bg-neutral-800 text-white px-3 py-2 rounded"
+            >
+              Derivar
+            </button>
             {hayDerivAbierta && (
             <>
               <input
@@ -97,6 +100,18 @@ export default function DerivacionesTab({ id, canManage = false, setErr, refresh
           </tbody>
         </table>
       )}
+
+      <DerivarIngresoModal
+        open={derivarOpen}
+        ingresoId={id}
+        ingreso={ingreso}
+        derivacionActiva={hayDerivAbierta || null}
+        onClose={() => setDerivarOpen(false)}
+        onDerived={async () => {
+          try { setDerivs(await getDerivacionesPorIngreso(id)); } catch (_) {}
+          if (typeof refreshIngreso === "function") await refreshIngreso();
+        }}
+      />
     </div>
   );
 }

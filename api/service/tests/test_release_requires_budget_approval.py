@@ -1,13 +1,11 @@
-"""La orden de salida no se emite con el presupuesto sin aprobar.
+"""Presupuesto cerrado para la lista y la salida, incluso en garantía.
 
-Caso del 07/09/2026 (OS 29666): el equipo se marcó reparado el 2/9, el presupuesto se
-emitió el 3/9 y ese mismo día se imprimió la orden de salida. La OS quedó `liberado` con
-el presupuesto todavía en `presupuestado`: se entregó -y se mandó a facturar- un trabajo
-que el cliente nunca aprobó. No había ningún control que mirara el presupuesto entre
-"reparado" y "liberado".
+Regresión de la OS 29868 (19/10/2026): aparecía lista con presupuesto pendiente
+por tener garantía de reparación. La garantía debe verificarse; si corresponde,
+se emite un presupuesto por $0 y se aprueba antes de liberar.
 
-Son SimpleTestCase a propósito: el corte vive en una función pura y la view se ejercita
-sin su decorador `@transaction.atomic`, así que no necesitan Postgres.
+SimpleTestCase impide acceder a bases de datos. La vista se ejecuta sin su
+transacción y con sus dependencias simuladas para comprobar que no escriba.
 """
 
 from types import SimpleNamespace
@@ -15,12 +13,12 @@ from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
-from service.views.reportes_views import (
+from service.release_gate import (
     ESTADOS_SALIDA_YA_EMITIDA,
-    RemitoSalidaPdfView,
-    ingreso_requiere_presupuesto,
     presupuesto_bloquea_salida,
+    sql_presupuesto_bloquea_salida,
 )
+from service.views.reportes_views import RemitoSalidaPdfView
 
 
 def _without_atomic(method):
@@ -29,204 +27,265 @@ def _without_atomic(method):
     return method
 
 
-def _request():
+def _request(**query_params):
     return SimpleNamespace(
         data={},
         user=SimpleNamespace(id=7, nombre="Operador"),
         user_id=7,
-        query_params={},
-        GET={},
+        query_params=query_params,
+        GET=query_params,
     )
 
 
 class PresupuestoBloqueaSalidaTests(SimpleTestCase):
-    def test_anulado_o_desconocido_no_habilitan_una_reparacion_cobrable(self):
-        for presupuesto in ("anulado", "desconocido", "emitido"):
-            with self.subTest(presupuesto=presupuesto):
-                self.assertTrue(presupuesto_bloquea_salida("reparado", presupuesto))
+    def test_ninguna_resolucion_de_taller_sale_con_presupuesto_sin_cerrar(self):
+        for estado in ("reparado", "controlado_sin_defecto", "no_se_repara", "reparar"):
+            for presupuesto in (None, "", "pendiente", "presupuestado", "emitido", "anulado", "desconocido"):
+                with self.subTest(estado=estado, presupuesto=presupuesto):
+                    self.assertTrue(presupuesto_bloquea_salida(estado, presupuesto))
 
-    def test_emitido_sin_respuesta_bloquea_tambien_las_excepciones(self):
-        self.assertTrue(presupuesto_bloquea_salida(
-            "reparado", "emitido", requiere_presupuesto=False
-        ))
+    def test_el_presupuesto_cerrado_habilita_las_resoluciones_de_taller(self):
+        for estado in ("reparado", "controlado_sin_defecto", "no_se_repara"):
+            for presupuesto in ("aprobado", "rechazado", "no_aplica"):
+                with self.subTest(estado=estado, presupuesto=presupuesto):
+                    self.assertFalse(presupuesto_bloquea_salida(estado, presupuesto))
 
-    def test_presupuesto_emitido_sin_respuesta_frena_la_salida(self):
-        self.assertTrue(presupuesto_bloquea_salida("reparado", "presupuestado"))
-
-    def test_tambien_frena_las_otras_resoluciones_de_taller(self):
-        # Devolver el equipo sin repararlo con el presupuesto en el aire es el mismo
-        # problema: primero hay que rechazarlo formalmente.
-        for estado in ("controlado_sin_defecto", "no_se_repara"):
-            with self.subTest(estado=estado):
-                self.assertTrue(presupuesto_bloquea_salida(estado, "presupuestado"))
-
-    def test_aprobado_o_rechazado_dejan_salir(self):
-        for presupuesto in ("aprobado", "rechazado"):
-            with self.subTest(presupuesto=presupuesto):
-                self.assertFalse(presupuesto_bloquea_salida("reparado", presupuesto))
-
-    def test_la_reparacion_que_nadie_presupuesto_tampoco_sale(self):
-        # Caso del 09/09/2026 (OS 29639): el equipo de un cliente, sin garantía, reparado
-        # y liberado el mismo día con el presupuesto en 'pendiente'. El corte del 07/09
-        # sólo miraba 'presupuestado' y esta OS pasó de largo.
-        for presupuesto in (None, "", "pendiente"):
-            with self.subTest(presupuesto=presupuesto):
-                self.assertTrue(presupuesto_bloquea_salida("reparado", presupuesto))
-
-    def test_el_no_aplica_es_la_salida_del_trabajo_que_no_se_cobra(self):
-        self.assertFalse(presupuesto_bloquea_salida("reparado", "no_aplica"))
-
-
-    def test_lo_que_no_se_le_cobra_a_nadie_sale_sin_presupuesto(self):
-        # Garantías, equipos propios, alquileres y demos se reparan sin presupuestar:
-        # `requiere_presupuesto` en False es lo que los deja pasar.
-        for presupuesto in (None, "", "pendiente"):
-            with self.subTest(presupuesto=presupuesto):
-                self.assertFalse(
-                    presupuesto_bloquea_salida(
-                        "reparado", presupuesto, requiere_presupuesto=False
-                    )
-                )
-
-    def test_sin_reparacion_hecha_el_equipo_vuelve_igual_cuando_no_se_repara(self):
-        # `no_se_repara` devuelve el equipo sin trabajo que cobrar y no frena por presupuesto pendiente.
-        self.assertFalse(presupuesto_bloquea_salida("no_se_repara", "pendiente"))
-
-    def test_controlado_sin_defecto_en_cliente_frena_si_presupuesto_sigue_pendiente(self):
-        # Para el equipo de un cliente, el control sin defecto exige presupuesto cerrado (o no_aplica explícito)
-        for presupuesto in (None, "", "pendiente"):
-            with self.subTest(presupuesto=presupuesto):
-                self.assertTrue(presupuesto_bloquea_salida("controlado_sin_defecto", presupuesto))
-
-    def test_controlado_sin_defecto_propio_o_garantia_no_frena(self):
-        self.assertFalse(
-            presupuesto_bloquea_salida(
-                "controlado_sin_defecto", "pendiente", requiere_presupuesto=False
-            )
-        )
-
-
-class QuienNecesitaPresupuestoTests(SimpleTestCase):
-    """De quién es el equipo y quién paga el trabajo."""
-
-    def test_serie_con_formato_mg_no_acredita_equipo_propio(self):
-        self.assertTrue(ingreso_requiere_presupuesto({"numero_serie": "MG 1234"}))
-
-    def test_garantia_falsa_en_texto_no_exime_del_presupuesto(self):
-        self.assertTrue(ingreso_requiere_presupuesto({"garantia_fabrica": "false"}))
-
-    def test_el_equipo_de_un_cliente_sin_garantia_necesita_presupuesto(self):
-        self.assertTrue(
-            ingreso_requiere_presupuesto(
-                {"motivo": "reparación", "numero_interno": "", "garantia_fabrica": False}
-            )
-        )
-
-    def test_las_garantias_no(self):
-        for campo in ("garantia_fabrica", "garantia_reparacion"):
-            with self.subTest(campo=campo):
-                self.assertFalse(ingreso_requiere_presupuesto({campo: True}))
-
-    def test_los_equipos_propios_no(self):
-        for numero_interno in ("MG 1234", "mg1234", "NM 12", "NV 0007", "CE 500"):
-            with self.subTest(numero_interno=numero_interno):
-                self.assertFalse(
-                    ingreso_requiere_presupuesto({"numero_interno": numero_interno})
-                )
-
-    def test_el_mg_vendido_vuelve_a_necesitarlo(self):
-        # Dejó de ser nuestro: la reparación se le cobra al cliente que lo compró.
-        self.assertTrue(
-            ingreso_requiere_presupuesto(
-                {"numero_interno": "MG 1234", "mg_estado": "inactivo_venta"}
-            )
-        )
-
-    def test_alquileres_y_demos_no(self):
-        for motivo in (
-            "baja alquiler",
-            "reparación alquiler",
-            "reparacion alquiler",
-            "devolución demo",
-            "cotización de equipo",
-        ):
-            with self.subTest(motivo=motivo):
-                self.assertFalse(ingreso_requiere_presupuesto({"motivo": motivo}))
-
-    def test_un_service_preventivo_de_un_cliente_si(self):
-        # Es trabajo cobrable sobre el equipo de otro: sale con presupuesto o con un
-        # "No aplica" puesto a mano.
-        self.assertTrue(ingreso_requiere_presupuesto({"motivo": "service preventivo"}))
-
-    def test_una_os_ya_liberada_puede_reimprimir(self):
-        # La orden ya salió: bloquear acá sólo impediría reimprimir el papel perdido, y
-        # el daño -si lo hubo- ya está hecho.
+    def test_las_ordenes_ya_emitidas_se_pueden_reimprimir(self):
         for estado in sorted(ESTADOS_SALIDA_YA_EMITIDA):
-            with self.subTest(estado=estado):
-                self.assertFalse(presupuesto_bloquea_salida(estado, "presupuestado"))
+            for presupuesto in (None, "pendiente", "presupuestado", "aprobado"):
+                with self.subTest(estado=estado, presupuesto=presupuesto):
+                    self.assertFalse(presupuesto_bloquea_salida(estado, presupuesto))
 
-    def test_no_se_escapa_por_mayusculas_ni_espacios(self):
-        self.assertTrue(presupuesto_bloquea_salida("Reparado", " Presupuestado "))
+    def test_normaliza_mayusculas_y_espacios(self):
+        self.assertTrue(presupuesto_bloquea_salida(" Reparado ", " Pendiente "))
+        self.assertFalse(presupuesto_bloquea_salida(" Reparado ", " Aprobado "))
+        self.assertFalse(presupuesto_bloquea_salida(" Liberado ", " Pendiente "))
+
+    def test_lista_y_contador_comparten_el_filtro_sin_excepciones(self):
+        from unittest.mock import MagicMock
+        from service.views.colas_views import _sql_listos_para_liberar
+        from service.views.ingresos_views import AprobadosYReparadosView
+
+        cursor = MagicMock()
+        with (
+            patch("service.views.ingresos_views.connection") as database,
+            patch("service.views.ingresos_views._set_audit_user"),
+            patch("service.views.ingresos_views._mg_list_select_sql", return_value=""),
+            patch("service.views.ingresos_views._swap_list_select_sql", return_value=""),
+            patch("service.views.ingresos_views._owner_list_select_sql", return_value=""),
+            patch("service.views.ingresos_views._fetchall_dicts", return_value=[]),
+            patch("service.views.ingresos_views.attach_active_derivations"),
+        ):
+            database.cursor.return_value.__enter__.return_value = cursor
+            response = AprobadosYReparadosView().get(_request())
+
+        self.assertEqual(response.status_code, 200)
+        filtro = "AND NOT " + sql_presupuesto_bloquea_salida("t")
+        self.assertIn(filtro, cursor.execute.call_args.args[0])
+        self.assertIn(filtro, _sql_listos_para_liberar())
+        self.assertNotIn("garantia", filtro)
+        self.assertNotIn("numero_interno", filtro)
 
 
 class OrdenDeSalidaConPresupuestoSinAprobarTests(SimpleTestCase):
-    """El corte tiene que estar antes de cualquier escritura.
+    def test_la_garantia_con_presupuesto_cero_aprobado_supera_el_control(self):
+        class ControlSuperado(Exception):
+            pass
 
-    Liberar no tiene vuelta atrás: cambia el estado, notifica, encola el movimiento de
-    stock y avisa que la OS quedó lista para facturar. Si el 409 llegara tarde, la OS ya
-    estaría liberada igual que en el caso que originó esto.
-    """
+        with (
+            patch("service.views.reportes_views.q", return_value={
+                "estado": "reparado", "resolucion": "reparado", "presupuesto_estado": "aprobado",
+                "garantia_reparacion": True, "total": 0,
+            }),
+            patch("service.views.reportes_views._set_audit_user"),
+            patch("service.views.reportes_views.require_roles"),
+            patch("service.views.reportes_views.get_active_derivation", return_value=None),
+            patch("service.views.ingresos_views.ingreso_tiene_cambio_de_equipo", side_effect=ControlSuperado),
+        ):
+            # Se detiene después del control de presupuesto, antes de cualquier efecto.
+            with self.assertRaises(ControlSuperado):
+                _without_atomic(RemitoSalidaPdfView.get)(RemitoSalidaPdfView(), _request(), 29868)
 
-    @patch("service.views.reportes_views.get_active_derivation", return_value=None)
-    @patch(
-        "service.views.reportes_views.q",
-        return_value={
-            "estado": "reparado",
-            "resolucion": "reparado",
-            "presupuesto_estado": "presupuestado",
-        },
-    )
-    @patch("service.views.reportes_views.exec_void")
-    @patch("service.views.reportes_views.require_roles")
-    @patch("service.views.reportes_views._set_audit_user")
-    def test_devuelve_409_sin_tocar_la_os(self, _audit, _roles, exec_void, _query, _deriv):
-        response = _without_atomic(RemitoSalidaPdfView.get)(
-            RemitoSalidaPdfView(),
-            _request(),
-            29666,
+    def test_la_garantia_no_libera_sin_cerrar_el_presupuesto_ni_produce_efectos(self):
+        # Incluye el caso real de SIED y las otras vías que antes salteaban el control.
+        excepciones_anteriores = (
+            {"garantia_reparacion": True},
+            {"garantia_fabrica": True},
+            {"garantia": True},
+            {"numero_interno": "MG 1234"},
+            {"motivo": "reparación alquiler"},
+            {"motivo": "devolución demo"},
         )
+        for estado in ("reparado", "controlado_sin_defecto", "no_se_repara"):
+            for presupuesto in (None, "pendiente", "presupuestado", "emitido", "anulado"):
+                for extra in excepciones_anteriores:
+                    with (
+                        self.subTest(estado=estado, presupuesto=presupuesto, extra=extra),
+                        patch("service.views.reportes_views.q", return_value={
+                            "estado": estado,
+                            "resolucion": "reparado",
+                            "presupuesto_estado": presupuesto,
+                            **extra,
+                        }),
+                        patch("service.views.reportes_views._set_audit_user"),
+                        patch("service.views.reportes_views.require_roles"),
+                        patch("service.views.reportes_views.get_active_derivation", return_value=None),
+                        patch("service.views.reportes_views.exec_void") as escritura,
+                        patch("service.views.reportes_views.render_remito_salida_pdf") as pdf,
+                        patch("service.views.reportes_views.enqueue_client_ready_transfer_for_ingreso") as stock,
+                        patch("service.views.reportes_views.notify_ingreso_liberado") as aviso,
+                    ):
+                        response = _without_atomic(RemitoSalidaPdfView.get)(
+                            RemitoSalidaPdfView(), _request(), 29868,
+                        )
+                        self.assertEqual(response.status_code, 409)
+                        self.assertEqual(response.data["code"], "presupuesto_sin_aprobar")
+                        self.assertIn("presupuesto", response.data["detail"])
+                        escritura.assert_not_called()
+                        pdf.assert_not_called()
+                        stock.assert_not_called()
+                        aviso.assert_not_called()
 
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.data["code"], "presupuesto_sin_aprobar")
-        self.assertIn("Aprobalo o rechazalo", response.data["detail"])
-        exec_void.assert_not_called()
+    def test_puede_reimprimir_una_salida_existente_con_presupuesto_pendiente(self):
+        with (
+            patch("service.views.reportes_views.q", return_value={
+                "estado": "liberado", "resolucion": "reparado", "presupuesto_estado": "pendiente",
+            }),
+            patch("service.views.reportes_views._set_audit_user"),
+            patch("service.views.reportes_views.require_roles"),
+            patch("service.views.reportes_views.exec_void") as escritura,
+            patch("service.views.reportes_views.render_remito_salida_pdf", return_value=(b"%PDF", "salida.pdf")),
+        ):
+            response = _without_atomic(RemitoSalidaPdfView.get)(
+                RemitoSalidaPdfView(), _request(reprint="1"), 29868,
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"%PDF")
+        escritura.assert_not_called()
 
-    @patch("service.views.reportes_views.get_active_derivation", return_value=None)
-    @patch(
-        "service.views.reportes_views.q",
-        return_value={
-            "estado": "reparado",
-            "resolucion": "reparado",
-            "presupuesto_estado": "pendiente",
-            "garantia_fabrica": False,
-            "garantia_reparacion": False,
-            "motivo": "reparación",
-            "numero_interno": "",
-            "mg_estado": "activo",
-        },
-    )
-    @patch("service.views.reportes_views.exec_void")
-    @patch("service.views.reportes_views.require_roles")
-    @patch("service.views.reportes_views._set_audit_user")
-    def test_la_reparacion_sin_presupuesto_tampoco_se_libera(self, _audit, _roles, exec_void, _query, _deriv):
-        # OS 29639: el presupuesto ni siquiera se emitió. Antes esto pasaba derecho.
-        response = _without_atomic(RemitoSalidaPdfView.get)(
-            RemitoSalidaPdfView(),
-            _request(),
-            29639,
-        )
 
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.data["code"], "presupuesto_sin_aprobar")
-        self.assertIn("No aplica", response.data["detail"])
-        exec_void.assert_not_called()
+class ControladoSinDefectoParidadTests(SimpleTestCase):
+    def test_lote_de_ordenes_de_salida_incluye_reparados_y_controlados_sin_defecto(self):
+        from service.views.reportes_views import RemitosSalidaBulkPdfView, _HEADER_EMITIDOS
+
+        rows_by_id = {
+            30037: {"estado": "reparado", "resolucion": "reparado", "presupuesto_estado": "aprobado", "ingreso_id": 30037},
+            30038: {"estado": "reparado", "resolucion": "reparado", "presupuesto_estado": "aprobado", "ingreso_id": 30038},
+            30039: {"estado": "controlado_sin_defecto", "resolucion": "", "presupuesto_estado": "aprobado", "ingreso_id": 30039},
+            30040: {"estado": "reparado", "resolucion": "reparado", "presupuesto_estado": "aprobado", "ingreso_id": 30040},
+        }
+
+        def fake_q(sql, params=None, one=False):
+            ingreso_id = params[0] if params else None
+            return dict(rows_by_id[ingreso_id])
+
+        unwrapped_get = _without_atomic(RemitoSalidaPdfView.get)
+
+        with (
+            patch.object(RemitoSalidaPdfView, "get", unwrapped_get),
+            patch("service.views.reportes_views.q", side_effect=fake_q),
+            patch("service.views.reportes_views._set_audit_user"),
+            patch("service.views.reportes_views.require_roles"),
+            patch("service.views.reportes_views.get_active_derivation", return_value=None),
+            patch("service.views.ingresos_views.ingreso_tiene_cambio_de_equipo", return_value=False),
+            patch("service.views.reportes_views.exec_void") as escritura,
+            patch("service.views.reportes_views.transaction.atomic"),
+            patch("service.views.reportes_views.ingreso_targets_rental_stock", return_value=False),
+            patch("service.views.reportes_views.ingreso_is_demo_return", return_value=False),
+            patch("service.views.reportes_views.enqueue_client_ready_transfer_for_ingreso") as stock,
+            patch("service.views.reportes_views.notify_ingreso_liberado") as aviso,
+            patch("service.views.reportes_views.resolve_remito_pending_notifications"),
+            patch("service.views.reportes_views.ensure_service_release_order_for_ingreso"),
+            patch("service.views.reportes_views.notify_service_order_ready_to_bill"),
+            patch("service.views.reportes_views.render_remito_salida_pdf", return_value=(b"%PDF-1.4", "salida.pdf")),
+            patch("service.views.reportes_views._merge_pdf_documents", return_value=b"%PDF-MERGED"),
+        ):
+            req = _request(ids="30037,30038,30039,30040", skip_errors="1")
+            response = RemitosSalidaBulkPdfView().get(req)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response[_HEADER_EMITIDOS], "30037,30038,30039,30040")
+        self.assertEqual(stock.call_count, 4)
+        self.assertEqual(aviso.call_count, 4)
+        # Verifica que al controlado_sin_defecto sin resolución explícita se le asigne 'no_se_encontro_falla'
+        resolucion_updates = [
+            call.args[1]
+            for call in escritura.call_args_list
+            if "SET resolucion" in call.args[0]
+        ]
+        self.assertEqual(resolucion_updates, [["no_se_encontro_falla", 30039]])
+
+    def test_aprobar_presupuesto_con_equipo_controlado_sin_defecto_avisa_remito_pendiente(self):
+        from service.views.quotes_views import AprobarPresupuestoView
+
+        def fake_q(sql, params=None, one=False):
+            if "FROM ingresos" in sql and "FOR UPDATE" in sql:
+                return {"estado": "controlado_sin_defecto", "motivo": "reparación", "permite_reparacion": True}
+            return {}
+
+        with (
+            patch("service.views.quotes_views.require_roles_strict"),
+            patch("service.views.quotes_views.user_has_permission", return_value=True),
+            patch("service.technical_interventions.available", return_value=False),
+            patch("service.views.quotes_views.transaction.atomic"),
+            patch("service.views.quotes_views._get_current_quote_row", return_value={"id": 91, "estado": "emitido"}),
+            patch("service.views.quotes_views._set_audit_user"),
+            patch("service.views.quotes_views.exec_void"),
+            patch("service.views.quotes_views._ingresos_has_permite_reparacion_col", return_value=True),
+            patch("service.views.quotes_views.q", side_effect=fake_q),
+            patch("service.views.quotes_views.enqueue_quote_consumption"),
+            patch("service.views.quotes_views.notify_repair_ready_for_remito") as aviso_remito,
+            patch("service.views.quotes_views.render_quote_pdf", return_value=("quote.pdf", b"%PDF")),
+            patch("service.views.quotes_views.notify_quote_mg_approved"),
+            patch("service.views.quotes_views._clear_transaction_rollback"),
+            patch("service.views.quotes_views._quote_response", return_value=SimpleNamespace(status_code=200)),
+        ):
+            resp = AprobarPresupuestoView().post(_request(), 30039)
+
+        self.assertEqual(resp.status_code, 200)
+        aviso_remito.assert_called_once()
+        self.assertEqual(aviso_remito.call_args.args[0], 30039)
+
+    def test_marcar_controlado_sin_defecto_con_presupuesto_aprobado_avisa_remito_pendiente(self):
+        from service.views.ingresos_views import MarcarControladoSinDefectoView
+
+        def fake_q(sql, params=None, one=False):
+            if "presupuesto_estado" in sql:
+                return {"estado": "diagnosticado", "presupuesto_estado": "aprobado"}
+            return {"asignado_a": 7, "motivo": "reparación", "permite_reparacion": True}
+
+        with (
+            patch("service.views.ingresos_views.require_roles"),
+            patch("service.technical_interventions.available", return_value=False),
+            patch("service.views.ingresos_views._ingresos_has_permite_reparacion_col", return_value=True),
+            patch("service.views.ingresos_views._rol", return_value="jefe"),
+            patch("service.views.ingresos_views.q", side_effect=fake_q),
+            patch("service.views.ingresos_views._set_audit_user"),
+            patch("service.views.ingresos_views._fetch_ingreso_device_mg_context", return_value={"es_propietario_mg": False}),
+            patch("service.views.ingresos_views.exec_void"),
+            patch("service.views.ingresos_views.registrar_ingreso_event"),
+            patch("service.views.ingresos_views.move_ingreso_to_rental_shelf", return_value={"applies": False}),
+            patch("service.views.ingresos_views.ingreso_is_demo_return", return_value=False),
+            patch("service.views.ingresos_views.notify_repair_ready_for_remito") as aviso_remito,
+            patch("service.views.ingresos_views._presupuesto_estado_actual_txt", return_value="aprobado"),
+        ):
+            resp = MarcarControladoSinDefectoView().post(_request(), 30039)
+
+        self.assertEqual(resp.status_code, 200)
+        aviso_remito.assert_called_once()
+        self.assertEqual(aviso_remito.call_args.args[0], 30039)
+
+    def test_marcar_controlado_sin_defecto_respeta_bloqueo_de_cotizacion_igual_que_reparado(self):
+        from rest_framework.exceptions import ValidationError
+        from service.views.ingresos_views import MarcarControladoSinDefectoView
+
+        with (
+            patch("service.views.ingresos_views.require_roles"),
+            patch("service.views.ingresos_views._ingresos_has_permite_reparacion_col", return_value=True),
+            patch("service.views.ingresos_views._rol", return_value="jefe"),
+            patch("service.views.ingresos_views.q", return_value={"motivo": "cotización de equipo", "permite_reparacion": False}),
+        ):
+            with self.assertRaises(ValidationError):
+                MarcarControladoSinDefectoView().post(_request(), 30039)
+
+

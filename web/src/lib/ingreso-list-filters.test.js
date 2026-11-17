@@ -84,6 +84,10 @@ test("los filtros viajan en la URL y vuelven iguales", () => {
   const raw = serializeColumnFilters(filtros);
   assert.equal(raw, "cliente:ACUDIR%20S.A.;estado:no_se_repara");
   assert.deepEqual(parseColumnFilters(raw), filtros);
+  assert.deepEqual(
+    parseColumnFilters(serializeColumnFilters({ propiedad: "Cliente (MG histórico)", cliente: "ACUDIR S.A." })),
+    { propiedad: "Cliente", cliente: "ACUDIR S.A." },
+  );
 });
 
 test("sobrevive a valores con los separadores adentro", () => {

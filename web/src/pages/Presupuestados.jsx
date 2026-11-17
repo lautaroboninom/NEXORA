@@ -15,6 +15,10 @@ import {
   resolveFechaCreacion,
   tipoEquipoOf,
 } from "../lib/ui-helpers";
+import {
+  confirmApprovalPrintMessage,
+  offersReleaseOrderOnApproval,
+} from "../lib/release-flow";
 import CustomerCell from "../components/CustomerCell.jsx";
 import DeviceIdentifier from "../components/DeviceIdentifier.jsx";
 import { DerivadoMark } from "../components/DerivadoBadge.jsx";
@@ -195,8 +199,14 @@ export default function JefePresupuestos() {
     navigate(`/ingresos/${id}`);
   };
 
-  function isReparado(row) {
-    return norm(row?.estado) === "reparado";
+  // Al equipo propio no se le ofrece la orden de salida: el patrimonio de MG BIO no se
+  // libera, al terminar el taller vuelve a la estantería de alquiler (`rental_shelf.py`).
+  function ofreceOrdenDeSalida(row) {
+    return offersReleaseOrderOnApproval(row);
+  }
+
+  function confirmSinglePrintMessage(row) {
+    return confirmApprovalPrintMessage(row);
   }
 
   function remitosSalidaPath(ingresoIds) {
@@ -216,7 +226,10 @@ export default function JefePresupuestos() {
     const blob = await getBlob(remitosSalidaPath(ids));
     if (!(blob instanceof Blob)) throw new Error("La respuesta no fue un PDF");
     reservedWindow?.update?.({ status: "Abriendo impresión", step: "print", state: "ready" });
-    const opened = reservedWindow?.open ? reservedWindow.open(blob) : false;
+    const etiqueta = ids.length > 1 ? `Órdenes de salida (${ids.length})` : "Orden de salida";
+    const opened = reservedWindow?.openPrintable
+      ? reservedWindow.openPrintable(blob, { title: etiqueta, documentLabel: etiqueta }).opened
+      : false;
     if (!opened) throw new Error("El navegador bloqueó la apertura de la orden de salida.");
     return ids;
   }
@@ -236,12 +249,12 @@ export default function JefePresupuestos() {
       validRows.push(row);
     }
 
-    const reparadoRows = validRows.filter(isReparado);
+    const reparadoRows = validRows.filter(ofreceOrdenDeSalida);
     const reparadoIds = new Set(reparadoRows.map((row) => ingresoIdOf(row)));
     let shouldPrint = false;
     if (askPrint && reparadoRows.length > 0) {
       shouldPrint = window.confirm(
-        confirmPrintMessage || "Este equipo ya está reparado. ¿Imprimir orden de salida?"
+        confirmPrintMessage || confirmSinglePrintMessage(reparadoRows[0])
       );
     }
 
@@ -318,7 +331,7 @@ export default function JefePresupuestos() {
       setBulkFailures([]);
       const result = await approveRows([row], {
         askPrint: true,
-        confirmPrintMessage: "Este equipo ya está reparado. ¿Imprimir orden de salida?",
+        confirmPrintMessage: confirmSinglePrintMessage(row),
       });
       await load();
 
@@ -352,10 +365,11 @@ export default function JefePresupuestos() {
       const presentes = new Set(selectedRows.map(ingresoIdOf));
       const missingIds = selectedSnapshot.filter((id) => !presentes.has(id));
 
-      const reparadosCount = selectedRows.filter(isReparado).length;
+      const reparadoRows = selectedRows.filter(ofreceOrdenDeSalida);
+      const reparadosCount = reparadoRows.length;
       const result = await approveRows(selectedRows, {
         askPrint: true,
-        confirmPrintMessage: `Hay ${reparadosCount} equipos reparados. ¿Imprimir todas las órdenes de salida juntas?`,
+        confirmPrintMessage: confirmApprovalPrintMessage(reparadoRows),
       });
       const totalApprovalFailures = missingIds.length + result.approvalFailures.length;
 

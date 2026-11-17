@@ -1,14 +1,15 @@
 import { getNotificacionesEmailEstado } from "./api";
 
-// Textos de los avisos patrimoniales por correo (baja, alta, alta MG y venta MG).
-// Todos los mensajes salen del estado real que informa el backend: nunca se
-// muestra "enviado" si el servidor de correo no confirmó la entrega.
+// Textos de los avisos patrimoniales por correo (baja, alta, alta MG, venta MG y alta de
+// equipos propios). Todos los mensajes salen del estado real que informa el backend: nunca
+// se muestra "enviado" si el servidor de correo no confirmó la entrega.
 
 const EVENT_LABELS = {
   baja: "baja",
   alta: "alta",
   alta_mg: "alta de MG",
   venta_mg: "venta del MG",
+  alta_propios: "alta de equipos propios",
 };
 
 export function patrimonialEmailMessage(info, { evento } = {}) {

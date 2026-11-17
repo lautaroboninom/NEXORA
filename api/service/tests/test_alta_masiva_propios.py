@@ -32,6 +32,7 @@ from service.bejerman_sync import (
 from service.views.devices_alta_masiva_views import (
     ACCION_TRANSFERIR,
     ACCION_YA_EN_DESTINO,
+    _conflicto_de_mapeo,
     _source_deposits,
     evaluar_filas,
 )
@@ -63,6 +64,29 @@ class DepositoDeOrigenTests(SimpleTestCase):
         with patch("service.views.ingresos_views._swap_source_deposits", return_value=["VAL", "STL"]):
             with override_settings(BEJERMAN_TARGET_DEPOSIT="STL"):
                 self.assertEqual(_source_deposits(), ["VAL", "SAR"])
+
+
+class ConflictoDeMapeoTests(SimpleTestCase):
+    # Al elegir el artículo en el buscador, la asociación artículo ↔ modelo de esa empresa se guarda
+    # si no había ninguna; si el modelo ya estaba asociado a otro artículo, no se pisa (la usan
+    # también los remitos de los equipos de clientes de ese modelo).
+    CABECERA_CON_ARTICULO = {**CABECERA, "model_variante": "", "article_code": "1103001"}
+
+    def test_sin_asociacion_o_con_la_misma_no_hay_conflicto(self):
+        self.assertIsNone(_conflicto_de_mapeo(self.CABECERA_CON_ARTICULO, {}))
+        self.assertIsNone(_conflicto_de_mapeo(self.CABECERA_CON_ARTICULO, {"article_code": " 1103001 "}))
+
+    def test_sin_articulo_elegido_no_controla(self):
+        self.assertIsNone(_conflicto_de_mapeo({**CABECERA, "model_variante": ""}, {"article_code": "1103004"}))
+
+    def test_asociado_a_otro_articulo_frena_y_nombra_la_empresa_y_el_articulo(self):
+        conflicto = _conflicto_de_mapeo(
+            {**self.CABECERA_CON_ARTICULO, "company_key": "MGBIO"},
+            {"article_code": "1103004", "article_description": "G2S A20 con humidificador"},
+        )
+        self.assertEqual(conflicto.conflict_type, "MODELO_CON_OTRO_ARTICULO")
+        self.assertIn("MG BIO", conflicto.detail)
+        self.assertIn("1103004 (G2S A20 con humidificador)", conflicto.detail)
 
 
 class EvaluarFilasTests(SimpleTestCase):
@@ -115,6 +139,37 @@ class EvaluarFilasTests(SimpleTestCase):
         fila = resultado["filas"][0]
         self.assertEqual(fila["estado"], "ok")
         self.assertTrue(fila["avisos"])
+
+    def test_con_articulo_elegido_cada_serie_tiene_que_ser_de_ese_articulo(self):
+        resultado = self._evaluar(
+            [_fila(1, "A1", "MG 9525"), _fila(2, "A2", "MG 9526"), _fila(3, "A3", "MG 9527")],
+            stock_por_serie={
+                "A1": [_stock("VAL", "1103001")],
+                "A2": [_stock("VAL", "1103004")],
+                "A3": [_stock("STL", "1103001")],
+            },
+            descripciones={"1103004": "G2S A20 con humidificador"},
+            articulo_elegido="1103001",
+        )
+        en_val, de_otro_articulo, en_stl = resultado["filas"]
+        self.assertEqual(
+            (en_val["estado"], en_val["accion"], en_val["article_code"]), ("ok", ACCION_TRANSFERIR, "1103001")
+        )
+        self.assertEqual(de_otro_articulo["estado"], "error")
+        self.assertIn("1103004 (G2S A20 con humidificador)", " ".join(de_otro_articulo["errores"]))
+        self.assertEqual((en_stl["estado"], en_stl["accion"]), ("ok", ACCION_YA_EN_DESTINO))
+
+    def test_con_articulo_elegido_no_decide_la_asociacion_del_modelo(self):
+        # El artículo lo eligió el operador; que el modelo no esté asociado a otro se controla antes,
+        # en la cabecera (`_conflicto_de_mapeo`), y ahí frena todo el pedido.
+        resultado = self._evaluar(
+            [_fila(1, "A1", "MG 9525")],
+            stock_por_serie={"A1": [_stock("VAL", "1103001")]},
+            articulo_confirmado="1103004",
+            articulo_mapeado="1103004",
+            articulo_elegido="1103001",
+        )
+        self.assertEqual(resultado["filas"][0]["estado"], "ok")
 
     def test_la_serie_en_notacion_cientifica_y_las_columnas_cruzadas_frenan(self):
         resultado = self._evaluar([_fila(1, "2,1E+11", "MG 9525"), _fila(2, "MG 9526", "E21BE708154")])

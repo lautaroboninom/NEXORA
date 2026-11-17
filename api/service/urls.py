@@ -1,5 +1,15 @@
 # service/urls.py
 from django.urls import path, include
+from .views.planillas_views import PlanillaXlsLeerView
+from .views.repuestos_unificados_views import (
+    RepuestosSincronizacionView, RepuestoVinculoBejermanView, RepuestoConteoView,
+    RepuestosOperacionesView, RepuestoOperacionResolverView, RepuestoOperacionVerificarView,
+    RepuestoOperacionDescartarView,
+)
+from .views.production_views import (
+    ProductionCatalogView, ProductionPreflightView, ProductionOrdersView,
+    ProductionOrderDetailView, ProductionOrderConfirmView, ProductionOrderCancelView,
+)
 from .views import (
     # salud / login
     ping, LoginView, LogoutView, SessionView, BejermanCredentialsView, BejermanWorkstationsView, BejermanSellerCodeView, ForgotPasswordView, ResetPasswordView,
@@ -12,7 +22,6 @@ from .views import (
     MarcarReparadoView, MarcarParaRepararView, QuitarRepararView, MarcarControladoSinDefectoView, MarcarNoSeReparaView, QuitarEstadoFinalReparacionView, EntregarIngresoView, GarantiaReparacionCheckView, GarantiaFabricaCheckView,
     HabilitarReparacionCotizacionView,
     DarBajaIngresoView, DarAltaIngresoView,
-    IngresoCambioEquipoCandidatosView,
     IngresoCambioEquipoView,
     IngresoConvertirPropioMgView,
     IngresoCorreccionesHistoricasView,
@@ -105,6 +114,7 @@ from .views import (
     DeliveryOrderPriorityView,
     DeliveryOrderCommercialCorrectionView,
     DeliveryOrderItemArticleView, DeliveryOrderItemPartidasView,
+    DeliveryOrderSwapCandidatesView, DeliveryOrderReceivedDeviceView, DeliveryOrderSwapApplyView,
     DeliveryOrderBejermanRemitoView, DeliveryOrderBejermanRemitoJobView,
     DeliveryOrderBejermanRemitoPreflightView,
     DeliveryOrderBejermanArticlesView, DeliveryOrderBejermanDepositsView, DeliveryOrderBejermanArticleStockView,
@@ -133,6 +143,7 @@ from .views.devices_views import (
     DeviceMgReactivarView,
 )
 from .views.devices_alta_masiva_views import (
+    DeviceAltaMasivaArticulosView,
     DeviceAltaMasivaValidarView,
     DeviceAltaMasivaView,
 )
@@ -177,6 +188,7 @@ from .views.technical_interventions_views import (
 )
 
 urlpatterns = [
+    path("planillas/xls/leer/", PlanillaXlsLeerView.as_view()),
     path("ingresos/<int:ingreso_id>/intervencion/", TechnicalInterventionView.as_view()),
     path("ingresos/<int:ingreso_id>/intervencion/enviar/", TechnicalSubmitView.as_view()),
     path("ingresos/<int:ingreso_id>/intervencion/repuestos/", TechnicalPartsView.as_view()),
@@ -283,6 +295,7 @@ urlpatterns = [
     path("ordenes-entrega/bejerman-articulos-stock/", DeliveryOrderBejermanArticleStockView.as_view()),
     path("ordenes-entrega/partidas-masivas/validar/", DeliveryOrderPartidasMasivasValidarView.as_view()),
     path("ordenes-entrega/alquiler/equipos-disponibles/", DeliveryOrderRentalEquipmentView.as_view()),
+    path("ordenes-entrega/cambio/candidatos/", DeliveryOrderSwapCandidatesView.as_view()),
     path("ordenes-entrega/remito-bejerman/", DeliveryOrderBejermanRemitoView.as_view()),
     path("ordenes-entrega/remito-bejerman/preflight/", DeliveryOrderBejermanRemitoPreflightView.as_view()),
     # Antes de la ruta con <str:group_id>: "jobs" no es un group_id.
@@ -310,6 +323,11 @@ urlpatterns = [
     path("ordenes-entrega/<str:order_id>/correccion-comercial/", DeliveryOrderCommercialCorrectionView.as_view()),
     path("ordenes-entrega/<str:order_id>/items/<str:item_id>/articulo/", DeliveryOrderItemArticleView.as_view()),
     path("ordenes-entrega/<str:order_id>/items/<str:item_id>/partidas/", DeliveryOrderItemPartidasView.as_view()),
+    path(
+        "ordenes-entrega/<str:order_id>/equipos-recibidos/<str:received_id>/",
+        DeliveryOrderReceivedDeviceView.as_view(),
+    ),
+    path("ordenes-entrega/<str:order_id>/aplicar-cambio/", DeliveryOrderSwapApplyView.as_view()),
     path("hoja-ruta/", RouteSheetView.as_view()),
     path("hoja-ruta/reordenar/", RouteSheetReorderView.as_view()),
     path("hoja-ruta/lugares/", RouteSheetLocationsView.as_view()),
@@ -343,10 +361,6 @@ urlpatterns = [
     path("ingresos/<int:ingreso_id>/alta/", DarAltaIngresoView.as_view()),
     path("ingresos/<int:ingreso_id>/convertir-propio-mg/", IngresoConvertirPropioMgView.as_view()),
     path("ingresos/<int:ingreso_id>/cambio-equipo/", IngresoCambioEquipoView.as_view()),
-    path(
-        "ingresos/<int:ingreso_id>/cambio-equipo/candidatos/",
-        IngresoCambioEquipoCandidatosView.as_view(),
-    ),
     path("ingresos/<int:ingreso_id>/correcciones-historicas/", IngresoCorreccionesHistoricasView.as_view()),
 
     # presupuestos
@@ -403,6 +417,7 @@ urlpatterns = [
     path("devices/stock-candidatos/", DeviceStockCandidatosView.as_view()),
     path("devices/alta-masiva/", DeviceAltaMasivaView.as_view()),
     path("devices/alta-masiva/validar/", DeviceAltaMasivaValidarView.as_view()),
+    path("devices/alta-masiva/articulos/", DeviceAltaMasivaArticulosView.as_view()),
     path("equipos/<int:device_id>/preventivo-plan/", DevicePreventivoPlanView.as_view()),
     path("equipos/<int:device_id>/preventivo-revisiones/", DevicePreventivoRevisionCreateView.as_view()),
     path("equipos/<int:device_id>/preventivo-repuestos/", DevicePreventivoRepuestosView.as_view()),
@@ -456,6 +471,13 @@ urlpatterns = [
     path("catalogos/tests/protocolos/<int:protocol_id>/", TestProtocolDetailView.as_view()),
     path("catalogos/repuestos/", CatalogoRepuestosView.as_view()),
     path("repuestos/", RepuestosView.as_view()),
+    path("repuestos/sincronizacion/", RepuestosSincronizacionView.as_view()),
+    path("repuestos/operaciones/", RepuestosOperacionesView.as_view()),
+    path("repuestos/operaciones/<int:operacion_id>/resolver/", RepuestoOperacionResolverView.as_view()),
+    path("repuestos/operaciones/<int:operacion_id>/verificar/", RepuestoOperacionVerificarView.as_view()),
+    path("repuestos/operaciones/<int:operacion_id>/descartar/", RepuestoOperacionDescartarView.as_view()),
+    path("repuestos/<int:repuesto_id>/vinculo-bejerman/", RepuestoVinculoBejermanView.as_view()),
+    path("repuestos/<int:repuesto_id>/conteo/", RepuestoConteoView.as_view()),
     path("repuestos/subrubros/", RepuestosSubrubrosView.as_view()),
     path("repuestos/subrubros/<str:subrubro_codigo>/", RepuestosSubrubroDetailView.as_view()),
     path("repuestos/config/", RepuestosConfigView.as_view()),
@@ -465,6 +487,12 @@ urlpatterns = [
     path("repuestos/stock-permisos/", RepuestosStockPermisosView.as_view()),
     path("repuestos/stock-permisos/<int:perm_id>/", RepuestosStockPermisoDetailView.as_view()),
     path("repuestos/<int:repuesto_id>/", RepuestoDetailView.as_view()),
+    path("produccion/catalogo/", ProductionCatalogView.as_view()),
+    path("produccion/preflight/", ProductionPreflightView.as_view()),
+    path("produccion/ordenes/", ProductionOrdersView.as_view()),
+    path("produccion/ordenes/<int:order_id>/", ProductionOrderDetailView.as_view()),
+    path("produccion/ordenes/<int:order_id>/confirmar/", ProductionOrderConfirmView.as_view()),
+    path("produccion/ordenes/<int:order_id>/anular/", ProductionOrderCancelView.as_view()),
     path("catalogos/proveedores-externos/", ProveedoresExternosView.as_view()),
     path("catalogos/proveedores-externos/<int:pid>/", ProveedoresExternosView.as_view()),
     # variante simple por modelo (v1)

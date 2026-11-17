@@ -11,6 +11,9 @@ import {
   swapDestinoResumen,
   SWAP_DESTINO_OPTIONS,
   SWAP_DESTINOS_PATRIMONIALES,
+  SWAP_ORIGEN,
+  deliveryOrderHref,
+  newSwapOrderHref,
 } from "./device-swap.js";
 
 const osConCambio = (extra = {}) => ({
@@ -83,7 +86,7 @@ test("el resumen nombra el equipo que sale y aclara que el viejo queda", () => {
   const txt = describeSwapSummary(osConCambio());
   assert.match(txt, /Se entrega H2123405080 \| MG 7298/);
   assert.match(txt, /queda en SEPID/);
-  assert.match(txt, /equipo propio de SEPID/i);
+  assert.match(txt, /parque propio/i);
 });
 
 test("el resumen queda vacío si no hay cambio", () => {
@@ -122,7 +125,9 @@ test("una parte de pago cuenta como registrada aunque no salga ningún equipo", 
   assert.equal(state.hasSwap, true);
   assert.equal(state.sinEntrega, true);
   assert.equal(state.deliveredLabel, "");
-  assert.equal(state.canUndo, true);
+  assert.equal(state.canUndo, false);
+  assert.equal(state.canRegister, false);
+  assert.match(state.blockedReason, /toma ya está aplicada/i);
   assert.equal(state.destino, SWAP_DESTINO.MG);
 });
 
@@ -150,10 +155,20 @@ test("la parte de pago sobrevive a que la OS se marque reparada", () => {
   assert.equal(state.sinEntrega, true);
 });
 
-test("un cambio con equipo sí deja de contar si cambia la resolución", () => {
-  // Ahí la permuta es el resultado de la OS: si se resolvió de otra forma, no hubo cambio.
+test("un cambio patrimonial conserva el historial aunque cambie la resolución", () => {
+  // Cambiar el resultado de taller no revierte el pase a nuestro patrimonio.
   const state = getDeviceSwapState(osConCambio({ resolucion: "reparado" }), { canSwap: true });
-  assert.equal(state.hasSwap, false);
+  assert.equal(state.hasSwap, true);
+  assert.equal(state.esPropiedadSepid, true);
+  assert.equal(state.canUndo, false);
+});
+
+test("un cambio histórico pendiente se limpia al cambiar la resolución", () => {
+  const row = osConCambio({
+    resolucion: "reparado",
+    cambio_equipo: { ...osConCambio().cambio_equipo, destino_viejo: "pendiente" },
+  });
+  assert.equal(getDeviceSwapState(row, { canSwap: true }).hasSwap, false);
 });
 
 test("un cambio con equipo no queda marcado como parte de pago", () => {
@@ -164,19 +179,19 @@ test("el resumen de la parte de pago no promete ninguna entrega", () => {
   const txt = describeSwapSummary(osConParteDePago());
   assert.match(txt, /no se entrega ninguno/i);
   assert.doesNotMatch(txt, /Se entrega [A-Z0-9]/);
-  assert.match(txt, /equipo propio de SEPID/i);
+  assert.match(txt, /parque propio/i);
 });
 
 test("la etiqueta del menú distingue las tres situaciones", () => {
   const sinNada = getDeviceSwapState({ estado: "reparado" }, { canSwap: true });
-  assert.equal(swapActionLabel(sinNada), "Cambio de equipo / parte de pago");
+  assert.equal(swapActionLabel(sinNada), "Parte de pago sin entrega");
   assert.equal(
     swapActionLabel(getDeviceSwapState(osConCambio(), { canSwap: true })),
-    "Ver / editar cambio de equipo"
+    "Ver cambio de equipo"
   );
   assert.equal(
     swapActionLabel(getDeviceSwapState(osConParteDePago(), { canSwap: true })),
-    "Ver / editar parte de pago"
+    "Ver parte de pago"
   );
 });
 
@@ -217,4 +232,63 @@ test("el estado dice si el equipo ya pasó a propiedad de SEPID", () => {
     { canSwap: true }
   );
   assert.equal(sinDefinir.esPropiedadSepid, false);
+});
+
+test("la parte de pago pendiente se puede definir o deshacer y frena la salida", () => {
+  const state = getDeviceSwapState(osConParteDePago({
+    cambio_equipo: { ...osConParteDePago().cambio_equipo, destino_viejo: "pendiente" },
+  }), { canSwap: true });
+  assert.equal(state.origen, SWAP_ORIGEN.PARTE_DE_PAGO);
+  assert.equal(state.canRegister, true);
+  assert.equal(state.canUndo, true);
+  assert.equal(state.destinoPendiente, true);
+  assert.equal(state.esPropiedadSepid, false);
+  assert.match(state.releaseBlockedReason, /falta definir su destino/i);
+  assert.equal(swapActionLabel(state), "Ver / definir parte de pago");
+});
+
+const osEnOrden = (aplicada = false) => ({
+  estado: "reparado",
+  cambio_equipo: {
+    destino_viejo: "venta",
+    orden: { id: "orden-123", numero: "CE-123", aplicada, remito: aplicada ? "RT-007" : "" },
+  },
+});
+
+test("una orden pendiente administra la toma y no anticipa el pase a SEPID", () => {
+  const state = getDeviceSwapState(osEnOrden(), { canSwap: true });
+  assert.equal(state.hasSwap, true);
+  assert.equal(state.origen, SWAP_ORIGEN.ORDEN);
+  assert.equal(state.enOrdenPendiente, true);
+  assert.equal(state.canRegister, false);
+  assert.equal(state.canUndo, false);
+  assert.equal(state.esPropiedadSepid, false);
+  assert.equal(state.serialToConfirm, "");
+  assert.match(state.releaseBlockedReason, /se cierra al emitirse su RT/);
+  assert.match(describeSwapSummary(osEnOrden()), /pasa a SEPID cuando se emite su RT/);
+  assert.equal(swapActionLabel(state), "Ver cambio de equipos");
+});
+
+test("la orden aplicada conserva el historial sin ofrecer deshacer desde la OS", () => {
+  const state = getDeviceSwapState(osEnOrden(true), { canSwap: true });
+  assert.equal(state.enOrdenPendiente, false);
+  assert.equal(state.esPropiedadSepid, true);
+  assert.equal(state.canUndo, false);
+  assert.equal(state.releaseBlockedReason, "");
+  assert.match(describeSwapSummary(osEnOrden(true)), /venta.*VAL/);
+});
+
+test("los listados reconocen una orden sin snapshot de equipo entregado", () => {
+  const state = getDeviceSwapState({
+    estado: "reparado", cambio_orden_id: "orden-123", cambio_orden_numero: "CE-123",
+    cambio_orden_aplicada: false, cambio_destino_viejo: "venta",
+  }, { canSwap: true });
+  assert.equal(state.origen, SWAP_ORIGEN.ORDEN);
+  assert.equal(state.orden.numero, "CE-123");
+  assert.equal(state.enOrdenPendiente, true);
+});
+
+test("las rutas de órdenes codifican los identificadores", () => {
+  assert.equal(deliveryOrderHref("orden/1"), "/administracion/ordenes-entrega?orderId=orden%2F1");
+  assert.equal(newSwapOrderHref(29700), "/administracion/ordenes-entrega?nueva=swap&ingreso=29700");
 });

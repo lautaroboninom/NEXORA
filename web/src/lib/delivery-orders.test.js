@@ -3,12 +3,17 @@ import assert from "node:assert/strict";
 import {
   deliveryOrderAppendRentalEquipment,
   deliveryOrderBejermanCustomerLabel,
+  deliveryOrderCommercialLabel,
   deliveryOrderDefaultDeposit,
   deliveryOrderFindStockLot,
   deliveryOrderIsOccasionalCustomer,
+  deliveryOrderManualRemitoMetadataError,
   deliveryOrderOccasionalCustomerDocument,
   deliveryOrderOccasionalCustomerReady,
   deliveryOrderPartidaIsFixedEquipment,
+  deliveryOrderPendingDeliveryDays,
+  deliveryOrderRemitoSellerCode,
+  deliveryOrderRemitoSellerError,
   deliveryOrderRentalEquipmentKey,
   deliveryOrderRentalLotBlockReason,
   deliveryOrderSelectedRentalKeys,
@@ -17,6 +22,82 @@ import {
   isDeliveryOrderBlankItem,
   isOccasionalCustomerName,
 } from "./delivery-orders.js";
+
+test("la etiqueta comercial muestra el plazo y el TC vigentes, salvo en las fichas que los muestran aparte", () => {
+  const order = {
+    sellerName: "TOM Tomás Pérez Ávila",
+    commercialDeadline: " 30/60/90ff ",
+    commercialExchangeRate: "1570",
+    priceCurrency: "ARS",
+  };
+  assert.equal(deliveryOrderCommercialLabel(order), "TOM Tomás Pérez Ávila - 30/60/90ff - $ - TC 1570");
+  assert.equal(deliveryOrderCommercialLabel(order, { includeTerms: false }), "TOM Tomás Pérez Ávila - $");
+  assert.equal(
+    deliveryOrderCommercialLabel({ ...order, commercialDeadline: "", commercialExchangeRate: "", priceCurrency: "USD" }),
+    "TOM Tomás Pérez Ávila - U$S",
+  );
+});
+
+test("la emisión propone el comercial de la orden y nunca Administración", () => {
+  assert.equal(deliveryOrderRemitoSellerCode([{ deliveryType: "sale", sellerCode: "tom" }]), "TOM");
+  assert.equal(deliveryOrderRemitoSellerCode([{ deliveryType: "sale", sellerCode: "ADM" }]), "");
+  assert.equal(
+    deliveryOrderRemitoSellerCode([
+      { deliveryType: "sale", sellerCode: "TOM" },
+      { deliveryType: "sale", sellerCode: "EZE" },
+    ]),
+    "",
+  );
+});
+
+test("venta y cambio exigen vendedor comercial antes de emitir el remito", () => {
+  const sale = [{ deliveryType: "sale" }];
+  assert.equal(deliveryOrderRemitoSellerError(sale, "TOM"), "");
+  assert.match(deliveryOrderRemitoSellerError(sale, "ADM"), /vendedor comercial/);
+  assert.match(deliveryOrderRemitoSellerError([{ deliveryType: "swap" }], ""), /vendedor comercial/);
+  assert.equal(deliveryOrderRemitoSellerError([{ deliveryType: "rental" }], "ADM"), "");
+});
+
+test("el remito manual exige la fecha del comprobante y un vendedor comercial", () => {
+  const remito = { remitoNumber: "RT R 00001-00024109", issueDate: "2026-10-20" };
+  assert.equal(deliveryOrderManualRemitoMetadataError([remito], "TOM", "sale"), "");
+  assert.match(deliveryOrderManualRemitoMetadataError([{ ...remito, issueDate: "" }], "TOM", "sale"), /fecha real/);
+  assert.match(deliveryOrderManualRemitoMetadataError([remito], "ADM", "sale"), /vendedor comercial/);
+  assert.match(deliveryOrderManualRemitoMetadataError([remito], "", "swap"), /vendedor comercial/);
+});
+
+test("cada remito manual pendiente necesita una fecha de calendario válida", () => {
+  const remito = { remitoNumber: "RT R 00001-00024109", issueDate: "2024-02-29" };
+  assert.equal(deliveryOrderManualRemitoMetadataError([remito], "EZE"), "");
+  for (const issueDate of ["2026-02-29", "2026-04-31", "20/10/2026", "2026-13-01", "0000-01-01"]) {
+    assert.match(deliveryOrderManualRemitoMetadataError([{ ...remito, issueDate }], "EZE"), /fecha válida/);
+  }
+  assert.match(deliveryOrderManualRemitoMetadataError([
+    remito,
+    { remitoNumber: "RT R 00001-00024110", issueDate: "" },
+  ], "EZE"), /00024110/);
+});
+
+test("la recuperación no exige datos nuevos para remitos ya registrados", () => {
+  const completed = { remitoNumber: "RT R 00001-00024109", completed: true };
+  const pending = { remitoNumber: "RT R 00001-00024110", issueDate: "2026-10-21" };
+  assert.equal(deliveryOrderManualRemitoMetadataError([completed, pending], "TOM"), "");
+  assert.equal(deliveryOrderManualRemitoMetadataError([completed], ""), "");
+  assert.equal(deliveryOrderManualRemitoMetadataError([{ remitoNumber: "RT R 00004-00024109" }], ""), "");
+});
+
+test("alquiler, reparación y demostración conservan su vendedor operativo", () => {
+  const remito = { remitoNumber: "RTA R 1-24109", issueDate: "2026-10-20" };
+  assert.equal(deliveryOrderManualRemitoMetadataError([remito], "ADM", "rental"), "");
+  assert.equal(deliveryOrderManualRemitoMetadataError([remito], "ADM", "service_release"), "");
+  assert.equal(deliveryOrderManualRemitoMetadataError([remito], "ADM", "demo"), "");
+});
+
+test("los códigos comerciales personalizados se conservan dentro del límite de Bejerman", () => {
+  const remito = { remitoNumber: "RT R 00001-00024109", issueDate: "2026-10-20" };
+  assert.equal(deliveryOrderManualRemitoMetadataError([remito], "OTRO", "sale"), "");
+  assert.match(deliveryOrderManualRemitoMetadataError([remito], "LARGO", "sale"), /vendedor comercial/);
+});
 
 test("un NS con stock en STL que NEXORA no deja alquilar no se ofrece como disponible", () => {
   // E2321905419: stock 1 en STL por un remito manual que no lo descontó, pero alquilado desde 2024.
@@ -303,4 +384,34 @@ test("atajo alquiler: si el renglón existente tenía cantidad mayor y fila vac�
   assert.equal(res.items[0].partidas.length, 1);
   assert.equal(res.items[0].partidas[0].partida, "HUM-001");
   assert.equal(res.items[0].remitoArticleLegend, "Manguera");
+});
+
+test("una orden con remito de un día anterior sin «Entregar» cuenta los días que lleva", () => {
+  const ahora = new Date(2026, 10, 16, 9, 30);
+  const orden = {
+    status: "armado_pendiente_entrega",
+    remitoNumber: "RT R 00004-00005595",
+    preparedAt: new Date(2026, 10, 6, 17, 45).toISOString(),
+  };
+
+  assert.equal(deliveryOrderPendingDeliveryDays(orden, ahora), 10);
+  assert.equal(
+    deliveryOrderPendingDeliveryDays({ ...orden, preparedAt: new Date(2026, 10, 15, 23, 50).toISOString() }, ahora),
+    1,
+  );
+});
+
+test("no marca las del día, las que no tienen remito ni las que ya se entregaron", () => {
+  const ahora = new Date(2026, 10, 16, 18, 0);
+  const orden = {
+    status: "armado_pendiente_entrega",
+    remitoNumber: "RTA R 00004-00005676",
+    preparedAt: new Date(2026, 10, 16, 10, 15).toISOString(),
+  };
+
+  assert.equal(deliveryOrderPendingDeliveryDays(orden, ahora), 0);
+  const vieja = { ...orden, preparedAt: new Date(2026, 10, 1, 10, 0).toISOString() };
+  assert.equal(deliveryOrderPendingDeliveryDays({ ...vieja, remitoNumber: " " }, ahora), 0);
+  assert.equal(deliveryOrderPendingDeliveryDays({ ...vieja, status: "entregado_no_facturable" }, ahora), 0);
+  assert.equal(deliveryOrderPendingDeliveryDays({ ...vieja, preparedAt: "", createdAt: "" }, ahora), 0);
 });

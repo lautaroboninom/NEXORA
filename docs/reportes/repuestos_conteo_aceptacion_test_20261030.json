@@ -1,0 +1,300 @@
+{
+  "environment": "TEST",
+  "database": "SBDPSEP",
+  "causa": "DS",
+  "pasos": [
+    {
+      "paso": "NXTNPRT +1 (ENT)",
+      "resultado": "ajuste",
+      "lineas": [
+        {
+          "partida": "",
+          "contado": "2.0000",
+          "stock_bejerman": "1.0000",
+          "consumo_pendiente": "0",
+          "ajuste_pendiente": "0",
+          "esperado": "1.0000",
+          "diferencia": "1.0000"
+        }
+      ],
+      "operaciones": [
+        {
+          "id": 14,
+          "tipo": "ajuste_entrada",
+          "estado": "succeeded",
+          "error": null,
+          "origen": {
+            "VAL": "NEXORA-REP-14-ENT-VAL"
+          },
+          "comprobante": {
+            "VAL": [
+              [
+                "ENT",
+                "99987079",
+                "DS"
+              ]
+            ]
+          }
+        }
+      ],
+      "bejerman": [
+        {
+          "origin": "NEXORA-REP-14-ENT-VAL",
+          "tipo": "ENT",
+          "numero": "99987079",
+          "articulo": "NXTNPRT",
+          "deposito": "VAL",
+          "partida": "",
+          "cantidad": "1",
+          "cantidad_um2": "1",
+          "causa": "DS"
+        }
+      ]
+    },
+    {
+      "paso": "NXTNPRT -1 (SAL)",
+      "resultado": "ajuste",
+      "lineas": [
+        {
+          "partida": "",
+          "contado": "1.0000",
+          "stock_bejerman": "2.0000",
+          "consumo_pendiente": "0",
+          "ajuste_pendiente": "0",
+          "esperado": "2.0000",
+          "diferencia": "-1.0000"
+        }
+      ],
+      "operaciones": [
+        {
+          "id": 15,
+          "tipo": "ajuste_salida",
+          "estado": "succeeded",
+          "error": null,
+          "origen": {
+            "VAL": "NEXORA-REP-15-SAL-VAL"
+          },
+          "comprobante": {
+            "VAL": [
+              [
+                "SAL",
+                "95638438",
+                "DS"
+              ]
+            ]
+          }
+        }
+      ],
+      "bejerman": [
+        {
+          "origin": "NEXORA-REP-15-SAL-VAL",
+          "tipo": "SAL",
+          "numero": "95638438",
+          "articulo": "NXTNPRT",
+          "deposito": "VAL",
+          "partida": "",
+          "cantidad": "-1",
+          "cantidad_um2": "-1",
+          "causa": "DS"
+        }
+      ]
+    },
+    {
+      "paso": "MO001 partida existente 1->0 y nueva 0->1",
+      "resultado": "ajuste",
+      "lineas": [
+        {
+          "partida": "MZF10704294",
+          "contado": "0",
+          "stock_bejerman": "1.0000",
+          "consumo_pendiente": "0",
+          "ajuste_pendiente": "0",
+          "esperado": "1.0000",
+          "diferencia": "-1.0000"
+        },
+        {
+          "partida": "NXT-CONTEO-144947",
+          "contado": "1",
+          "stock_bejerman": "0",
+          "consumo_pendiente": "0",
+          "ajuste_pendiente": "0",
+          "esperado": "0",
+          "diferencia": "1"
+        }
+      ],
+      "operaciones": [
+        {
+          "id": 16,
+          "tipo": "ajuste_entrada",
+          "estado": "succeeded",
+          "error": null,
+          "origen": {
+            "VAL": "NEXORA-REP-16-ENT-VAL"
+          },
+          "comprobante": {
+            "VAL": [
+              [
+                "ENT",
+                "91536385",
+                "DS"
+              ]
+            ]
+          }
+        },
+        {
+          "id": 17,
+          "tipo": "ajuste_salida",
+          "estado": "succeeded",
+          "error": null,
+          "origen": {
+            "VAL": "NEXORA-REP-17-SAL-VAL"
+          },
+          "comprobante": {
+            "VAL": [
+              [
+                "SAL",
+                "97748256",
+                "DS"
+              ]
+            ]
+          }
+        }
+      ],
+      "bejerman": [
+        {
+          "origin": "NEXORA-REP-16-ENT-VAL",
+          "tipo": "ENT",
+          "numero": "91536385",
+          "articulo": "MO001",
+          "deposito": "VAL",
+          "partida": "NXT-CONTEO-144947",
+          "cantidad": "1",
+          "cantidad_um2": "1",
+          "causa": "DS"
+        },
+        {
+          "origin": "NEXORA-REP-17-SAL-VAL",
+          "tipo": "SAL",
+          "numero": "97748256",
+          "articulo": "MO001",
+          "deposito": "VAL",
+          "partida": "MZF10704294",
+          "cantidad": "-1",
+          "cantidad_um2": "-1",
+          "causa": "DS"
+        }
+      ]
+    },
+    {
+      "paso": "MO001 restitución",
+      "resultado": "ajuste",
+      "lineas": [
+        {
+          "partida": "MZF10704294",
+          "contado": "1",
+          "stock_bejerman": "0.0000",
+          "consumo_pendiente": "0",
+          "ajuste_pendiente": "0",
+          "esperado": "0.0000",
+          "diferencia": "1.0000"
+        },
+        {
+          "partida": "NXT-CONTEO-144947",
+          "contado": "0",
+          "stock_bejerman": "1.0000",
+          "consumo_pendiente": "0",
+          "ajuste_pendiente": "0",
+          "esperado": "1.0000",
+          "diferencia": "-1.0000"
+        }
+      ],
+      "operaciones": [
+        {
+          "id": 18,
+          "tipo": "ajuste_entrada",
+          "estado": "succeeded",
+          "error": null,
+          "origen": {
+            "VAL": "NEXORA-REP-18-ENT-VAL"
+          },
+          "comprobante": {
+            "VAL": [
+              [
+                "ENT",
+                "92124051",
+                "DS"
+              ]
+            ]
+          }
+        },
+        {
+          "id": 19,
+          "tipo": "ajuste_salida",
+          "estado": "succeeded",
+          "error": null,
+          "origen": {
+            "VAL": "NEXORA-REP-19-SAL-VAL"
+          },
+          "comprobante": {
+            "VAL": [
+              [
+                "SAL",
+                "99727666",
+                "DS"
+              ]
+            ]
+          }
+        }
+      ],
+      "bejerman": [
+        {
+          "origin": "NEXORA-REP-18-ENT-VAL",
+          "tipo": "ENT",
+          "numero": "92124051",
+          "articulo": "MO001",
+          "deposito": "VAL",
+          "partida": "MZF10704294",
+          "cantidad": "1",
+          "cantidad_um2": "1",
+          "causa": "DS"
+        },
+        {
+          "origin": "NEXORA-REP-19-SAL-VAL",
+          "tipo": "SAL",
+          "numero": "99727666",
+          "articulo": "MO001",
+          "deposito": "VAL",
+          "partida": "NXT-CONTEO-144947",
+          "cantidad": "-1",
+          "cantidad_um2": "-1",
+          "causa": "DS"
+        }
+      ]
+    }
+  ],
+  "local_database": "test_nexora_repuestos_validation",
+  "started_at": "2026-10-30T17:49:13.843675+00:00",
+  "nxtnprt_inicial": "1.0000",
+  "nxtnprt_despues_ent": "2.0000",
+  "nxtnprt_final": "1.0000",
+  "mo001_inicial": "100.0000",
+  "mo001_despues": "100.0000",
+  "partida_nueva_stockpar": [
+    {
+      "partida": "MZF10704294",
+      "cantidad": "0",
+      "fecha_vto_ingreso": "2023-12-05 00:00:00"
+    },
+    {
+      "partida": "NXT-CONTEO-144947",
+      "cantidad": "1",
+      "fecha_vto_ingreso": "2026-10-30 00:00:00"
+    }
+  ],
+  "mo001_final": "100.0000",
+  "partidas_sync": {
+    "partidas": 203,
+    "con_fecha": 203
+  },
+  "finished_at": "2026-10-30T17:50:30.216861+00:00"
+}

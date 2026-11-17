@@ -37,7 +37,7 @@ from .helpers import (
 )
 from .mg_state import normalize_mg, resolve_mg_flags
 from ..mg_codes import MG_CODE_PATTERN, MG_CODE_RE, MG_KEY_SQL, normalize_mg_input, sql_is_mg_code, sql_mg_key
-from .tipo_equipo_utils import sentence_case_tipo_equipo
+from .tipo_equipo_utils import sentence_case_tipo_equipo, tipo_equipo_key
 
 
 def _has_mg_schema() -> bool:
@@ -74,7 +74,7 @@ def _has_mg_schema() -> bool:
         return False
 
 
-def _has_table_column(table_name: str, column_name: str) -> bool:
+def _has_table_column(table_name: str, column_name: str, *, strict: bool = False) -> bool:
     try:
         with (transaction.atomic() if connection.in_atomic_block else nullcontext()):
             if connection.vendor == "postgresql":
@@ -104,6 +104,8 @@ def _has_table_column(table_name: str, column_name: str) -> bool:
             )
             return bool(row)
     except Exception:
+        if strict:
+            raise
         return False
 
 
@@ -274,13 +276,22 @@ class DeviceIdentificadoresView(APIView):
         if "ubicacion_id" in data:
             next_ubicacion_id = _parse_int_or_none(data.get("ubicacion_id"))
         if "tipo_equipo" in data:
-            next_tipo_equipo = sentence_case_tipo_equipo(data.get("tipo_equipo"))
+            tipo_input = str(data.get("tipo_equipo") or "").strip()
+            # Reenviar un tipo histórico no debe reformatearlo al editar otros campos.
+            # Las correcciones que cambian su clave SQL se validan antes de escribir.
+            if tipo_input.lower() != next_tipo_equipo.lower():
+                next_tipo_equipo = sentence_case_tipo_equipo(tipo_input)
         if "variante" in data:
             next_variante = (data.get("variante") or "").strip()
         if "numero_serie" in data:
             next_numero_serie = (data.get("numero_serie") or "").strip()
         if "numero_interno" in data:
-            next_numero_interno = _normalize_mg(data.get("numero_interno") or "")
+            mg_input = _normalize_mg(data.get("numero_interno") or "")
+            # El barrido de MG deja pendientes los formatos históricos que colisionan.
+            # Si sigue siendo el mismo MG, conservar el valor evita activar el trigger
+            # de normalización al guardar una ubicación u otro dato de esa ficha.
+            if mg_input != _normalize_mg(next_numero_interno):
+                next_numero_interno = mg_input
         if "alquilado" in data:
             next_alquilado = bool(_parse_bool_or_default(data.get("alquilado"), next_alquilado))
         if "alquiler_a" in data:
@@ -315,25 +326,33 @@ class DeviceIdentificadoresView(APIView):
             if not loc:
                 return Response({"detail": "ubicacion_id inexistente"}, status=400)
 
-        # El número de serie solo no alcanza para decir que hay choque: la identidad de un
-        # equipo es la serie **más** el tipo, porque los accesorios que no traen serie propia
-        # entran con la del equipo principal (el humidificador con la del CPAP). Se revisa
-        # también al cambiar el tipo: mover un equipo a otro tipo puede chocar con el que ya
-        # ocupa ese lugar. Es el mismo par que enforcea uq_devices_ns_tipo_norm.
-        if next_numero_serie and ("numero_serie" in data or "tipo_equipo" in data):
-            ns_key = next_numero_serie.replace(" ", "").replace("-", "").upper()
-            tipo_key = next_tipo_equipo.strip().lower()
-            other = q(
+        # La identidad es la serie más el tipo, incluyendo el tipo heredado del modelo.
+        # Reenviar los identificadores al editar otros datos no debe bloquear la ficha por
+        # duplicados históricos. También se comprueban correcciones de tildes o espacios:
+        # el índice SQL distingue esas variantes aunque semánticamente sean el mismo tipo.
+        ns_key = next_numero_serie.replace(" ", "").replace("-", "").upper()
+        tipo_key = tipo_equipo_key(next_tipo_equipo)
+        tipo_sql_key = next_tipo_equipo.strip().lower()
+        current_ns_key = (
+            (dev.get("numero_serie") or "").strip().replace(" ", "").replace("-", "").upper()
+        )
+        current_tipo_sql_key = (dev.get("tipo_equipo") or "").strip().lower()
+        if next_numero_serie and (ns_key, tipo_sql_key) != (current_ns_key, current_tipo_sql_key):
+            candidates = q(
                 """
-                SELECT id
-                  FROM devices
-                 WHERE REPLACE(REPLACE(UPPER(numero_serie),' ',''),'-','') = %s
-                   AND LOWER(TRIM(COALESCE(tipo_equipo,''))) = %s
-                   AND id <> %s
-                 LIMIT 1
+                SELECT d.id,
+                       COALESCE(NULLIF(d.tipo_equipo,''), NULLIF(m.tipo_equipo,''), '') AS tipo_equipo
+                  FROM devices d
+                  LEFT JOIN models m ON m.id = d.model_id
+                 WHERE REPLACE(REPLACE(UPPER(d.numero_serie),' ',''),'-','') = %s
+                   AND d.id <> %s
+                 ORDER BY d.id
                 """,
-                [ns_key, tipo_key, device_id],
-                one=True,
+                [ns_key, device_id],
+            ) or []
+            other = next(
+                (row for row in candidates if tipo_equipo_key(row.get("tipo_equipo")) == tipo_key),
+                None,
             )
             if other:
                 return Response(
@@ -352,7 +371,11 @@ class DeviceIdentificadoresView(APIView):
                     status=400,
                 )
 
-        if "numero_interno" in data and next_numero_interno:
+        if (
+            "numero_interno" in data
+            and next_numero_interno
+            and _normalize_mg(dev.get("numero_interno") or "") != _normalize_mg(next_numero_interno)
+        ):
             if connection.vendor == "postgresql":
                 # Mismo criterio que el alta: el espacio y los ceros a la izquierda son
                 # formato, no identidad. Si acá se comparara con otra regla, el alta y la
@@ -451,6 +474,28 @@ class DeviceIdentificadoresView(APIView):
                 """,
                 [next_numero_serie, device_id],
             )
+        if (
+            "numero_serie" in data
+            or "numero_interno" in data
+            or "tipo_equipo" in data
+            or "marca_id" in data
+            or "model_id" in data
+            or "variante" in data
+        ):
+            exec_void(
+                """
+                UPDATE preventivo_revision_items i
+                   SET serie_snapshot = COALESCE(d.numero_serie, ''),
+                       interno_snapshot = COALESCE(d.numero_interno, '')
+                  FROM devices d,
+                       preventivo_revisiones r
+                 WHERE d.id = %s
+                   AND i.device_id = d.id
+                   AND r.id = i.revision_id
+                   AND r.estado = 'borrador'
+                """,
+                [device_id],
+            )
         return Response({"ok": True})
 
 
@@ -466,6 +511,9 @@ class DevicesListView(APIView):
         require_roles(request, ["jefe", "jefe_veedor", "admin", "tecnico"])
         q_raw = (request.GET.get("q") or "").strip()
         propiedad_raw = (request.GET.get("propiedad") or "").strip().lower()
+        # Compatibilidad con enlaces previos: un MG vendido es propiedad del cliente.
+        if propiedad_raw == "mg_historico":
+            propiedad_raw = "cliente"
         tipo_equipo_raw = (request.GET.get("tipo_equipo") or "").strip()
         marca_id_raw = (request.GET.get("marca_id") or "").strip()
         modelo_raw = (request.GET.get("modelo") or "").strip()
@@ -509,7 +557,7 @@ class DevicesListView(APIView):
 
         if preventivo_estado_raw and preventivo_estado_raw not in ("sin_plan", "al_dia", "proximo", "vencido"):
             return Response({"detail": "preventivo_estado inválido"}, status=400)
-        if propiedad_raw and propiedad_raw not in ("mg", "cliente", "mg_historico"):
+        if propiedad_raw and propiedad_raw not in ("mg", "cliente"):
             return Response({"detail": "propiedad inválida"}, status=400)
 
         marca_id_val = _parse_int_or_none(marca_id_raw)
@@ -608,20 +656,17 @@ class DevicesListView(APIView):
             mg_code_sql = f"({sql_is_mg_code('d.numero_interno')} OR {sql_is_mg_code('d.numero_serie')})"
             mg_estado_sql = "COALESCE(d.mg_estado, 'activo')" if has_mg_schema else "'activo'"
             if mg_owner_id:
-                active_mg_sql = f"(d.customer_id = %s OR ({mg_code_sql} AND {mg_estado_sql} <> 'inactivo_venta'))"
+                active_mg_sql = f"((d.customer_id = %s OR {mg_code_sql}) AND {mg_estado_sql} <> 'inactivo_venta')"
                 active_mg_params = [mg_owner_id]
             else:
                 active_mg_sql = f"({mg_code_sql} AND {mg_estado_sql} <> 'inactivo_venta')"
                 active_mg_params = []
-            historical_mg_sql = f"({mg_code_sql} AND {mg_estado_sql} = 'inactivo_venta')" if has_mg_schema else "(1=0)"
 
             if propiedad_raw == "mg":
                 wh.append(active_mg_sql)
                 params.extend(active_mg_params)
-            elif propiedad_raw == "mg_historico":
-                wh.append(historical_mg_sql)
             elif propiedad_raw == "cliente":
-                wh.append(f"(NOT {active_mg_sql} AND NOT {historical_mg_sql})")
+                wh.append(f"(NOT {active_mg_sql})")
                 params.extend(active_mg_params)
 
             if tipo_equipo_raw:
@@ -691,8 +736,7 @@ class DevicesListView(APIView):
             mg_code_sql = f"({sql_is_mg_code('d.numero_interno')} OR {sql_is_mg_code('d.numero_serie')})"
             property_sort_sql = f"""
                 CASE
-                  WHEN ({mg_owner_sql}) OR (({mg_code_sql}) AND {mg_status_sql} <> 'inactivo_venta') THEN 0
-                  WHEN ({mg_code_sql}) THEN 2
+                  WHEN {mg_status_sql} <> 'inactivo_venta' AND (({mg_owner_sql}) OR ({mg_code_sql})) THEN 0
                   ELSE 1
                 END
             """
@@ -1276,7 +1320,8 @@ class DevicesMergeView(APIView):
     """
     Unificar dos devices en uno solo, moviendo sus ingresos al destino.
     - Se mantiene el device destino (target_id) y se elimina el source_id.
-    - Se puede fijar un nuevo numero_serie para el destino.
+    - Si se envía numero_serie, se aplica; vacío lo borra si queda un MG final.
+    - Si se omite numero_serie, se conserva la serie del destino.
     - El numero_interno se mantiene del destino por defecto.
     - Si se envía numero_interno, se aplica (debe coincidir con MG del target o source).
     - Si no se envía numero_interno y ambos MG existen y difieren, devuelve error.
@@ -1297,21 +1342,27 @@ class DevicesMergeView(APIView):
         if target_id == source_id:
             return Response({"detail": "target_id y source_id deben ser distintos"}, status=400)
 
-        new_ns = (data.get("numero_serie") or "").strip()
+        has_ns_override = "numero_serie" in data
+        new_ns = (data.get("numero_serie") or "").strip() if has_ns_override else None
         copy_mg_if_missing = bool(data.get("copy_mg_if_missing"))
         has_mg_override = "numero_interno" in data
         desired_mg_raw = (data.get("numero_interno") or "").strip() if has_mg_override else None
 
-        target = q(
-            "SELECT id, numero_serie, numero_interno, COALESCE(tipo_equipo,'') AS tipo_equipo FROM devices WHERE id=%s",
-            [target_id],
-            one=True,
-        )
-        source = q(
-            "SELECT id, numero_serie, numero_interno, COALESCE(tipo_equipo,'') AS tipo_equipo FROM devices WHERE id=%s",
-            [source_id],
-            one=True,
-        )
+        devices = q(
+            """
+            SELECT d.id, d.numero_serie, d.numero_interno,
+                   COALESCE(NULLIF(TRIM(d.tipo_equipo),''), NULLIF(TRIM(m.tipo_equipo),''), '') AS tipo_equipo
+              FROM devices d
+              LEFT JOIN models m ON m.id=d.model_id
+             WHERE d.id IN (%s, %s)
+             ORDER BY d.id
+             FOR UPDATE OF d
+            """,
+            [target_id, source_id],
+        ) or []
+        devices_by_id = {int(row["id"]): row for row in devices}
+        target = devices_by_id.get(target_id)
+        source = devices_by_id.get(source_id)
         if not target or not source:
             return Response({"detail": "Device destino o fuente inexistente"}, status=404)
 
@@ -1320,7 +1371,7 @@ class DevicesMergeView(APIView):
         # Dos equipos de tipos distintos no son el mismo equipo cargado dos veces, aunque
         # compartan el número de serie: es justamente el caso del CPAP y su calentador
         # humidificador. Unificarlos borraría uno de los dos y su historial.
-        if tipo_target and tipo_source and tipo_target.lower() != tipo_source.lower():
+        if tipo_target and tipo_source and tipo_equipo_key(tipo_target) != tipo_equipo_key(tipo_source):
             return Response(
                 {
                     "detail": (
@@ -1378,24 +1429,31 @@ class DevicesMergeView(APIView):
         elif not mg_target and mg_source and copy_mg_if_missing:
             mg_to_apply = mg_source
 
-        if not new_ns and not mg_to_apply:
+        final_ns = new_ns if has_ns_override else (target.get("numero_serie") or "").strip()
+        if not final_ns and not mg_to_apply:
             return Response({"detail": "Se requiere N/S o número interno para unificar."}, status=400)
 
-        if new_ns:
-            ns_key = new_ns.replace(" ", "").replace("-", "").upper()
+        if final_ns:
+            ns_key = final_ns.replace(" ", "").replace("-", "").upper()
             # El equipo unificado queda con el tipo del destino: el choque es contra los
             # equipos que tengan ese mismo par serie + tipo, no contra cualquiera que
             # comparta la serie.
-            ns_conflict = q(
+            ns_candidates = q(
                 """
-                SELECT id FROM devices
-                 WHERE REPLACE(REPLACE(UPPER(numero_serie),' ',''),'-','') = %s
-                   AND LOWER(TRIM(COALESCE(tipo_equipo,''))) = %s
-                   AND id NOT IN (%s, %s)
-                 LIMIT 1
+                SELECT d.id,
+                       COALESCE(NULLIF(TRIM(d.tipo_equipo),''), NULLIF(TRIM(m.tipo_equipo),''), '') AS tipo_equipo
+                  FROM devices d
+                  LEFT JOIN models m ON m.id=d.model_id
+                 WHERE REPLACE(REPLACE(UPPER(d.numero_serie),' ',''),'-','') = %s
+                   AND d.id NOT IN (%s, %s)
+                 ORDER BY d.id
                 """,
-                [ns_key, (tipo_target or tipo_source).strip().lower(), target_id, source_id],
-                one=True,
+                [ns_key, target_id, source_id],
+            )
+            tipo_final_key = tipo_equipo_key(tipo_target or tipo_source)
+            ns_conflict = next(
+                (row for row in (ns_candidates or []) if tipo_equipo_key(row.get("tipo_equipo")) == tipo_final_key),
+                None,
             )
             if ns_conflict:
                 return Response(
@@ -1433,10 +1491,88 @@ class DevicesMergeView(APIView):
                     status=400,
                 )
 
-        # 1) Limpiar N/S del source para evitar choque de índice al setear en target
-        if new_ns:
-            exec_void("UPDATE devices SET numero_serie = NULL WHERE id=%s", [source_id])
-            exec_void("UPDATE devices SET numero_serie = NULLIF(%s,'') WHERE id=%s", [new_ns, target_id])
+        # No permitir que el DELETE borre planes o desconecte documentos/historial.
+        # La existencia de columnas se consulta antes de la primera escritura.
+        optional_references = [
+            ("ingresos", "device_cambio_id"),
+            ("bejerman_sync_jobs", "device_id"),
+            ("device_mg_events", "device_id"),
+            ("delivery_orders", "device_id"),
+            ("delivery_order_items", "device_id"),
+            ("delivery_order_item_partidas", "device_id"),
+            ("preventivo_planes", "device_id"),
+            ("preventivo_revision_items", "device_id"),
+        ]
+        existing_references = [
+            (table, column)
+            for table, column in optional_references
+            if _has_table_column(table, column, strict=True)
+        ]
+        if ("preventivo_planes", "device_id") in existing_references:
+            plans = q(
+                """
+                SELECT id, device_id, activa
+                  FROM preventivo_planes
+                 WHERE device_id IN (%s, %s)
+                 ORDER BY id
+                 FOR UPDATE
+                """,
+                [target_id, source_id],
+            ) or []
+            target_plans = [
+                row["id"] for row in plans if row.get("activa") and int(row["device_id"]) == target_id
+            ]
+            source_plans = [
+                row["id"] for row in plans if row.get("activa") and int(row["device_id"]) == source_id
+            ]
+            if target_plans and source_plans:
+                return Response(
+                    {
+                        "detail": (
+                            "Ambos equipos tienen un plan de mantenimiento preventivo activo. "
+                            "Elegí qué plan debe seguir activo antes de unificarlos; se conservarán sus revisiones."
+                        ),
+                        "conflict_type": "PREVENTIVO_PLAN_CONFLICT",
+                        "target_plan_ids": target_plans,
+                        "source_plan_ids": source_plans,
+                    },
+                    status=400,
+                )
+        if ("bejerman_sync_jobs", "device_id") in existing_references:
+            job_conflict = q(
+                """
+                SELECT t.id AS target_job_id, s.id AS source_job_id, s.sync_type
+                  FROM bejerman_sync_jobs s
+                  JOIN bejerman_sync_jobs t ON t.sync_type=s.sync_type
+                 WHERE s.device_id=%s AND t.device_id=%s
+                   AND s.ingreso_id IS NULL AND t.ingreso_id IS NULL
+                 ORDER BY s.id, t.id
+                 LIMIT 1
+                """,
+                [source_id, target_id],
+                one=True,
+            )
+            if job_conflict:
+                return Response(
+                    {
+                        "detail": (
+                            "Ambos equipos tienen una sincronización de Bejerman del mismo tipo "
+                            "sin orden de servicio. Revisá esas sincronizaciones antes de unificarlos."
+                        ),
+                        "conflict_type": "BEJERMAN_JOB_CONFLICT",
+                        **job_conflict,
+                    },
+                    status=400,
+                )
+
+        # 1) Liberar la serie de la fuente antes de aplicar la identidad final al destino.
+        # También evita choques al heredar su tipo sin cambiar la serie del destino.
+        exec_void("UPDATE devices SET numero_serie = NULL WHERE id=%s", [source_id])
+        if has_ns_override:
+            exec_void("UPDATE devices SET numero_serie = NULLIF(%s,'') WHERE id=%s", [final_ns, target_id])
+        if not tipo_target and tipo_source:
+            # Si sólo la fuente tenía tipo, conservarlo al eliminar esa ficha.
+            exec_void("UPDATE devices SET tipo_equipo = %s WHERE id=%s", [tipo_source, target_id])
         # 3) Aplicar MG al target si corresponde (liberar source si necesitamos moverlo)
         if mg_to_apply != mg_target:
             if mg_to_apply:
@@ -1444,6 +1580,7 @@ class DevicesMergeView(APIView):
                     exec_void("UPDATE devices SET numero_interno = NULL WHERE id=%s", [source_id])
                     exec_void("UPDATE devices SET numero_interno = %s WHERE id=%s", [mg_to_apply, target_id])
                 except Exception as e:
+                    transaction.set_rollback(True)
                     return Response(
                         {
                             "detail": "No se pudo asignar el número interno al destino (posible duplicado).",
@@ -1457,10 +1594,11 @@ class DevicesMergeView(APIView):
                 exec_void("UPDATE devices SET numero_interno = NULL WHERE id=%s", [target_id])
         # 4) Mover referencias operativas al target antes de borrar el source
         exec_void("UPDATE ingresos SET device_id=%s WHERE device_id=%s", [target_id, source_id])
-        if _has_table_column("bejerman_sync_jobs", "device_id"):
-            exec_void("UPDATE bejerman_sync_jobs SET device_id=%s WHERE device_id=%s", [target_id, source_id])
-        if _has_table_column("device_mg_events", "device_id"):
-            exec_void("UPDATE device_mg_events SET device_id=%s WHERE device_id=%s", [target_id, source_id])
+        for table, column in existing_references:
+            exec_void(
+                f"UPDATE {table} SET {column}=%s WHERE {column}=%s",
+                [target_id, source_id],
+            )
         # 5) Eliminar el source
         exec_void("DELETE FROM devices WHERE id=%s", [source_id])
 
@@ -1468,7 +1606,7 @@ class DevicesMergeView(APIView):
             "ok": True,
             "target_id": target_id,
             "source_id": source_id,
-            "applied_numero_serie": new_ns,
+            "applied_numero_serie": final_ns,
             "applied_numero_interno": mg_to_apply,
         })
 

@@ -116,7 +116,8 @@ export function parseColumnFilters(raw) {
     if (separator <= 0) continue;
     try {
       const field = decodeURIComponent(part.slice(0, separator));
-      const value = decodeURIComponent(part.slice(separator + 1));
+      const decoded = decodeURIComponent(part.slice(separator + 1));
+      const value = field === "propiedad" && decoded === "Cliente (MG histórico)" ? "Cliente" : decoded;
       if (field && value) filters[field] = value;
     } catch (_) {
       // Un parámetro roto en la URL no debería tirar abajo la página.

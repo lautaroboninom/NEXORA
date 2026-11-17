@@ -257,6 +257,52 @@ def _is_remito_pdf_line_limit_failure(row: dict[str, Any]) -> bool:
     return _clean(row.get("last_error_code")) == REMITO_PDF_LINE_LIMIT_ERROR_CODE
 
 
+def _bejerman_remito_line_count(row: dict[str, Any]) -> int | None:
+    """Renglones que Bejerman tiene cargados para este remito, o None si no se pudo saber.
+
+    Sirve para los remitos de los que NEXORA no guardó la emisión (los cargados a mano en
+    el ERP, los anteriores al PDF propio): sin el comprobante no hay forma de contar los
+    renglones de este lado, y pedirle a Bejerman el PDF de uno que no entra en su diseño
+    traba la emisión de todos los remitos (RIS 00004-00005504, 21/10/2026).
+    """
+
+    tipo = _clean(row.get("tipo")).upper()
+    letra = _clean(row.get("letra")).upper() or "R"
+    punto = _digits(row.get("pto_venta"), 5)
+    numero = _digits(row.get("numero"), 8)
+    if not tipo or not punto or not numero:
+        return None
+    try:
+        from .bejerman_delivery import _remote_bejerman_sql_csv, _sql_literal
+
+        outcome: dict[str, Any] = {}
+        rows = _remote_bejerman_sql_csv(
+            f"""
+SET NOCOUNT ON;
+SELECT TOP 1 CAST(COUNT(d.sdvscv_ID) AS varchar(10)) AS renglones
+  FROM dbo.SegTiposV t
+  LEFT JOIN dbo.SegDetV d ON d.sdvscv_ID = t.spvscv_ID
+ WHERE LTRIM(RTRIM(t.spvtco_Cod)) = {_sql_literal(tipo)}
+   AND LTRIM(RTRIM(t.spv_Letra)) = {_sql_literal(letra)}
+   AND LTRIM(RTRIM(t.spv_CodPvt)) = {_sql_literal(punto)}
+   AND LTRIM(RTRIM(t.spv_Nro)) = {_sql_literal(numero)}
+ GROUP BY t.spvscv_ID
+ ORDER BY t.spvscv_ID DESC;
+""".strip(),
+            company_key=row.get("company_key"),
+            outcome=outcome,
+        )
+    except Exception:
+        logger.warning("bejerman_remito_line_count_failed", extra={"document_key": row.get("document_key")}, exc_info=True)
+        return None
+    if outcome.get("status") != "success" or not rows:
+        return None
+    try:
+        return int(_clean(rows[0].get("renglones")) or 0)
+    except (TypeError, ValueError):
+        return None
+
+
 def _render_remito_pdf_bytes(
     comprobante: dict[str, Any],
     company_key: Any,
@@ -1684,6 +1730,23 @@ def _process_queued(row: dict[str, Any]) -> bool:
                 return True
             current = _load_request(document_key) or current
             if _is_remito_pdf_line_limit_failure(current):
+                return True
+            # Sin la emisión guardada, el único que sabe cuántos renglones tiene es
+            # Bejerman. Un remito que no entra en el formulario no se le pide: su
+            # generador lo intenta igual, se cuelga con el reporte abierto y retiene un
+            # lock que traba la emisión de todos los remitos (21/10/2026).
+            line_count = _bejerman_remito_line_count(current)
+            if line_count is not None and line_count > REMITO_PDF_MAX_PHYSICAL_ROWS:
+                _mark_failed(
+                    document_key,
+                    REMITO_PDF_LINE_LIMIT_ERROR_CODE,
+                    f"{_remito_pdf_line_limit_detail(line_count)} Tampoco se le pidió a Bejerman: su "
+                    "diseño no admite tantos renglones y ese pedido traba la emisión de remitos.",
+                )
+                logger.error(
+                    "bejerman_remito_pdf_line_limit_sdk_skipped",
+                    extra={"document_key": document_key, "line_span": line_count},
+                )
                 return True
 
         connect_timeout = _positive_int_setting("BEJERMAN_PDF_GENERATION_CONNECT_TIMEOUT", 10)

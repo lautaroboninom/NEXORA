@@ -20,6 +20,8 @@ DAILY_ALERT_COMMANDS = (
     "send_presupuesto_alerts",
     "send_preventivo_alerts",
     "send_work_alerts",
+    # Órdenes con remito emitido que Recepción no marcó «Entregar».
+    "send_delivery_pending_alerts",
 )
 
 
@@ -28,7 +30,7 @@ def parse_daily_time(value: str):
 
 
 class Command(BaseCommand):
-    help = "Ejecuta diariamente las alertas de presupuestos, preventivos y resumen operativo"
+    help = "Ejecuta diariamente las alertas de presupuestos, preventivos, resumen operativo y entregas sin confirmar"
 
     def add_arguments(self, parser):
         parser.add_argument(

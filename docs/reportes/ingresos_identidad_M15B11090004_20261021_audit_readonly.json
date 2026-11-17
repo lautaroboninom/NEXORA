@@ -1,0 +1,384 @@
+[
+  {
+    "kind": "audit_runtime",
+    "queried_at": "2026-10-21T09:15:03.073614-03:00",
+    "read_only": "on"
+  },
+  {
+    "kind": "audit_schema",
+    "columns": [
+      {
+        "name": "id",
+        "type": "bigint"
+      },
+      {
+        "name": "ts",
+        "type": "timestamp with time zone"
+      },
+      {
+        "name": "user_id",
+        "type": "integer"
+      },
+      {
+        "name": "role",
+        "type": "text"
+      },
+      {
+        "name": "method",
+        "type": "text"
+      },
+      {
+        "name": "path",
+        "type": "text"
+      },
+      {
+        "name": "ip",
+        "type": "text"
+      },
+      {
+        "name": "user_agent",
+        "type": "text"
+      },
+      {
+        "name": "status_code",
+        "type": "integer"
+      },
+      {
+        "name": "body",
+        "type": "jsonb"
+      }
+    ]
+  },
+  {
+    "kind": "audit_range",
+    "first": "2025-10-03T08:35:16.612793-03:00",
+    "last": "2026-10-21T09:13:32.709247-03:00"
+  },
+  {
+    "kind": "audit",
+    "rows": [
+      {
+        "id": 28311,
+        "ts": "2026-04-10T09:04:24.311227-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "PATCH",
+        "path": "/api/ingresos/29174/",
+        "status_code": 200,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": null,
+        "source_id": null,
+        "numero_serie": "M15B11090004",
+        "numero_interno": null,
+        "tipo_equipo": null
+      },
+      {
+        "id": 90921,
+        "ts": "2026-10-13T13:32:24.460507-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/ingresos/ris/preflight/",
+        "status_code": 200,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": null,
+        "source_id": null,
+        "numero_serie": null,
+        "numero_interno": null,
+        "tipo_equipo": null,
+        "equipos": [
+          {
+            "garantia": false,
+            "marca_id": 114,
+            "modelo_id": 188,
+            "tipo_equipo": "Monitor multiparamétrico",
+            "numero_serie": "M15B11090004",
+            "numero_interno": "",
+            "otro_equipo_mismo_ns": true
+          }
+        ]
+      },
+      {
+        "id": 90959,
+        "ts": "2026-10-13T13:42:39.187943-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/ingresos/ris/preflight/",
+        "status_code": 200,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": null,
+        "source_id": null,
+        "numero_serie": null,
+        "numero_interno": null,
+        "tipo_equipo": null,
+        "equipos": [
+          {
+            "garantia": false,
+            "marca_id": 114,
+            "modelo_id": 188,
+            "tipo_equipo": "Monitor multiparamétrico",
+            "numero_serie": "M15B11090004",
+            "numero_interno": "",
+            "otro_equipo_mismo_ns": true
+          }
+        ]
+      },
+      {
+        "id": 90960,
+        "ts": "2026-10-13T13:42:45.8546-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/ingresos/ris/preflight/",
+        "status_code": 200,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": null,
+        "source_id": null,
+        "numero_serie": null,
+        "numero_interno": null,
+        "tipo_equipo": null,
+        "equipos": [
+          {
+            "garantia": false,
+            "marca_id": 114,
+            "modelo_id": 188,
+            "tipo_equipo": "Monitor multiparamétrico",
+            "numero_serie": "M15B11090004",
+            "numero_interno": "",
+            "otro_equipo_mismo_ns": true
+          }
+        ]
+      },
+      {
+        "id": 90961,
+        "ts": "2026-10-13T13:43:20.520389-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/ingresos/nuevo/lote/",
+        "status_code": 201,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": null,
+        "source_id": null,
+        "numero_serie": null,
+        "numero_interno": null,
+        "tipo_equipo": null,
+        "equipos": [
+          {
+            "garantia": false,
+            "marca_id": 114,
+            "modelo_id": 188,
+            "tipo_equipo": "Monitor multiparamétrico",
+            "numero_serie": "M15B11090004",
+            "numero_interno": "",
+            "otro_equipo_mismo_ns": true
+          }
+        ]
+      },
+      {
+        "id": 91601,
+        "ts": "2026-10-14T13:13:20.601457-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/ingresos/ris/preflight/",
+        "status_code": 200,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": null,
+        "source_id": null,
+        "numero_serie": null,
+        "numero_interno": null,
+        "tipo_equipo": null,
+        "equipos": [
+          {
+            "garantia": false,
+            "marca_id": 114,
+            "modelo_id": 188,
+            "tipo_equipo": "Monitor multiparamétrico",
+            "numero_serie": "M15B11090004",
+            "numero_interno": "",
+            "otro_equipo_mismo_ns": true
+          }
+        ]
+      },
+      {
+        "id": 91602,
+        "ts": "2026-10-14T13:13:37.449125-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/ingresos/ris/preflight/",
+        "status_code": 200,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": null,
+        "source_id": null,
+        "numero_serie": null,
+        "numero_interno": null,
+        "tipo_equipo": null,
+        "equipos": [
+          {
+            "garantia": false,
+            "marca_id": 114,
+            "modelo_id": 188,
+            "tipo_equipo": "Monitor multiparamétrico",
+            "numero_serie": "M15B11090004",
+            "numero_interno": "",
+            "otro_equipo_mismo_ns": true
+          }
+        ]
+      },
+      {
+        "id": 94030,
+        "ts": "2026-10-20T15:41:36.121315-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "PATCH",
+        "path": "/api/ingresos/29872/",
+        "status_code": 400,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": null,
+        "source_id": null,
+        "numero_serie": null,
+        "numero_interno": "MG 3358",
+        "tipo_equipo": null
+      },
+      {
+        "id": 94037,
+        "ts": "2026-10-20T15:42:52.556793-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/devices/merge/",
+        "status_code": 400,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": 29368,
+        "source_id": 17095,
+        "numero_serie": "M15B11090004",
+        "numero_interno": "MG 3358",
+        "tipo_equipo": null
+      },
+      {
+        "id": 94038,
+        "ts": "2026-10-20T15:43:06.581934-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/devices/merge/",
+        "status_code": 400,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": 17095,
+        "source_id": 29368,
+        "numero_serie": "M15B11090004",
+        "numero_interno": "MG 3358",
+        "tipo_equipo": null
+      },
+      {
+        "id": 94044,
+        "ts": "2026-10-20T15:45:03.856937-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "PATCH",
+        "path": "/api/devices/17095/identificadores/",
+        "status_code": 400,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": null,
+        "source_id": null,
+        "numero_serie": "M15B11090004",
+        "numero_interno": "MG 3358",
+        "tipo_equipo": "Monitor multiparamétrico"
+      },
+      {
+        "id": 94049,
+        "ts": "2026-10-20T15:46:24.243301-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/devices/merge/",
+        "status_code": 400,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": 29368,
+        "source_id": 17095,
+        "numero_serie": "M15B11090004",
+        "numero_interno": "MG 3358",
+        "tipo_equipo": null
+      },
+      {
+        "id": 94071,
+        "ts": "2026-10-20T16:11:21.420551-03:00",
+        "user_id": null,
+        "usuario": null,
+        "role": null,
+        "method": "POST",
+        "path": "/api/devices/merge/",
+        "status_code": 200,
+        "body_type": "object",
+        "equipo": null,
+        "target_id": 29368,
+        "source_id": 17095,
+        "numero_serie": "M15B11090004",
+        "numero_interno": "MG 3358",
+        "tipo_equipo": null
+      }
+    ]
+  },
+  {
+    "kind": "ingreso_events",
+    "rows": [
+      {
+        "id": 76898,
+        "ingreso_id": 17095,
+        "ticket_id": 17095,
+        "usuario_id": null,
+        "usuario": null,
+        "ts": "2025-09-15T14:11:13-03:00",
+        "de_estado": null,
+        "a_estado": "entregado"
+      },
+      {
+        "id": 99878,
+        "ingreso_id": 29872,
+        "ticket_id": 29872,
+        "usuario_id": 10,
+        "usuario": "Lucas Humerez",
+        "ts": "2026-10-20T15:31:47.613595-03:00",
+        "de_estado": "ingresado",
+        "a_estado": "diagnosticado"
+      },
+      {
+        "id": 99879,
+        "ingreso_id": 29872,
+        "ticket_id": 29872,
+        "usuario_id": 10,
+        "usuario": "Lucas Humerez",
+        "ts": "2026-10-20T15:32:43.21106-03:00",
+        "de_estado": "diagnosticado",
+        "a_estado": "reparado"
+      }
+    ]
+  }
+]

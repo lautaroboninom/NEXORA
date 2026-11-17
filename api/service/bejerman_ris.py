@@ -15,9 +15,17 @@ from django.db import connection, transaction
 from django.utils import timezone
 
 from . import bejerman_catalog_cache
+from .device_identity import DeviceIdentityConflict, equipment_type_key, resolve_ingreso_device
 from .bejerman_article_rename import article_renamed_away_from_model
 from .bejerman_companies import require_company
-from .ingreso_duplicados import INGRESO_ESTADOS_NO_BLOQUEAN_ALTA
+from .ingreso_duplicados import (
+    BLOQUEO_EN_TALLER,
+    DIAS_OS_ABIERTA_EN_TALLER,
+    INGRESO_ESTADOS_NO_BLOQUEAN_ALTA,
+    bloqueo_por_os_abierta,
+    reingreso_confirmado,
+    ultimo_movimiento_os,
+)
 from .bejerman_particular_customers import ensure_particular_customer_enabled
 from .bejerman_documents import (
     REMITO_COMPROBANTE_TYPES,
@@ -68,12 +76,13 @@ from .bejerman_pdf_requests import (
     BejermanPdfNotPublishedError,
     BejermanPdfWorkerStalledError,
     REMITO_PDF_LINE_LIMIT_ERROR_CODE,
+    _render_remito_pdf_bytes,
     fetch_or_enqueue_comprobante_pdf,
     pdf_error_metadata,
     store_rendered_remito_pdf,
 )
 from .bejerman_partida_observacion import observacion_partida
-from .mg_codes import MG_CODE_RE
+from .mg_codes import MG_CODE_RE, is_mg_code, sql_is_mg_code, sql_mg_key
 from .bejerman_remito_pdf_data import comprobante_from_emission
 from .bejerman_sync import (
     BejermanBlockedError,
@@ -570,76 +579,23 @@ def _identifier_candidates(value: Any, *, assume_mg_internal: bool = False) -> l
 def _device_from_payload_equipment(equipment: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(equipment, dict) or not _table_exists("devices"):
         return None
-    serial_candidates = _identifier_candidates(equipment.get("numero_serie") or equipment.get("serial"))
-    internal_candidates = _identifier_candidates(
-        equipment.get("numero_interno") or equipment.get("internalNumber"),
-        assume_mg_internal=True,
+    row = resolve_ingreso_device(
+        equipment,
+        query=q,
+        tipo_equipo=equipment.get("tipo_equipo") or "",
+        allow_control=bool(
+            (equipment.get("n_de_control") or equipment.get("numero_control"))
+            and _has_table_column("devices", "n_de_control")
+        ),
     )
-    control_candidates = _identifier_candidates(equipment.get("n_de_control") or equipment.get("numero_control"))
-    conditions: list[str] = []
-    params: list[Any] = []
-    if serial_candidates:
-        conditions.append(
-            "UPPER(REPLACE(TRIM(COALESCE(d.numero_serie, '')), ' ', '')) IN ("
-            + ", ".join(["%s"] * len(serial_candidates))
-            + ")"
-        )
-        params.extend(serial_candidates)
-    if internal_candidates:
-        conditions.append(
-            "UPPER(REPLACE(TRIM(COALESCE(d.numero_interno, '')), ' ', '')) IN ("
-            + ", ".join(["%s"] * len(internal_candidates))
-            + ")"
-        )
-        params.extend(internal_candidates)
-    if control_candidates and _has_table_column("devices", "n_de_control"):
-        conditions.append(
-            "UPPER(REPLACE(TRIM(COALESCE(d.n_de_control, '')), ' ', '')) IN ("
-            + ", ".join(["%s"] * len(control_candidates))
-            + ")"
-        )
-        params.extend(control_candidates)
-    if not conditions:
+    if not row:
         return None
-    n_de_control_sql = (
-        "COALESCE(d.n_de_control, '') AS n_de_control,"
-        if _has_table_column("devices", "n_de_control")
-        else "'' AS n_de_control,"
-    )
-    mg_estado_sql = (
-        "COALESCE(d.mg_estado, 'activo') AS mg_estado,"
-        if _has_table_column("devices", "mg_estado")
-        else "'activo' AS mg_estado,"
-    )
-    alquilado_sql = (
-        "COALESCE(d.alquilado, false) AS alquilado,"
-        if _has_table_column("devices", "alquilado")
-        else "false AS alquilado,"
-    )
-    alquiler_a_sql = (
-        "COALESCE(d.alquiler_a, '') AS alquiler_a,"
-        if _has_table_column("devices", "alquiler_a")
-        else "'' AS alquiler_a,"
-    )
-    return q(
-        f"""
-        SELECT d.id AS device_id,
-               d.customer_id AS device_customer_id,
-               COALESCE(d.numero_serie, '') AS numero_serie,
-               COALESCE(d.numero_interno, '') AS numero_interno,
-               {n_de_control_sql}
-               {mg_estado_sql}
-               {alquilado_sql}
-               {alquiler_a_sql}
-               COALESCE(d.variante, '') AS device_variante
-          FROM devices d
-         WHERE {" OR ".join(f"({condition})" for condition in conditions)}
-         ORDER BY d.id DESC
-         LIMIT 1
-        """,
-        params,
-        one=True,
-    )
+    return {
+        **row,
+        "device_id": row["id"],
+        "device_customer_id": row.get("customer_id"),
+        "device_variante": row.get("variante") or "",
+    }
 
 
 def _context_mg_flags(context: dict[str, Any]) -> dict[str, Any]:
@@ -2662,7 +2618,22 @@ def _context_from_payload(payload: dict[str, Any], *, item_index: int | None = N
         return None, issues
     assert customer is not None and model is not None
     propietario_payload = payload.get("propietario") if isinstance(payload.get("propietario"), dict) else {}
-    device = _device_from_payload_equipment(equipment) or {}
+    try:
+        device = _device_from_payload_equipment({
+            **equipment,
+            "tipo_equipo": model.get("tipo_equipo") or equipment.get("tipo_equipo") or "",
+        }) or {}
+    except DeviceIdentityConflict as exc:
+        conflict = exc.payload
+        return None, [_issue(
+            conflict.get("conflict_type") or "DEVICE_IDENTITY_CONFLICT",
+            conflict.get("detail") or str(exc),
+            scope="equipo",
+            field="equipo.device_id",
+            item_index=item_index,
+            candidates=conflict.get("candidates") or [],
+            fix={"type": "device_identity_conflict", **conflict},
+        )]
     input_serial = _clean(equipment.get("numero_serie"))
     input_internal = _clean(equipment.get("numero_interno"))
     normalized_input_internal = _normalize_mg_code(input_internal)
@@ -2697,10 +2668,12 @@ def _context_from_payload(payload: dict[str, Any], *, item_index: int | None = N
         "marca": model.get("marca") or "",
         "model_id": model.get("model_id"),
         "modelo": model.get("modelo") or "",
-        "tipo_equipo": model.get("tipo_equipo") or "",
+        "tipo_equipo": device.get("tipo_equipo_efectivo") or model.get("tipo_equipo") or equipment.get("tipo_equipo") or "",
         "device_variante": _clean(device.get("device_variante")),
         "modelo_variante": model.get("modelo_variante") or "",
         "recibido_por_nombre": "",
+        # El operador confirmó que el equipo salió y volvió aunque tenga esta OS abierta.
+        "reingreso_os_abierta_confirmada": equipment.get("reingreso_os_abierta_confirmada"),
     }
     return context, []
 
@@ -3423,6 +3396,10 @@ def preflight_ris_for_request_payload(data: dict[str, Any], user_id: int | None 
     # equipo es de una entrada anterior. En una reemisión el ingreso ya está creado y se
     # encontraría a sí mismo.
     _validate_no_open_ingreso(contexts, result.setdefault("issues", []))
+    if result.get("can_emit") and _has_errors(result["issues"]):
+        # El equipo es el de una OS abierta y no está confirmado como reingreso: no se emite.
+        result["can_emit"] = False
+        result["detail"] = "La validación previa del comprobante de ingreso encontró problemas."
     result["document_mode"] = document_mode
     if document_mode == RIS_DOCUMENT_MODE_REGISTER:
         raw_manual_remito_number = (
@@ -3499,83 +3476,167 @@ def preflight_ris_for_request_payload(data: dict[str, Any], user_id: int | None 
     return result
 
 
-def _open_ingreso_for_equipment(numero_serie: str, tipo_equipo: str) -> dict[str, Any] | None:
+def _open_ingreso_for_equipment(
+    numero_serie: str, tipo_equipo: str, numero_interno: str = ""
+) -> dict[str, Any] | None:
     """La orden de servicio todavía abierta de este equipo, si la hay.
 
     Identidad por número de serie **más** tipo de equipo: un CPAP y el humidificador que lo
-    acompaña comparten la serie, y sin el tipo uno se lee como duplicado del otro.
+    acompaña comparten la serie, y sin el tipo uno se lee como duplicado del otro. Sin serie,
+    por número interno (MG) más tipo, que es como lo busca el alta (`NuevoIngresoView`): si
+    no, el alta pediría confirmar un reingreso que la validación del remito nunca mostró.
     """
 
     serial = _clean(numero_serie)
-    if not serial:
+    interno = _clean(numero_interno)
+    if serial:
+        where_equipo = "REPLACE(REPLACE(UPPER(d.numero_serie),' ',''),'-','') = %s"
+        clave = serial.replace(" ", "").replace("-", "").upper()
+    elif interno and is_mg_code(interno):
+        where_equipo = f"{sql_is_mg_code('d.numero_interno')} AND {sql_mg_key('d.numero_interno')} = {sql_mg_key('%s')}"
+        clave = interno
+    else:
         return None
-    ns_key = serial.replace(" ", "").replace("-", "").upper()
-    return q(
-        """
+    rows = q(
+        f"""
         SELECT t.id,
                COALESCE(t.fecha_ingreso, t.fecha_creacion) AS fecha_ingreso,
+               t.fecha_creacion,
                COALESCE(t.estado::text, '') AS estado,
-               COALESCE(c.razon_social, '') AS cliente
+               COALESCE(NULLIF(TRIM(d.tipo_equipo),''), m.tipo_equipo, '') AS tipo_equipo,
+               COALESCE(c.razon_social, '') AS cliente,
+               (SELECT MAX(e.ts) FROM ingreso_events e WHERE e.ingreso_id = t.id) AS ultimo_movimiento
           FROM ingresos t
           JOIN devices d ON d.id = t.device_id
           LEFT JOIN models m ON m.id = d.model_id
           LEFT JOIN customers c ON c.id = d.customer_id
-         WHERE REPLACE(REPLACE(UPPER(d.numero_serie),' ',''),'-','') = %s
-           AND LOWER(TRIM(COALESCE(NULLIF(d.tipo_equipo,''), m.tipo_equipo, ''))) = %s
+         WHERE {where_equipo}
            AND t.estado NOT IN ('entregado','alquilado','baja','vendido_pendiente_entrega','vendido_entregado')
          ORDER BY t.id DESC
-         LIMIT 1
         """,
-        [ns_key, _clean(tipo_equipo).lower()],
-        one=True,
-    )
+        [clave],
+    ) or []
+    tipo_key = equipment_type_key(tipo_equipo)
+    return next((row for row in rows if equipment_type_key(row.get("tipo_equipo")) == tipo_key), None)
+
+
+def _fecha_dmy(value: Any) -> str:
+    if isinstance(value, datetime) and timezone.is_aware(value):
+        value = timezone.localtime(value)
+    iso = _date_iso(value)
+    if not iso or len(iso) != 10:
+        return iso or "-"
+    return f"{iso[8:10]}/{iso[5:7]}/{iso[0:4]}"
 
 
 def _validate_no_open_ingreso(contexts: list[dict[str, Any]], issues: list[dict[str, Any]]) -> None:
-    """Avisa (sin bloquear) que un equipo del lote ya tiene una orden abierta.
+    """Un equipo del lote ya tiene una orden abierta.
 
-    Es warning a propósito: el cliente está esperando el remito y frenarlo no arregla nada.
-    Lo que hace falta es que quien atiende **vea qué equipo es** y tenga cómo resolverlo.
+    Hay tres salidas, y sólo la última deja emitir (ver ``ingreso_duplicados``):
+
+    - **Es la misma entrada** (la OS ingresó el mismo día que este remito, o se movió en los
+      últimos días y sigue en el taller): error, sin opción. Es el caso del 19/10/2026, el
+      remito de papel de un CPAP y su calentador cargado otra vez cuatro días después.
+    - **Puede ser un reingreso** (OS vieja y quieta: casi siempre una entrega que no se
+      registró) y nadie lo confirmó: error, con el botón para confirmarlo. Antes era un warning
+      y el remito salía igual; así pasaba la recarga sin que nadie la mirara.
+    - **Confirmado**: warning. El remito se emite, ese renglón sale sin número de OS y el caso
+      queda pendiente de resolución.
+
     La búsqueda de evidencia en Bejerman no se hace acá: es una consulta remota lenta y esto
     corre cada vez que se agrega un equipo a la lista. Va a demanda, por botón.
     """
 
     for index, context in enumerate(contexts):
         serial = _clean(context.get("numero_serie"))
+        interno = _clean(context.get("numero_interno"))
         tipo = _clean(context.get("tipo_equipo"))
-        if not serial or not tipo:
+        if not tipo or not (serial or interno):
             continue
-        open_ingreso = _open_ingreso_for_equipment(serial, tipo)
+        open_ingreso = (
+            _open_ingreso_for_equipment(serial, tipo)
+            if serial
+            else _open_ingreso_for_equipment("", tipo, numero_interno=interno)
+        )
         if not open_ingreso:
             continue
+        identificador = f"N/S {serial}" if serial else interno
+        os_txt = os_label(open_ingreso["id"])
         fecha = _date_iso(open_ingreso.get("fecha_ingreso")) or "-"
+        fecha_txt = _fecha_dmy(open_ingreso.get("fecha_ingreso"))
+        estado = (open_ingreso.get("estado") or "").replace("_", " ")
+        estado_txt = f" ({estado})" if estado else ""
         equipo = " ".join(
             part for part in (tipo, _clean(context.get("marca")), _clean(context.get("modelo"))) if part
         )
+        motivo_bloqueo = bloqueo_por_os_abierta(open_ingreso, context.get("fecha_ingreso"))
+        confirmado = not motivo_bloqueo and reingreso_confirmado(
+            {"reingreso_os_abierta_confirmada": context.get("reingreso_os_abierta_confirmada")},
+            open_ingreso["id"],
+        )
+        if motivo_bloqueo == BLOQUEO_EN_TALLER:
+            ultimo = ultimo_movimiento_os(open_ingreso)
+            code = "INGRESO_DUPLICADO"
+            severity = "error"
+            message = (
+                f"{equipo} ({identificador}) ya está en la OS {os_txt}{estado_txt}, que tuvo "
+                f"movimiento el {_fecha_dmy(ultimo)}: una orden que se movió en los últimos "
+                f"{DIAS_OS_ABIERTA_EN_TALLER} días sigue en el taller, así que el equipo no pudo "
+                f"haber salido y vuelto. Abrí la OS {os_txt} en vez de cargarlo de nuevo. Si salió "
+                "y la entrega no quedó registrada, buscá la salida en Bejerman y cerrá esa orden."
+            )
+        elif motivo_bloqueo:
+            code = "INGRESO_DUPLICADO"
+            severity = "error"
+            message = (
+                f"{equipo} ({identificador}) ya ingresó el {fecha_txt} en la OS {os_txt}{estado_txt}, "
+                f"que sigue abierta, y este remito es del {_fecha_dmy(context.get('fecha_ingreso'))}: "
+                "un equipo no puede volver a entrar sin haber salido. Es la misma entrada cargada "
+                f"dos veces: abrí la OS {os_txt} en vez de cargarlo de nuevo."
+            )
+        elif confirmado:
+            code = "INGRESO_OPEN_CONFLICT"
+            severity = "warning"
+            message = (
+                f"{equipo} ({identificador}) tiene la OS {os_txt}{estado_txt} abierta desde el "
+                f"{fecha_txt}. Confirmaste que el equipo salió y volvió: el remito se emite, ese "
+                "renglón sale sin número de OS y el caso queda pendiente de resolución."
+            )
+        else:
+            code = "INGRESO_OPEN_CONFLICT"
+            severity = "error"
+            message = (
+                f"{equipo} ({identificador}) tiene la OS {os_txt}{estado_txt} abierta desde el "
+                f"{fecha_txt}. Si es el mismo equipo que está en el taller, no lo cargues de "
+                f"nuevo: abrí la OS {os_txt}. Si salió y volvió (suele pasar cuando no se registró "
+                "la entrega), confirmalo para poder emitir."
+            )
         issues.append(
             _issue(
-                "INGRESO_OPEN_CONFLICT",
-                (
-                    f"{equipo} (N/S {serial}) ya tiene la OS {os_label(open_ingreso['id'])} abierta "
-                    f"desde el {fecha}. Suele pasar cuando no se tildó la entrega anterior. "
-                    "El remito se emite igual: ese renglón sale sin número de OS y el caso queda "
-                    "pendiente de resolución."
-                ),
+                code,
+                message,
                 scope="ingreso",
                 field="equipo.numero_serie",
-                severity="warning",
+                severity=severity,
                 item_index=index if len(contexts) > 1 else None,
                 fix={
                     "type": "open_ingreso_conflict",
                     "conflicting_ingreso_id": open_ingreso["id"],
-                    "conflicting_os": os_label(open_ingreso["id"]),
+                    "conflicting_os": os_txt,
                     "conflicting_fecha_ingreso": fecha,
                     "conflicting_estado": open_ingreso.get("estado") or "",
                     "conflicting_cliente": open_ingreso.get("cliente") or "",
                     "numero_serie": serial,
+                    "numero_interno": interno,
                     "tipo_equipo": tipo,
                     "equipo": equipo,
                     "company_key": _clean(context.get("empresa_bejerman")) or "SEPID",
+                    # Qué puede hacer la pantalla con esto: nada más que abrir la OS (bloqueo),
+                    # pedir la confirmación, o mostrarla ya hecha.
+                    "blocking": bool(motivo_bloqueo),
+                    "blocking_reason": motivo_bloqueo or "",
+                    "needs_confirmation": not motivo_bloqueo and not confirmado,
+                    "confirmed": confirmado,
                 },
             )
         )
@@ -3727,8 +3788,21 @@ def _load_ingress_remito_pdf_attachment(ingreso_id: int, user_id: int | None = N
         raise BejermanRisPdfError("Remito de ingreso no inicializado")
     if row.get("status") != "generated" or not _clean(row.get("remito_number")):
         raise BejermanRisPdfPendingError("El remito todavía no fue emitido")
-    pdf_bytes, content_type = _fetch_pdf(row, user_id=user_id)
-    if (row.get("document_mode") or RIS_DOCUMENT_MODE_EMIT) != RIS_DOCUMENT_MODE_REGISTER:
+    is_register = (row.get("document_mode") or RIS_DOCUMENT_MODE_EMIT) == RIS_DOCUMENT_MODE_REGISTER
+    if is_register or _is_associated_existing_remito(row):
+        comprobante = comprobante_from_emission(row.get("response_payload"), row.get("request_payload"))
+        company_key = _clean(row.get("company_key")) or "SEPID"
+        pdf_bytes = (
+            _render_remito_pdf_bytes(comprobante, company_key, allow_remote_pm_lookup=False)
+            if comprobante
+            else None
+        )
+        if pdf_bytes:
+            content_type = "application/pdf"
+        else:
+            pdf_bytes, content_type = _existing_remito_pdf_from_folder(row, user_id=user_id)
+    else:
+        pdf_bytes, content_type = _fetch_pdf(row, user_id=user_id)
         try:
             _update_ris_pdf_ready(ingreso_id)
         except Exception:
@@ -3795,6 +3869,10 @@ def _notify_ingress_remito_pdf_email(
             or _clean(profile.get("type"))
             or "RIS"
         )
+        is_optional_pdf = bool(
+            (row.get("document_mode") or RIS_DOCUMENT_MODE_EMIT) == RIS_DOCUMENT_MODE_REGISTER
+            or _is_associated_existing_remito(row)
+        )
         notify_bejerman_remito_pdf_issued(
             remito_number=remito_number,
             document_type=document_type,
@@ -3803,6 +3881,7 @@ def _notify_ingress_remito_pdf_email(
             source="Ingreso",
             details=_ingress_remito_pdf_email_details(clean_ids, payload, response),
             actor_user_id=user_id,
+            attachment_optional=is_optional_pdf,
             pdf_loader=lambda first_id=clean_ids[0], actor_id=user_id: _load_ingress_remito_pdf_attachment(first_id, actor_id),
         )
     except Exception:
@@ -5008,6 +5087,7 @@ def emit_or_get_ris_batch(ingreso_ids: list[int], user_id: int | None = None) ->
                     )
             raise
         row = _update_ris_generated_many(block_ids, request_payload, response)
+        _notify_ingress_remito_pdf_email(row, block_ids, request_payload, response, user_id)
         emitted_entries.append(
             _ris_batch_result_entry(
                 row,
@@ -5178,6 +5258,13 @@ def resolve_bejerman_ingreso_remito_review(
         ingreso_id,
         {"operatorResolution": resolution, "blockedReason": "", "reviewState": ""},
     )
+    _notify_ingress_remito_pdf_email(
+        adopted,
+        [ingreso_id],
+        _json_dict(adopted.get("request_payload")),
+        _json_dict(adopted.get("response_payload")),
+        actor_user_id,
+    )
     logger.info(
         "bejerman_ris_review_adopted",
         extra={"ingreso_id": ingreso_id, "actor_user_id": actor_user_id, "remito_number": _clean(adopted.get("remito_number"))},
@@ -5336,6 +5423,7 @@ def register_ris_batch(ingreso_ids: list[int], manual_remito_number: Any, user_i
         _update_ris_failure_many(clean_ids, str(exc), pdf_error=False, request_payload=request_payload or payload or None)
         raise
     row = _update_ris_generated_many(clean_ids, request_payload, response)
+    _notify_ingress_remito_pdf_email(row, clean_ids, request_payload, response, user_id)
     return row
 
 

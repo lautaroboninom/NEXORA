@@ -1,0 +1,312 @@
+// Agregar cada actualización al principio, con un ID nuevo. No reutilizar IDs.
+// El mensaje viaja con la versión instalada y se muestra después de iniciar sesión.
+export const RELEASE_NOTES = [
+  {
+    id: "2026.11.16.1",
+    date: "2026-11-16",
+    title: "Órdenes de producción MoviVac",
+    intro: "La orden de producción registra el consumo de componentes y el ingreso del equipo terminado en Bejerman.",
+    sections: [
+      {
+        title: "Al confirmar",
+        items: [
+          "El técnico carga el NS físico de cada A-550 o A-220 y queda como partida del equipo terminado en VAL.",
+          "NEXORA emite la salida de componentes y el ingreso del equipo con causa FAB.",
+          "El costo de ingreso es cero provisional hasta implementar el cálculo real con los componentes.",
+          "Si falta evidencia o hay una diferencia, la orden queda retenida para revisión y no reenvía comprobantes automáticamente.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.14.1",
+    date: "2026-11-14",
+    title: "Revisión de la carga técnica en presupuestos",
+    intro: "La pestaña Presupuesto distingue la carga técnica actual del alcance de la versión seleccionada.",
+    sections: [
+      {
+        title: "Trabajos y presupuesto",
+        items: [
+          "La carga técnica pendiente aparece primero y el alcance del presupuesto seleccionado queda disponible para consulta.",
+          "Los trabajos registrados anteriormente se conservan en una sección desplegable.",
+          "Los nuevos PDF muestran los trabajos correspondientes a la versión del presupuesto.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.12.3",
+    date: "2026-11-12",
+    title: "Presupuestos: cobrar por horas o por trabajos",
+    intro: "Al revisar la carga técnica, quien presupuesta elige cómo se cobra la reparación. Las dos formas se ven lado a lado, cada una con su total, y en las dos se suman los repuestos.",
+    sections: [
+      {
+        title: "En el presupuesto",
+        items: [
+          "«Por horas y repuestos» viene marcada de entrada: la mano de obra sale de las horas de trabajo y la tarifa del equipo.",
+          "«Por trabajos y repuestos» suma el precio de cada trabajo realizado. Las horas quedan registradas, pero no se cobran.",
+          "El precio de cada trabajo se puede corregir en el mismo presupuesto. Si un trabajo no tiene precio, hay que cargarlo antes de emitir.",
+          "Los cambios se guardan solos al elegir una forma de cobro o al salir de un campo.",
+        ],
+      },
+      {
+        title: "En «Trabajos, tarifas y solicitudes de alta»",
+        items: [
+          "«Precios finales por reparación» ahora se llama «Precios de los trabajos». Los importes cargados se conservan, pero ya no incluyen los repuestos: revisá los de Polywatch y compresores.",
+          "Un trabajo sin precio fijo queda con el importe vacío. Ya no se acepta un precio de $ 0.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.12.2",
+    date: "2026-11-12",
+    title: "Descuentos bien cargados en Bejerman",
+    intro: "Los remitos con descuento llegan a Bejerman con el código «D - Descuento %». Al facturar desde el remito, el porcentaje se descuenta en vez de sumarse.",
+    sections: [
+      {
+        title: "Al facturar en Bejerman",
+        items: [
+          "Ya no hace falta elegir a mano el código «D» en cada renglón: la factura lo trae del remito.",
+          "«Corregir precio/plazo» graba el descuento en el remito de Bejerman de la misma forma.",
+          "Si facturás un remito con descuento emitido antes de esta actualización, revisá que cada renglón tenga el código «D».",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.12.1",
+    date: "2026-11-12",
+    title: "Plazo y TC corregidos, a la vista en NEXORA",
+    intro: "Cuando un comercial corrige el plazo o el tipo de cambio de una entrega que ya tiene remito, el cambio se ve en NEXORA, además de llegar el aviso por correo a Cobranzas.",
+    sections: [
+      {
+        title: "En Facturación",
+        items: [
+          "El detalle del remito pendiente muestra el plazo comercial y el TC vigentes, y quién hizo la última corrección comercial y cuándo.",
+          "Al abrir el detalle se cargan los datos actualizados, aunque la pantalla haya quedado abierta desde antes de la corrección.",
+        ],
+      },
+      {
+        title: "Al corregir precio o plazo",
+        items: [
+          "La ventana «Corregir precio/plazo» tiene un campo propio para el TC: cargá ahí el tipo de cambio y dejá en «Plazo comercial» sólo el plazo.",
+          "En las órdenes en dólares, el TC tiene que ser un número mayor que cero.",
+          "La corrección se guarda sólo con el botón «Guardar corrección»: la tecla Enter ya no la envía a mitad de la carga.",
+          "El aviso a Cobranzas informa el TC anterior y el nuevo.",
+        ],
+      },
+      {
+        title: "En Órdenes de entrega",
+        items: [
+          "El detalle de cada orden muestra el plazo comercial, y la columna «Comercial» del listado lo incluye junto al TC.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.05.4",
+    date: "2026-11-05",
+    title: "Presupuestos de equipos vendidos",
+    intro: "Al emitir o descargar el presupuesto de un equipo que fue vendido a un cliente, ya no se imprime el número interno MG y se muestra únicamente el número de serie del fabricante.",
+    sections: [
+      {
+        title: "Identificación del equipo en el presupuesto",
+        items: [
+          "En equipos vendidos, el panel del equipo muestra el encabezado «Número Serie» con el número de serie de fábrica, omitiendo el código interno MG propio.",
+          "El nombre del archivo del presupuesto tampoco agrega el sufijo MG, tratándolo como un equipo perteneciente al cliente.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.05.3",
+    date: "2026-11-05",
+    title: "Vendedor comercial en los remitos",
+    intro: "Al generar o registrar un remito de venta o cambio, ahora podés elegir el comercial responsable antes de enviarlo a Bejerman.",
+    sections: [
+      {
+        title: "Elegí el vendedor antes de emitir",
+        items: [
+          "La opción «Vendedor comercial» aparece tanto al generar un remito en Bejerman como al registrar un remito manual.",
+          "En ventas y cambios, «Administración» ya no se acepta por defecto: el remito y la orden quedan asignados al comercial elegido.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.05.2",
+    date: "2026-11-05",
+    title: "Corrección al guardar datos de equipos",
+    intro: "Al editar los datos de un equipo (como marca, modelo, variante o serie) desde la pantalla de Equipos, el guardado se realiza correctamente sin errores inesperados del servidor.",
+    sections: [
+      {
+        title: "Edición de equipos",
+        items: [
+          "Ahora podés actualizar la variante, el modelo, la marca y los identificadores de cualquier equipo desde la ventana «Editar datos del equipo» y guardar los cambios de forma inmediata.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.05.1",
+    date: "2026-11-05",
+    title: "Nueva carga técnica para los técnicos",
+    intro: "Desde hoy, en la pestaña «Diagnóstico y Reparación», el diagnóstico se completa eligiendo del catálogo los trabajos y los repuestos de cada equipo, en lugar de escribirlos en un texto libre. Con esa carga, jefatura arma el presupuesto.",
+    sections: [
+      {
+        title: "Cargá el diagnóstico",
+        items: [
+          "Escribí el diagnóstico, agregá los trabajos y los repuestos que lleva el equipo, con sus cantidades, e indicá las horas de mano de obra estimadas. Si el equipo no tiene falla, marcá «No se encontró falla».",
+          "No hace falta guardar: lo que cargás se guarda solo, aunque cambies de pestaña o cierres NEXORA.",
+          "La carga la edita el técnico asignado a la OS, además del jefe y el jefe suplente. Los demás técnicos y el resto de los usuarios la ven en modo lectura.",
+        ],
+      },
+      {
+        title: "Enviá a presupuestar",
+        items: [
+          "Cuando la carga esté completa, tocá «Enviar a presupuestar». Recién entonces la OS pasa a diagnosticada y le llega a jefatura en Pendientes de presupuesto.",
+          "Si durante la reparación hace falta algo más, agregalo y volvé a enviar. Aunque la OS ya esté en reparación, vuelve a Pendientes de presupuesto para que jefatura presupueste la ampliación.",
+        ],
+      },
+      {
+        title: "Registrá lo que hiciste",
+        items: [
+          "A medida que avanzás, marcá cada trabajo como «Realizado» y cada repuesto como «Instalado». Eso es lo que figura como trabajos realizados en la orden de salida y en la facturación.",
+        ],
+      },
+      {
+        title: "Si algo no está en el catálogo",
+        items: [
+          "Usá «Solicitar alta de trabajo o repuesto». Jefatura revisa el pedido y, cuando lo aprueba, el artículo se agrega a tu carga. Mientras haya un pedido pendiente, la carga no se puede enviar.",
+          "Si jefatura te habilitó para gestionar Repuestos, también podés dar de alta el repuesto directamente desde la página Repuestos.",
+        ],
+      },
+      {
+        title: "Equipos que ya estaban en curso",
+        items: [
+          "Las OS que ya estaban abiertas se pasaron a la carga técnica a partir de lo que decían sus trabajos realizados. Si al abrir una ves un aviso para revisar, controlá la lista, corregí lo que haga falta y tocá «Ya lo revisé» o enviala a presupuestar.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.04.4",
+    date: "2026-11-04",
+    title: "Nuevo ingreso más ágil",
+    intro: "En Nuevo ingreso, el motivo y los accesorios están siempre a la vista, justo debajo de la identificación del equipo.",
+    sections: [
+      {
+        title: "Completá lo necesario y seguí con el próximo equipo",
+        items: [
+          "Elegí el motivo obligatorio, cargá los accesorios si corresponde y usá «Agregar equipo» desde el mismo bloque. Después de agregarlo, podés escribir directamente la identificación del siguiente.",
+          "Al ingresar la serie o el número interno, Enter o Tab autocompleta los datos y te lleva al motivo. Los resúmenes de cliente y equipo permiten revisarlos y abrir sus datos cuando necesites corregirlos.",
+        ],
+      },
+      {
+        title: "Accesorios más fáciles de revisar",
+        items: [
+          "Podés agregar accesorios con Enter, ver cuáles cargaste y quitar cualquiera antes de agregar el equipo. Si queda un accesorio escrito sin agregar, el sistema te avisa para evitar que se pierda.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.04.3",
+    date: "2026-11-04",
+    title: "Dos copias de cada orden de salida en una misma hoja",
+    intro: "Cada OS vuelve a ocupar una hoja completa, con dos copias iguales del nuevo formato: una para pegar en el equipo y otra para que Cobranzas la anexe a la factura.",
+    sections: [
+      {
+        title: "La misma información en ambas copias",
+        items: [
+          "Al imprimir o reimprimir una orden de salida, las dos mitades de la hoja muestran la misma OS, el equipo, su número de serie, los trabajos realizados, la resolución y el costo neto sin IVA. Se conservan también el cliente y los accesorios.",
+          "El comprobante mantiene el diseño claro, sin talón ni espacio de firma. El cliente firma en el RSS.",
+        ],
+      },
+      {
+        title: "Liberación de varios equipos",
+        items: [
+          "El PDF agrupado ahora incluye una página por OS, siempre con sus dos copias juntas, aunque la cantidad de equipos sea impar.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.04.2",
+    date: "2026-11-04",
+    title: "Ingreso de equipos que comparten número de serie",
+    intro: "En Nuevo ingreso podés cargar equipos de cualquier marca y de distinto tipo con el mismo número de serie. Esta regla se aplica a todos los tipos de equipo.",
+    sections: [
+      {
+        title: "Cada equipo conserva su propia ficha",
+        items: [
+          "El sistema reconoce el tipo de equipo para usar su ficha existente o crear una nueva cuando corresponda, sin exigir una confirmación adicional por compartir la serie.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.04.1",
+    date: "2026-11-04",
+    title: "Órdenes de salida más claras y con menos papel",
+    intro: "La orden de salida ahora es una etiqueta de media hoja para identificar el equipo y preparar su entrega en Recepción. La firma del cliente queda en el RSS.",
+    sections: [
+      {
+        title: "La información del equipo, a simple vista",
+        items: [
+          "Al imprimir o reimprimir una orden de salida, vas a ver destacados el número de OS, el equipo y su número de serie. También figuran el cliente, los accesorios, los trabajos realizados, la resolución y el costo neto sin IVA.",
+          "Se eliminan el original, el duplicado, el talón y el espacio de firma de la orden de salida.",
+        ],
+      },
+      {
+        title: "Dos órdenes por hoja",
+        items: [
+          "Al imprimir varias órdenes juntas, el sistema las acomoda de a dos por página. Si imprimís una sola o queda una última sin pareja, ocupa la mitad superior y deja libre la mitad inferior.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.03.2",
+    date: "2026-11-03",
+    title: "Avisos por correo completos para remitos de alquiler y préstamos",
+    intro: "Cobranzas ahora recibe por correo todos los comprobantes de alta y devolución de alquileres y equipos a prueba, sin importar desde qué pantalla se emitan o registren.",
+    sections: [
+      {
+        title: "Devoluciones de alquiler y equipos a prueba (RDA y RDN)",
+        items: [
+          "Cuando Recepción emite o registra un RDA o un RDN desde «Nuevo ingreso» o desde la hoja de servicio, el correo con los datos del equipo y su comprobante se envía automáticamente a Cobranzas.",
+        ],
+      },
+      {
+        title: "Salidas de alquiler y préstamos (RTA y RTN)",
+        items: [
+          "Los remitos RTA y RTN también envían el aviso por correo tanto al emitirse en línea como al registrarse o asociarse en órdenes de entrega y hojas de servicio.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.03.1",
+    date: "2026-11-03",
+    title: "Ahora NEXORA te cuenta qué cambió",
+    intro: "A partir de esta actualización, vas a encontrar acá las novedades y mejoras del sistema.",
+    sections: [
+      {
+        title: "Las novedades, al ingresar",
+        items: [
+          "Después de instalar una actualización, vas a ver un resumen de los cambios cuando ingreses a NEXORA.",
+          "Al tocar «Entendido», el aviso queda leído para tu usuario en este navegador y vuelve a aparecer cuando haya nuevas novedades.",
+        ],
+      },
+      {
+        title: "Volvé a consultar los cambios",
+        items: [
+          "El botón «Novedades», en la barra superior, te permite abrir este resumen cuando lo necesites.",
+          "Si hay una versión nueva mientras estás trabajando, NEXORA te avisa para que guardes lo que estés cargando antes de actualizar.",
+        ],
+      },
+    ],
+  },
+];

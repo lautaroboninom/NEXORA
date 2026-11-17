@@ -159,7 +159,7 @@ def sync_catalogo_repuestos_unificados(path: str | None = None, sheet: str | Non
 
         # 4) Opcional: desactivar los que no están en el Excel
         if deactivate_missing:
-            cur.execute("UPDATE catalogo_repuestos SET activo=FALSE WHERE codigo <> ALL(%s)", [codes])
+            cur.execute("UPDATE catalogo_repuestos SET activo=FALSE WHERE bejerman_codigo IS NULL AND COALESCE(tipo_articulo,'nuevo')<>'usado' AND codigo <> ALL(%s)", [codes])
 
     return {"count": len(items), "conflicts": conflicts}
 
@@ -445,7 +445,7 @@ def sync_catalogo_repuestos(path: str | None = None, sheet: str | None = None, d
         )
         if deactivate_missing:
             cur.execute(
-                "UPDATE catalogo_repuestos SET activo=FALSE WHERE source_mtime IS DISTINCT FROM %s",
+                "UPDATE catalogo_repuestos SET activo=FALSE WHERE bejerman_codigo IS NULL AND COALESCE(tipo_articulo,'nuevo')<>'usado' AND source_mtime IS DISTINCT FROM %s",
                 [mtime_dt],
             )
         cur.execute(

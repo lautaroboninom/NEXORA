@@ -77,10 +77,17 @@ class IngresoCustomerLabelTest(SimpleTestCase):
         row = {"cliente": "Particular", "propietario_nombre": "Juan Perez"}
         self.assertEqual(_ingreso_customer_label(row), "Juan Perez")
 
+    def test_manda_el_cliente_con_el_que_entro_el_equipo(self):
+        tomado = {"razon_social": "MGBIO", "cliente_original_nombre": "PAN AS S.R.L.", "propietario_nombre": "PAN AS S.R.L."}
+        self.assertEqual(_ingreso_customer_label(tomado), "PAN AS S.R.L.")
+        vendido = {"razon_social": "NOVAMED S.A.", "cliente_original_nombre": "PAN AS S.R.L."}
+        self.assertEqual(_ingreso_customer_label(vendido), "PAN AS S.R.L.")
+
 
 class OwnerListSelectSqlTest(SimpleTestCase):
-    def test_devuelve_una_sola_columna_con_coma(self):
+    def test_devuelve_el_cliente_de_entrada_y_el_dueno_con_coma(self):
         sql = _owner_list_select_sql()
 
         self.assertTrue(sql.strip().endswith("AS propietario_nombre,"))
         self.assertEqual(sql.count("AS propietario_nombre"), 1)
+        self.assertEqual(sql.count("AS cliente_original_nombre,"), 1)

@@ -4,6 +4,7 @@ import Sidebar from "./components/Sidebar.jsx";
 import Footer from "./components/Footer.jsx";
 import NotificationBell from "./components/NotificationBell.jsx";
 import NewVersionBanner from "./components/NewVersionBanner.jsx";
+import ReleaseNotes from "./components/ReleaseNotes.jsx";
 import BejermanCredentialsModal from "./components/BejermanCredentialsModal.jsx";
 import BejermanSellerCodeModal from "./components/BejermanSellerCodeModal.jsx";
 import useRouteUiState from "./hooks/useRouteUiState";
@@ -32,7 +33,6 @@ export default function App() {
   const canSeeHistorico = can(user, PERMISSION_CODES.PAGE_INGRESOS_HISTORY);
   const canSeeEquipos = can(user, PERMISSION_CODES.PAGE_DEVICES_PREVENTIVOS);
   const canSeeDeliveryOrders = can(user, PERMISSION_CODES.PAGE_DELIVERY_ORDERS);
-  const canSeeBilling = can(user, PERMISSION_CODES.PAGE_BILLING);
   const canCreateIngreso = canAny(user, [
     PERMISSION_CODES.ACTION_INGRESO_CREATE,
     PERMISSION_CODES.PAGE_NEW_INGRESO,
@@ -125,11 +125,6 @@ export default function App() {
                 Órdenes
               </Link>
             )}
-            {canSeeBilling && (
-              <Link to="/cobranzas/facturacion" className="hover:underline">
-                Cobranzas
-              </Link>
-            )}
             {canSeeGeneralCliente && (
               <Link to="/clientes" className="hover:underline">
                 General por cliente
@@ -155,6 +150,13 @@ export default function App() {
               >
                 Nuevo ingreso
               </Link>
+            )}
+            {user && (
+              <ReleaseNotes
+                key={user.id}
+                userId={user.id}
+                blocked={showBejermanCredentialsModal || showBejermanSellerCodeModal}
+              />
             )}
             {user && <NotificationBell />}
             {user && shouldPromptBejermanCredentials && (

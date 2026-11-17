@@ -1128,6 +1128,71 @@ class RemitoPdfGeneradoPorNexoraTests(TransactionTestCase):
         self.assertEqual(failed["last_error_code"], "BEJERMAN_REMITO_PDF_LINE_LIMIT_EXCEEDED")
         self.assertIsNone(failed["pdf_payload"])
 
+    def test_sin_emision_guardada_no_se_le_pide_a_bejerman_un_remito_que_no_entra(self):
+        # RIS 00004-00005504, 21/10/2026: sin la emisión guardada NEXORA no puede contar
+        # los renglones, pero Bejerman sí. Pedirle el PDF de un remito de 52 renglones
+        # colgó su generador con el reporte abierto, y el lock que quedó tomado trabó la
+        # emisión de todos los remitos durante 41 minutos.
+        from service.bejerman_pdf_requests import _load_request, _process_queued
+
+        row = self._fila_pendiente()
+        client = Mock()
+        with (
+            patch("service.bejerman_pdf_requests._client_from_row", return_value=client),
+            patch(
+                "service.bejerman_pdf_requests.probe_comprobante_pdf_copy",
+                return_value=(None, "missing"),
+            ),
+            patch(
+                "service.bejerman_remito_pdf_data.load_comprobante_for_document",
+                return_value=None,
+            ),
+            patch("service.bejerman_pdf_requests._bejerman_remito_line_count", return_value=52),
+        ):
+            self.assertTrue(_process_queued(row))
+
+        client.register.assert_not_called()
+        client.generar_comprobante_ventas_pdf.assert_not_called()
+        failed = _load_request(row["document_key"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["last_error_code"], "BEJERMAN_REMITO_PDF_LINE_LIMIT_EXCEEDED")
+        self.assertIn("ocupa 52 renglones", failed["last_error_detail"])
+        self.assertIn("Tampoco se le pidió a Bejerman", failed["last_error_detail"])
+
+    def test_sin_emision_guardada_un_remito_que_entra_se_le_sigue_pidiendo(self):
+        # El freno es por renglones, no por tipo: un remito cargado a mano en el ERP que
+        # entra en el formulario sigue teniendo el PDF de Bejerman como respaldo. Si no se
+        # pudo contar (SQL caído), también: es el comportamiento de siempre.
+        from service.bejerman_pdf_requests import _load_request, _process_queued
+
+        for line_count in (6, None):
+            with self.subTest(line_count=line_count):
+                with connection.cursor() as cur:
+                    cur.execute("DELETE FROM bejerman_pdf_requests")
+                row = self._fila_pendiente()
+                client = Mock()
+                client.generar_comprobante_ventas_pdf.return_value = {"Resultado": "OK"}
+                with (
+                    patch("service.bejerman_pdf_requests._client_from_row", return_value=client),
+                    patch(
+                        "service.bejerman_pdf_requests.probe_comprobante_pdf_copy",
+                        return_value=(None, "missing"),
+                    ),
+                    patch(
+                        "service.bejerman_remito_pdf_data.load_comprobante_for_document",
+                        return_value=None,
+                    ),
+                    patch(
+                        "service.bejerman_pdf_requests._bejerman_remito_line_count",
+                        return_value=line_count,
+                    ),
+                    patch("service.bejerman_pdf_requests.extract_pdf_bytes", return_value=None),
+                ):
+                    self.assertTrue(_process_queued(row))
+
+                client.generar_comprobante_ventas_pdf.assert_called_once()
+                self.assertEqual(_load_request(row["document_key"])["state"], "waiting_sdk")
+
     def test_sin_nada_guardado_no_se_inventa_un_pdf(self):
         from service.bejerman_pdf_requests import _render_own_remito_pdf
 

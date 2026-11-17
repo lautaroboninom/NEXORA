@@ -12,7 +12,7 @@ import zlib
 from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation
 from io import StringIO
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -33,6 +33,7 @@ from .bejerman_sdk import (
     as_number,
     as_nullable_bool,
     as_string,
+    bejerman_filter,
     build_article_filters,
     build_article_sales_vat_map,
     build_article_stock_lots,
@@ -60,6 +61,7 @@ from .bejerman_sdk import (
     normalize_date,
     normalize_search,
     parse_remito_response,
+    probe_comprobante_pdf_copy,
     records_from_response,
     resolve_customer_document_fields_cached,
     sort_document_items,
@@ -71,6 +73,7 @@ from .bejerman_pdf_requests import (
     BejermanPdfFolderUnavailableError,
     BejermanPdfNotPublishedError,
     BejermanPdfWorkerStalledError,
+    _render_remito_pdf_bytes,
     fetch_or_enqueue_comprobante_pdf,
     pdf_error_metadata,
     store_rendered_remito_pdf,
@@ -83,8 +86,21 @@ from .bejerman_remito_legends import (
     delivery_order_general_legend_lines,
     delivery_order_legend,
     group_rental_order_items_by_article,
+    swap_received_legend_lines,
 )
 from .bejerman_companies import company_for_key
+from .bejerman_remitos_query import (
+    QUERY_CACHE_SECONDS,
+    parse_remito_search,
+    remito_search_terms,
+    remitos_query_cache,
+)
+from .bejerman_import_watch import (
+    is_transport_failure_message,
+    stuck_import_message,
+    stuck_import_sql,
+    summarize_stuck_imports,
+)
 from .bejerman_particular_customers import ensure_particular_customer_enabled
 from .customer_bejerman_sync import lookup_local_customer_document_fields
 from .bejerman_documents import (
@@ -115,6 +131,7 @@ from .delivery_orders import (
     list_delivery_orders,
     notify_delivery_order_remito_ready,
     normalize_delivery_type,
+    normalize_seller_code,
     refresh_delivery_order_article_partida_flags,
     rental_item_from_context,
     remito_profile_for_type,
@@ -171,6 +188,7 @@ REMITO_REVIEW_REQUIRED_CODE = "BEJERMAN_REMITO_REQUIRES_REVIEW"
 REMITO_REVIEW_LOOKUP_UNAVAILABLE_CODE = "BEJERMAN_REMITO_LOOKUP_UNAVAILABLE"
 REMITO_REVIEW_LOOKUP_AMBIGUOUS_CODE = "BEJERMAN_REMITO_LOOKUP_AMBIGUOUS"
 REMITO_REVIEW_PAYLOAD_UNCHANGED_CODE = "BEJERMAN_REMITO_PAYLOAD_UNCHANGED"
+REMITO_IMPORT_IN_PROGRESS_CODE = "BEJERMAN_REMITO_IMPORT_IN_PROGRESS"
 BEJERMAN_RT_PRINT_LIMIT_EXCEEDED_CODE = "BEJERMAN_RT_PRINT_LIMIT_EXCEEDED"
 BEJERMAN_REMITO_PRINT_LIMIT_EXCEEDED_CODE = "BEJERMAN_REMITO_PRINT_LIMIT_EXCEEDED"
 REMITO_REVIEW_STATE_REQUIRES_VERIFICATION = "requires_verification"
@@ -1107,6 +1125,9 @@ def _remitos_params(raw_filters: dict[str, Any]) -> dict[str, Any]:
         (("pageSize",), "pageSize"),
         (("search", "q"), "search"),
         (("sort",), "sort"),
+        (("dateScope",), "dateScope"),
+        (("cache",), "cache"),
+        (("refresh",), "refresh"),
     ):
         for source_key in source_keys:
             value = raw_filters.get(source_key)
@@ -1177,6 +1198,25 @@ def _remito_comprobante_types(params: dict[str, Any]) -> tuple[str, ...]:
     return REMITO_COMPROBANTE_TYPES
 
 
+def _remito_search_sdk_filters(search: Any, document_search: dict[str, str] | None) -> list[dict[str, Any]]:
+    """Filtros de la búsqueda que aplica Bejerman, no NEXORA.
+
+    Filtrar acá obligaba a bajar el historial completo de cada tipo: desde server data,
+    «4404» en todo el historial pasó los 6 minutos y Nginx cortó a los 300 s.
+    """
+    if document_search:
+        filters = [bejerman_filter("Comprobante_Numero", "IGUAL", document_search["number"])]
+        if document_search["point"]:
+            filters.insert(0, bejerman_filter("Comprobante_PtoVenta", "IGUAL", document_search["point"]))
+        return filters
+    terms = remito_search_terms(search)
+    # El SDK no agrupa condiciones con O: una palabra que es un código conocido busca el código.
+    if len(terms) == 1 and _local_customer_for_code(terms[0]):
+        # CONTIENE porque Bejerman guarda el código alineado a la derecha (" PANAS").
+        return [bejerman_filter("Cliente_Codigo", "CONTIENE", terms[0])]
+    return [bejerman_filter("Cliente_RazonSocial", "CONTIENE", term) for term in terms]
+
+
 def _remito_partial_error(comprobante_type: str, exc: Exception) -> dict[str, str]:
     normalized = _sdk_error(exc)
     return {
@@ -1235,7 +1275,17 @@ def _json_object(value: Any) -> dict[str, Any]:
 
 def _local_remito_issue_date(row: dict[str, Any], raw: dict[str, Any]) -> str:
     raw_date = first_value(raw, ("Comprobante_FechaEmision", "Comprobante_FEmision", "FechaEmision"))
-    return _date_only(raw_date) or _date_only(row.get("generated_at")) or _date_only(row.get("created_at"))
+    summary = _json_object(row.get("response_summary"))
+    bridge_request = _json_object(summary.get("bridgeRequest"))
+    comprobante = _json_object(summary.get("comprobante"))
+    return (
+        _date_only(raw_date)
+        or _date_only(summary.get("issueDate"))
+        or _date_only(bridge_request.get("issueDate"))
+        or _date_only(comprobante.get("Comprobante_FechaEmision"))
+        or _date_only(row.get("generated_at"))
+        or _date_only(row.get("created_at"))
+    )
 
 
 def _local_remito_document_number(tipo: str, letter: str, point: str, number: str, fallback: Any) -> str:
@@ -1519,21 +1569,22 @@ def _list_remitos_all_companies(
     warnings: list[str] = []
     total = 0
     effective_codes: dict[str, str] = {}
+    query_times: list[str] = []
+    cache_hits: list[bool] = []
 
     for company in REMITO_QUERY_COMPANY_KEYS:
         company_items: list[dict[str, Any]] = []
         company_total = 0
         company_page = 1
+        company_page_size = 100 if required_per_company is None else min(100, max(page_size, required_per_company))
         while required_per_company is None or len(company_items) < required_per_company:
             filters = {
                 **base_filters,
                 "companyKey": company,
                 "page": company_page,
-                "pageSize": (
-                    100
-                    if required_per_company is None
-                    else min(100, max(page_size, required_per_company - len(company_items)))
-                ),
+                # El tamaño debe ser fijo: cambiarlo desplaza el offset de la página siguiente.
+                "pageSize": company_page_size,
+                "refresh": base_filters.get("refresh") if company_page == 1 else "0",
             }
             result = list_remitos_from_bejerman(
                 customer_code,
@@ -1542,6 +1593,9 @@ def _list_remitos_all_companies(
                 company_key=company,
             )
             company_total = int((result.get("pagination") or {}).get("total") or 0)
+            if result.get("queriedAt"):
+                query_times.append(result["queriedAt"])
+            cache_hits.append(bool((result.get("queryCache") or {}).get("hit")))
             effective_codes[company] = _optional_text(result.get("effectiveCustomerCode") or result.get("bejermanCustomerCode"))
             for item in result.get("items") or []:
                 if not isinstance(item, dict):
@@ -1584,6 +1638,8 @@ def _list_remitos_all_companies(
         "companyKey": "ALL",
         "companies": list(REMITO_QUERY_COMPANY_KEYS),
         "scope": "customer" if _optional_text(customer_code) else "company",
+        "queriedAt": min(query_times) if query_times else None,
+        "queryCache": {"hit": bool(cache_hits) and all(cache_hits), "maxAgeSeconds": QUERY_CACHE_SECONDS},
     }
     if partial_errors:
         data["partialErrors"] = partial_errors
@@ -1614,26 +1670,64 @@ def list_remitos_from_bejerman(
     try:
         client = BejermanSDKClient(company_key=normalized_company, actor_user_id=actor_user_id)
         effective_code = _resolve_facturacion_customer_code(client, code) if code else ""
-        _default_facturacion_dates(params)
+        document_search = parse_remito_search(params.get("search"))
+        if document_search and document_search["type"] and not params.get("remitoType"):
+            params["remitoType"] = document_search["type"]
+        if not document_search and as_string(params.get("dateScope")).lower() != "all":
+            _default_facturacion_dates(params)
+        search_filters = _remito_search_sdk_filters(params.get("search"), document_search)
+        if not (search_filters or effective_code or params.get("dateFrom") or params.get("dateTo")):
+            raise BillingError(
+                "REMITO_QUERY_TOO_BROAD",
+                "Para consultar todo el historial, escribí un número de remito o un cliente.",
+                status_code=400,
+            )
         requested_types = _remito_comprobante_types(params)
-        responses = []
-        partial_errors = []
-        for comprobante_type in requested_types:
-            try:
-                responses.append(
-                    client.list_comprobantes_ventas(
-                        build_sales_filters(
-                            effective_code,
-                            params.get("dateFrom"),
-                            params.get("dateTo"),
-                            comprobante_type,
-                            params.get("operationType"),
-                        )
-                    )
+        # Un número trae a lo sumo unos pocos comprobantes de cualquier tipo: una sola consulta
+        # sin tipo alcanza y evita ocho viajes a Bejerman. Los que no son remitos se descartan
+        # al armar el resultado.
+        query_types = (None,) if document_search and len(requested_types) > 1 else requested_types
+
+        def query_responses():
+            responses = []
+            partial_errors = []
+            for comprobante_type in query_types:
+                sdk_filters = build_sales_filters(
+                    effective_code,
+                    params.get("dateFrom"),
+                    params.get("dateTo"),
+                    comprobante_type,
+                    params.get("operationType"),
+                    extra_filters=search_filters,
                 )
-            except Exception as exc:
-                partial_errors.append(_remito_partial_error(comprobante_type, exc))
-                logger.warning("bejerman_remito_type_query_failed", extra={"remito_type": comprobante_type})
+                try:
+                    responses.append(client.list_comprobantes_ventas(sdk_filters))
+                except Exception as exc:
+                    for failed_type in (comprobante_type,) if comprobante_type else requested_types:
+                        partial_errors.append(_remito_partial_error(failed_type, exc))
+                    logger.warning("bejerman_remito_type_query_failed", extra={"remito_type": comprobante_type or "*"})
+            return responses, partial_errors, timezone.now().isoformat()
+
+        cache_hit = False
+        if as_string(params.get("cache")).lower() in {"1", "true"}:
+            cache_key = (
+                client.endpoint_url,
+                normalized_company,
+                actor_user_id,
+                effective_code,
+                params.get("dateFrom"),
+                params.get("dateTo"),
+                requested_types,
+                params.get("operationType"),
+                tuple((item["Campo"], item["Accion"], item["Valor"]) for item in search_filters),
+            )
+            (responses, partial_errors, queried_at), cache_hit = remitos_query_cache.get_or_load(
+                cache_key,
+                query_responses,
+                force_refresh=as_string(params.get("refresh")).lower() in {"1", "true"},
+            )
+        else:
+            responses, partial_errors, queried_at = query_responses()
         failed_type_set = {error["remitoType"] for error in partial_errors}
         local_remito_items = (
             _local_generated_remito_items(
@@ -1649,7 +1743,9 @@ def list_remitos_from_bejerman(
         data["items"] = _enrich_remito_items_with_local_groups(data.get("items") or [], normalized_company)
         if partial_errors:
             data["partialErrors"] = partial_errors
-            if "RSS" in failed_type_set:
+            if len(requested_types) > 1 and failed_type_set >= set(requested_types):
+                data["warning"] = "No se pudo consultar Bejerman. Se muestran sólo los remitos generados por NEXORA."
+            elif "RSS" in failed_type_set:
                 data["warning"] = (
                     "No se pudo consultar RSS desde Bejerman. "
                     "Se muestran los RSS generados por NEXORA y los demás remitos disponibles."
@@ -1662,6 +1758,8 @@ def list_remitos_from_bejerman(
         data["bejermanCustomerCode"] = effective_code
         data["companyKey"] = normalized_company
         data["scope"] = "customer" if code else "company"
+        data["queriedAt"] = queried_at
+        data["queryCache"] = {"hit": cache_hit, "maxAgeSeconds": QUERY_CACHE_SECONDS}
     except BillingError:
         raise
     except Exception as exc:
@@ -2593,11 +2691,12 @@ def _manual_delivery_bridge_request(
     compatibility: dict[str, Any],
     seller_code: str,
     payment_term_code: str,
+    issue_date: str,
 ) -> dict[str, Any]:
     return {
         "groupId": group_id,
         "companyKey": compatibility["companyKey"],
-        "issueDate": timezone.localdate().isoformat(),
+        "issueDate": issue_date,
         "customerCode": compatibility["customerCode"],
         "customerName": compatibility["customerName"],
         "priceCurrency": compatibility["priceCurrency"],
@@ -2912,14 +3011,16 @@ def _register_manual_delivery_order_stock_movement(
     expected_count: int = 1,
 ) -> dict[str, Any]:
     compatibility = _validate_remito_orders([order])
-    seller_code = _manual_delivery_seller_code(order, actor_user_id, compatibility["deliveryType"])
+    issue_date, seller_code = _manual_delivery_registration_fields(order, actor_user_id, document)
     payment_term_code = _env_text("BEJERMAN_REMITO_PAYMENT_TERM", _env_text("BEJERMAN_RIS_PAYMENT_TERM", "30"))
     group_id = f"brg-{uuid4()}"
     profile = {
         **_profile_for_order(compatibility["deliveryType"], compatibility["companyKey"]),
         "pointOfSale": document["point"],
     }
-    bridge_request = _manual_delivery_bridge_request(order, group_id, compatibility, seller_code, payment_term_code)
+    bridge_request = _manual_delivery_bridge_request(
+        order, group_id, compatibility, seller_code, payment_term_code, issue_date
+    )
     bridge_request["companyKey"] = document["companyKey"]
 
     try:
@@ -2964,6 +3065,10 @@ def _register_manual_delivery_order_stock_movement(
         "stockMovementSource": "nexora_manual_pv1",
         "billingRequired": _remito_requires_billing(profile),
         "lineCount": built["lineCount"],
+        "issueDate": issue_date,
+        "sellerCode": seller_code,
+        "bridgeRequest": bridge_request,
+        "comprobante": comprobante,
         "raw": raw_response,
     }
     group_id = _insert_manual_delivery_remito_group(
@@ -2988,13 +3093,18 @@ def _register_manual_delivery_order_stock_movement(
             "remitoNumber": document["remitoNumber"],
             "documentMode": "register",
             "stockMovementGenerated": True,
+            "issueDate": issue_date,
+            "sellerCode": seller_code,
         },
     )
+    _notify_manual_delivery_remito_pdf_email(order, document, profile, group_id, actor_user_id)
     return {
         "groupId": group_id,
         "remitoNumber": document["remitoNumber"],
         "documentMode": "register",
         "stockMovementGenerated": True,
+        "issueDate": issue_date,
+        "sellerCode": seller_code,
     }
 
 
@@ -3053,6 +3163,7 @@ def _associate_existing_delivery_order_remito(
             "stockMovementGenerated": False,
         },
     )
+    _notify_manual_delivery_remito_pdf_email(order, document, profile, group_id, actor_user_id)
     return {
         "groupId": group_id,
         "remitoNumber": document["remitoNumber"],
@@ -3113,7 +3224,7 @@ def register_delivery_order_manual_remito(
 def _manual_remito_entries(payload: dict[str, Any]) -> list[dict[str, Any]]:
     raw_entries = payload.get("remitos")
     if raw_entries is None:
-        raw_entries = [{"remitoNumber": payload.get("remitoNumber")}]
+        raw_entries = [{"remitoNumber": payload.get("remitoNumber"), "issueDate": payload.get("issueDate")}]
     if not isinstance(raw_entries, list) or not raw_entries:
         raise DeliveryOrderError("REMITOS_REQUIRED", "Debe cargar al menos un remito.", status_code=400)
     entries: list[dict[str, Any]] = []
@@ -3135,19 +3246,70 @@ def _manual_remito_entries(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 # se registra días después de emitido: sin esto el alquiler queda fechado
                 # el día de la carga y cualquier cuenta de días alquilados sale mal.
                 "issueDate": _manual_remito_issue_date(raw.get("issueDate")),
+                "sellerCode": normalize_seller_code(raw.get("sellerCode") or payload.get("sellerCode")),
             }
         )
     return entries
 
 
 def _manual_remito_issue_date(value: Any) -> str:
-    """Sólo una fecha ISO va a parar a una columna `date`; lo demás se descarta callado.
-
-    El valor lo manda el front desde el candidato del buscador, y llega a la consulta como
-    parámetro: una cadena rara no rompe nada, pero tampoco tiene por qué llegar hasta ahí.
-    """
     text = _optional_text(value) or ""
-    return text if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text) else ""
+    if not text:
+        return ""
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            raise ValueError("Formato de fecha inválido")
+        return date.fromisoformat(text).isoformat()
+    except ValueError as exc:
+        raise DeliveryOrderError(
+            "MANUAL_REMITO_ISSUE_DATE_INVALID",
+            "La fecha del remito debe ser una fecha válida con formato AAAA-MM-DD.",
+            status_code=400,
+        ) from exc
+
+
+def _manual_delivery_registration_fields(
+    order: dict[str, Any], actor_user_id: int | None, document: dict[str, Any]
+) -> tuple[str, str]:
+    issue_date = _manual_remito_issue_date(document.get("issueDate"))
+    if not issue_date:
+        raise DeliveryOrderError(
+            "MANUAL_REMITO_ISSUE_DATE_REQUIRED",
+            "Indicá la fecha real de emisión del remito manual.",
+            status_code=400,
+        )
+    delivery_type = normalize_delivery_type(order.get("deliveryType") or order.get("delivery_type"))
+    seller_code = "ADM" if delivery_type == "rental" else (
+        normalize_seller_code(document.get("sellerCode")) or normalize_seller_code(
+            _manual_delivery_seller_code(order, actor_user_id, delivery_type)
+        )
+    )
+    if delivery_type in {"sale", "swap"} and (not seller_code or seller_code == "ADM"):
+        raise DeliveryOrderError(
+            "MANUAL_REMITO_COMMERCIAL_SELLER_REQUIRED",
+            "Elegí el comercial responsable de la venta para registrar el remito manual.",
+            status_code=400,
+        )
+    return issue_date, seller_code
+
+
+def _assert_manual_remito_retry_metadata(document: dict[str, Any], previous: dict[str, Any]) -> None:
+    previous_date = _manual_remito_issue_date(previous.get("issueDate"))
+    requested_date = _manual_remito_issue_date(document.get("issueDate"))
+    if previous_date and requested_date and previous_date != requested_date:
+        raise DeliveryOrderError(
+            "DELIVERY_REMITO_ISSUE_DATE_RETRY_MISMATCH",
+            "La fecha de un remito manual ya registrado no puede modificarse durante el reintento.",
+            status_code=409,
+        )
+    previous_seller = normalize_seller_code(previous.get("sellerCode"))
+    requested_seller = normalize_seller_code(document.get("sellerCode"))
+    if previous_seller and previous_seller != "ADM" and requested_seller and previous_seller != requested_seller:
+        raise DeliveryOrderError(
+            "DELIVERY_REMITO_SELLER_RETRY_MISMATCH",
+            "El comercial de un remito manual ya registrado no puede modificarse durante el reintento.",
+            status_code=409,
+        )
 
 
 def _manual_allocation_decimal(value: Any, label: str) -> Decimal:
@@ -3449,25 +3611,26 @@ def register_delivery_order_remitos(
         raise DeliveryOrderError("DELIVERY_ORDER_CLOSED", "La orden ya está cerrada", status_code=409)
 
     entries = _manual_remito_entries(payload)
-    if normalize_delivery_type(order.get("deliveryType")) == "rental":
-        # Sin el equipo, el remito queda registrado y el alquiler no existe para NEXORA:
-        # así quedaron 19 órdenes con número y sin ningún equipo colgado.
-        for entry in entries:
-            for identifier in entry.get("equipmentSerials") or []:
-                rental_partida_from_identifier(order_id, identifier, actor_user_id)
-        order = get_delivery_order(order_id, include_events=False)
-        faltantes = rental_items_missing_equipment(order)
-        if faltantes:
-            renglones = ", ".join(str(index) for index in faltantes)
+    if normalize_delivery_type(order.get("deliveryType")) == "swap":
+        # El cambio sale en un solo RT y su toma se aplica al registrarlo: los destinos y las
+        # OS recibidas se controlan antes, igual que en la emisión en línea.
+        if len(entries) != 1:
             raise DeliveryOrderError(
-                "RENTAL_EQUIPMENT_REQUIRED",
-                (
-                    f"Indicá el N/S o el MG del equipo que salió en el renglón {renglones}. "
-                    "Podés buscarlo por equipo desde esta misma pantalla."
-                ),
+                "SWAP_REMITO_SINGLE_ORDER",
+                "Un cambio de equipos se registra con un solo RT.",
                 status_code=409,
             )
-    documents = [normalize_delivery_order_manual_remito_number(order, entry.get("remitoNumber")) for entry in entries]
+        from .delivery_order_swaps import assert_swap_ready_for_remito
+
+        assert_swap_ready_for_remito(order, actor_user_id=actor_user_id)
+    documents = [
+        {
+            **normalize_delivery_order_manual_remito_number(order, entry.get("remitoNumber")),
+            "issueDate": entry.get("issueDate") or "",
+            "sellerCode": entry.get("sellerCode"),
+        }
+        for entry in entries
+    ]
     normalized_numbers = [document["remitoNumber"] for document in documents]
     if len(set(normalized_numbers)) != len(normalized_numbers):
         raise DeliveryOrderError("DELIVERY_REMITO_DUPLICATED", "No puede cargar dos veces el mismo remito.", status_code=409)
@@ -3493,6 +3656,24 @@ def register_delivery_order_remitos(
             status_code=409,
         )
     mode = next(iter(modes))
+    if normalize_delivery_type(order.get("deliveryType")) == "rental":
+        # Sin el equipo, el remito queda registrado y el alquiler no existe para NEXORA:
+        # así quedaron 19 órdenes con número y sin ningún equipo colgado.
+        for entry in entries:
+            for identifier in entry.get("equipmentSerials") or []:
+                rental_partida_from_identifier(order_id, identifier, actor_user_id)
+        order = get_delivery_order(order_id, include_events=False)
+        faltantes = rental_items_missing_equipment(order)
+        if faltantes:
+            renglones = ", ".join(str(index) for index in faltantes)
+            raise DeliveryOrderError(
+                "RENTAL_EQUIPMENT_REQUIRED",
+                (
+                    f"Indicá el N/S o el MG del equipo que salió en el renglón {renglones}. "
+                    "Podés buscarlo por equipo desde esta misma pantalla."
+                ),
+                status_code=409,
+            )
     virtual_orders = (
         _manual_registered_virtual_orders(order, entries)
         if mode == "register" and len(entries) > 1
@@ -3505,6 +3686,32 @@ def register_delivery_order_remitos(
         for remito in existing_remitos
         if _optional_text(remito.get("remitoNumber"))
     }
+    # Validar todo el conjunto antes de enviar el primer comprobante. Un error de fecha
+    # o comercial en el segundo remito no debe dejar el primero emitido por sorpresa.
+    if mode == "register":
+        registration_sellers = {
+            normalize_seller_code(remito.get("sellerCode"))
+            for remito in existing_remitos
+            if remito.get("documentMode") == "register"
+            and remito.get("status") in {"generated", "reconciled"}
+            and normalize_seller_code(remito.get("sellerCode")) not in {None, "ADM"}
+        }
+        for document in documents:
+            previous = existing_by_number.get(document["remitoNumber"])
+            if previous:
+                _assert_manual_remito_retry_metadata(document, previous)
+            else:
+                document["issueDate"], document["sellerCode"] = _manual_delivery_registration_fields(
+                    order, actor_user_id, document
+                )
+                if document["sellerCode"] != "ADM":
+                    registration_sellers.add(document["sellerCode"])
+        if len(registration_sellers) > 1:
+            raise DeliveryOrderError(
+                "DELIVERY_REMITO_SELLER_RETRY_MISMATCH",
+                "Todos los remitos manuales de la orden deben conservar el mismo comercial.",
+                status_code=409,
+            )
     online_remitos = [
         remito
         for remito in existing_remitos
@@ -3689,6 +3896,14 @@ def register_delivery_order_remitos(
                 _sync_service_release_ingresos_after_remito(
                     [order_id], registered_group, actor_user_id, registered_number
                 )
+        if normalize_delivery_type(order.get("deliveryType")) == "swap":
+            # El RT del cambio cargado a mano aplica la toma igual que el emitido desde acá.
+            _apply_swap_after_remito(
+                [order_id],
+                _optional_text((completed_results[-1] if completed_results else {}).get("groupId")),
+                actor_user_id,
+                _optional_text(updated.get("remitoNumber")),
+            )
     return {
         "success": True,
         "partial": False,
@@ -3754,6 +3969,12 @@ def _validate_remito_orders(orders: list[dict[str, Any]], *, allow_existing_grou
         raise DeliveryOrderError(
             "INCOMPATIBLE_DELIVERY_REMITO_PROFILE",
             "Las órdenes requieren distinto tipo u operación de remito",
+            status_code=409,
+        )
+    if delivery_types == {"swap"} and len({order.get("id") for order in orders}) != 1:
+        raise DeliveryOrderError(
+            "SWAP_REMITO_SINGLE_ORDER",
+            "Un cambio de equipos se emite solo: su RT lleva lo vendido y lo recibido de esa orden.",
             status_code=409,
         )
     company_keys = {_company_key_for_order(order) for order in orders}
@@ -3849,7 +4070,7 @@ def _effective_item_partida(order: dict[str, Any], item: dict[str, Any]) -> str 
         return None
     if _item_quantity(item) > 1:
         return None
-    if order.get("deliveryType") == "sale":
+    if order.get("deliveryType") in SALE_REMITO_DELIVERY_TYPES:
         return None
     return _optional_text(order.get("equipmentSerial"))
 
@@ -3861,7 +4082,7 @@ def _item_article_requires_partida(item: dict[str, Any]) -> bool | None:
 
 
 def _item_can_omit_catalog_partida(order: dict[str, Any], item: dict[str, Any]) -> bool:
-    return normalize_delivery_type(order.get("deliveryType") or order.get("delivery_type")) in {"sale", "demo"} and _item_article_requires_partida(item) is False
+    return normalize_delivery_type(order.get("deliveryType") or order.get("delivery_type")) in {"sale", "swap", "demo"} and _item_article_requires_partida(item) is False
 
 
 def _partida_policy_unknown_error(item: dict[str, Any], action: str) -> DeliveryOrderError:
@@ -3914,7 +4135,7 @@ def _assert_partidas_ready(order: dict[str, Any]) -> None:
                     status_code=409,
                 )
             continue
-        if normalize_delivery_type(order.get("deliveryType")) in {"sale", "demo"} and not explicit_partida and not item_partidas:
+        if normalize_delivery_type(order.get("deliveryType")) in {"sale", "swap", "demo"} and not explicit_partida and not item_partidas:
             if _item_can_omit_catalog_partida(order, item):
                 continue
             if _item_article_requires_partida(item) is None:
@@ -3943,7 +4164,7 @@ def _bridge_order(order: dict[str, Any]) -> dict[str, Any]:
     items = order.get("items") or []
     if delivery_type == "rental":
         items = group_rental_order_items_by_article(items)
-    return {
+    bridge = {
         "id": order.get("id"),
         "orderNumber": order.get("orderNumber"),
         "deliveryType": order.get("deliveryType"),
@@ -3987,6 +4208,20 @@ def _bridge_order(order: dict[str, Any]) -> dict[str, Any]:
             for item in items
         ],
     }
+    if delivery_type == "swap":
+        # Lo que el cliente deja en parte de pago: va al pie del RT del cambio.
+        bridge["receivedDevices"] = [
+            {
+                "ingresoId": device.get("ingresoId"),
+                "equipmentLabel": device.get("equipmentLabel") or "",
+                "equipmentSerial": device.get("equipmentSerial") or "",
+                "equipmentInternalNumber": device.get("equipmentInternalNumber") or "",
+                "sortOrder": device.get("sortOrder") or 0,
+            }
+            for device in (order.get("receivedDevices") or [])
+            if isinstance(device, dict) and device.get("status") != "descartado"
+        ]
+    return bridge
 
 
 def _service_release_stock_quantity(row: dict[str, Any]) -> float:
@@ -4186,12 +4421,15 @@ def _refresh_service_release_orders_for_remito(orders: list[dict[str, Any]], act
 # alquileres (RTA) y demos.
 REMITO_PRINT_SPLIT_DELIVERY_TYPES = {"service_release", "sale", "rental", "demo"}
 PRINT_SPLIT_SOURCE_ITEM_ID = "_printSplitSourceItemId"
+# Tipos que salen con el RT de venta. El cambio de equipos ('swap') no se divide: lo vendido
+# y lo recibido en parte de pago tienen que figurar en el mismo RT.
+SALE_REMITO_DELIVERY_TYPES = {"sale", "swap"}
 
 
 def _remito_print_line_limit(delivery_type: str) -> int:
     if delivery_type == "service_release":
         setting_name, default = "BEJERMAN_RSS_MAX_PRINT_LINES", 22
-    elif delivery_type == "sale":
+    elif delivery_type in SALE_REMITO_DELIVERY_TYPES:
         setting_name, default = "BEJERMAN_SALE_MAX_PRINT_LINES", 22
     else:
         setting_name, default = "BEJERMAN_REMITO_MAX_PRINT_LINES", 21
@@ -4230,7 +4468,7 @@ def _order_print_header_line_count(order_or_type: dict[str, Any] | str) -> int:
     )
     if delivery_type == "service_release":
         return 0
-    if delivery_type == "sale":
+    if delivery_type in SALE_REMITO_DELIVERY_TYPES:
         return len(delivery_order_general_legend_lines(order_or_type)) if isinstance(order_or_type, dict) else 0
     base_lines = 1
     if delivery_type == "rental":
@@ -4252,6 +4490,33 @@ def _item_print_line_count(item: dict[str, Any], lines_per_partida: int) -> int:
     partida_lines = len([partida for partida in (item.get("partidas") or []) if isinstance(partida, dict)]) or 1
     discount = as_number(item.get("discountPercent")) or 0
     return partida_lines * (max(1, lines_per_partida) + (1 if discount > 0 else 0))
+
+
+def swap_order_print_line_count(order: dict[str, Any]) -> int:
+    """Renglones que ocupa el RT de un cambio de equipos.
+
+    Cuenta lo mismo que arma `build_delivery_remito_comprobante`: la leyenda general, la
+    leyenda de cada artículo, un renglón por partida (más el del descuento) y, al pie, los
+    equipos recibidos en parte de pago.
+    """
+    items = [item for item in (order.get("items") or []) if isinstance(item, dict)]
+    seen_article_groups: set[str] = set()
+    article_legend_lines = 0
+    for item in items:
+        article_key = (as_string(item.get("articleCode")) or as_string(item.get("description"))).strip().lower()
+        if article_key and article_key not in seen_article_groups:
+            seen_article_groups.add(article_key)
+            article_legend_lines += len(delivery_article_legend_lines(item, order))
+    return (
+        len(delivery_order_general_legend_lines(order))
+        + article_legend_lines
+        + sum(_item_print_line_count(item, 1) for item in items)
+        + len(swap_received_legend_lines(order))
+    )
+
+
+def swap_order_print_line_limit() -> int:
+    return _remito_print_line_limit("swap")
 
 
 def _partida_assigned_quantity(partida: dict[str, Any]) -> Decimal:
@@ -4434,7 +4699,7 @@ def _remito_orders_need_print_split(orders: list[dict[str, Any]]) -> bool:
 
 
 def _assert_sale_remito_payload_limits(delivery_type: str, comprobante: dict[str, Any]) -> None:
-    if normalize_delivery_type(delivery_type) != "sale":
+    if normalize_delivery_type(delivery_type) not in SALE_REMITO_DELIVERY_TYPES:
         return
     items = [item for item in (comprobante.get("Comprobante_Items") or []) if isinstance(item, dict)]
     article_lines = sum(1 for item in items if (_optional_text(item.get("Item_Tipo")) or "").upper() == "A")
@@ -4462,7 +4727,7 @@ def _assert_remito_payload_print_limits(delivery_type: str, comprobante: dict[st
     existe en papel y no lleva las leyendas que agrega NEXORA.
     """
     normalized = normalize_delivery_type(delivery_type)
-    if normalized == "sale":
+    if normalized in SALE_REMITO_DELIVERY_TYPES:
         _assert_sale_remito_payload_limits(normalized, comprobante)
         return
     if normalized not in REMITO_PRINT_SPLIT_DELIVERY_TYPES:
@@ -5253,6 +5518,13 @@ def _prepare_delivery_remito_batch(
             or get_user_seller_code(actor_user_id)
             or _env_text("BEJERMAN_REMITO_SELLER", "ADM")
         )
+    seller_code = normalize_seller_code(seller_code) or ""
+    if compatibility["deliveryType"] in {"sale", "swap"} and (not seller_code or seller_code == "ADM"):
+        raise DeliveryOrderError(
+            "DELIVERY_REMITO_COMMERCIAL_SELLER_REQUIRED",
+            "Elegí el comercial responsable de la venta antes de generar el remito.",
+            status_code=400,
+        )
     payment_term_code = (
         _optional_text((payload or {}).get("paymentTermCode"))
         or _env_text("BEJERMAN_REMITO_PAYMENT_TERM", _env_text("BEJERMAN_RIS_PAYMENT_TERM", "30"))
@@ -5579,7 +5851,7 @@ def _remito_article_stock_shortages(order_ids: list[str], actor_user_id: int | N
         except Exception:
             continue
         delivery_type = normalize_delivery_type(order.get("deliveryType"))
-        if delivery_type not in {"sale", "demo"}:
+        if delivery_type not in {"sale", "swap", "demo"}:
             continue
         company_key = _company_key_for_order(order)
         default_deposit = remito_profile_for_type(delivery_type).deposit_code
@@ -6448,6 +6720,27 @@ def _sync_rental_ingresos_after_remito(
     return synced
 
 
+def _apply_swap_after_remito(
+    order_ids: list[str],
+    group_id: str | None,
+    actor_user_id: int | None,
+    remito_number: str | None,
+) -> list[dict[str, Any]]:
+    """Con el RT de un cambio de equipos confirmado, aplica la toma de lo recibido.
+
+    No levanta: el RT ya existe en Bejerman. Lo que no se pueda aplicar queda marcado en la
+    orden, que no se puede entregar hasta reintentarlo (ver `delivery_order_swaps`).
+    """
+    from .delivery_order_swaps import apply_swap_after_remito
+
+    try:
+        with transaction.atomic():
+            return apply_swap_after_remito(order_ids, group_id, actor_user_id, remito_number)
+    except Exception:
+        logger.exception("No se pudo aplicar el cambio de equipos tras el RT", extra={"order_ids": order_ids})
+        return []
+
+
 def _sync_rental_devices_after_remito(
     order_ids: list[str],
     group_id: str,
@@ -6509,6 +6802,40 @@ def _sync_rental_devices_after_remito(
             if cur.rowcount:
                 synced.append(row["device_id"])
     return synced
+
+
+def _notify_manual_delivery_remito_pdf_email(
+    order: dict[str, Any],
+    document: dict[str, Any],
+    profile: dict[str, Any],
+    group_id: str,
+    actor_user_id: int | None,
+) -> None:
+    try:
+        billing_required = _remito_requires_billing(profile)
+        customer_name = _optional_text(order.get("customerName") or order.get("customer_name"))
+        notify_bejerman_remito_pdf_issued(
+            remito_number=document["remitoNumber"],
+            document_type=document["type"],
+            company_key=document["companyKey"],
+            customer_name=customer_name,
+            source="Orden de entrega",
+            details=_delivery_remito_pdf_email_details([order], profile, billing_required),
+            actor_user_id=actor_user_id,
+            attachment_kind="delivery_remito_group",
+            attachment_reference=group_id,
+            attachment_optional=True,
+            pdf_loader=lambda remito_group_id=group_id, actor_id=actor_user_id: get_remito_group_pdf(
+                remito_group_id,
+                actor_user_id=actor_id,
+                allow_registered=True,
+            ),
+        )
+    except Exception:
+        logger.exception(
+            "No se pudo programar el envío del correo del remito registrado en orden de entrega",
+            extra={"order_id": order.get("id"), "group_id": group_id, "remito_number": document.get("remitoNumber")},
+        )
 
 
 def _delivery_remito_pdf_email_details(
@@ -6997,6 +7324,43 @@ try {{
     return {"status": "success", "rowsAffected": rows_affected}
 
 
+def bejerman_stuck_sdk_imports(company_key: Any = None) -> dict[str, Any]:
+    """Importaciones del SDK que Bejerman tiene trabadas en este momento (sólo lectura).
+
+    Devuelve `{"status": ..., "stuck": {...} | None}`. Nunca levanta: si la consulta no se
+    puede hacer, `status` lo dice, `stuck` queda en None y decide quien llama. Ver
+    `bejerman_import_watch` para el caso del 21/10/2026 que motivó esto.
+    """
+
+    outcome: dict[str, Any] = {}
+    try:
+        rows = _remote_bejerman_sql_csv(stuck_import_sql(), company_key=company_key, outcome=outcome)
+    except Exception:
+        logger.warning("bejerman_stuck_import_lookup_failed", extra={"company_key": company_key}, exc_info=True)
+        return {"status": "error", "stuck": None}
+    stuck = summarize_stuck_imports(rows)
+    if stuck:
+        logger.warning("bejerman_sdk_import_stuck", extra={"company_key": company_key, "stuck_import": stuck})
+    return {"status": _optional_text(outcome.get("status")) or "unknown", "stuck": stuck}
+
+
+def _raise_if_bejerman_import_stuck(company_key: Any, *, prefix: str) -> None:
+    """Corta la operación si Bejerman tiene una importación trabada.
+
+    Con el importador trabado, cualquier remito que se mande se queda esperando igual
+    que el anterior, y el que estaba en camino puede terminar de entrar en cualquier
+    momento: ni reemitir ni dar por no emitido tienen sentido hasta que se destrabe.
+    """
+
+    stuck = bejerman_stuck_sdk_imports(company_key).get("stuck")
+    if stuck:
+        raise DeliveryOrderError(
+            REMITO_IMPORT_IN_PROGRESS_CODE,
+            f"{prefix} {stuck_import_message(stuck)}",
+            status_code=409,
+        )
+
+
 def _remote_sales_recovery_records(
     bridge_request: dict[str, Any],
     compatibility: dict[str, Any],
@@ -7183,65 +7547,86 @@ def _recover_delivery_remito_after_emit_error(
     issue_date = normalize_date(bridge_request.get("issueDate")) or timezone.localdate().isoformat()
     candidates: list[dict[str, Any]] = []
     source = "bejerman_lookup_after_emit_error"
-    try:
-        response = client.list_comprobantes_ventas(
-            build_sales_filters(
-                compatibility["customerCode"],
-                issue_date,
-                issue_date,
-                profile.get("type") or compatibility["profile"]["type"],
-                profile.get("operation") or compatibility["profile"]["operation"],
-            )
-        )
-        candidates = [
-            record
-            for record in records_from_response(response)
-            if _same_point_of_sale(
-                first_value(record, ("Comprobante_PtoVenta", "PuntoVenta", "PtoVenta")),
-                profile.get("pointOfSale") or compatibility["profile"]["pointOfSale"],
-            )
-        ]
-    except Exception as lookup_exc:
-        logger.warning(
-            "bejerman_remito_recovery_lookup_failed",
-            extra={"group_id": group_id, "error": str(original_error), "lookup_error": str(lookup_exc)},
-            exc_info=True,
-        )
-        remote_lookup_outcome: dict[str, Any] = {}
-        candidates = _remote_sales_recovery_records(
+    sql_first_done = False
+    if _bejerman_remote_recovery_enabled():
+        # Con el SQL directo disponible, va primero. El listado del SDK
+        # (WSListarComprobantesJSON) está roto en esta instalación —«Invalid column name
+        # 'cvetop_Cod'»— y la búsqueda terminaba siempre en el SQL igual, pero después de
+        # pagar la llamada: con el SDK trabado eran 30 segundos de timeout justo cuando más
+        # hacía falta verificar (OE-00675, 21/10/2026).
+        sql_first_outcome: dict[str, Any] = {}
+        sql_first_rows = _remote_sales_recovery_records(
             bridge_request,
             compatibility,
             profile,
             group_id,
             issue_date,
-            lookup_outcome=remote_lookup_outcome,
+            lookup_outcome=sql_first_outcome,
         )
-        source = "bejerman_sql_recovery_after_sdk_lookup_error"
-        if not candidates and remote_lookup_outcome.get("status") != "success":
-            if lookup_outcome is not None:
-                lookup_outcome.update(
-                    {
-                        "status": "lookup_failed",
-                        "source": source,
-                        "detail": str(lookup_exc),
-                        "remoteLookupStatus": remote_lookup_outcome.get("status"),
-                    }
+        if sql_first_outcome.get("status") == "success":
+            candidates = sql_first_rows
+            source = "bejerman_sql_recovery"
+            sql_first_done = True
+    if not sql_first_done:
+        try:
+            response = client.list_comprobantes_ventas(
+                build_sales_filters(
+                    compatibility["customerCode"],
+                    issue_date,
+                    issue_date,
+                    profile.get("type") or compatibility["profile"]["type"],
+                    profile.get("operation") or compatibility["profile"]["operation"],
                 )
-            _record_bejerman_integration_attempt(
-                group_id,
-                order_ids or [],
-                actor_user_id,
-                "recovery_lookup",
-                status="lookup_failed",
-                request_payload={"bridgeRequest": bridge_request},
-                response_payload={
-                    "fallback": "sql_remote",
-                    "fallbackCandidateCount": 0,
-                    "remoteLookupStatus": remote_lookup_outcome.get("status"),
-                },
-                error_message=f"{original_error} | lookup: {lookup_exc}",
             )
-            return None
+            candidates = [
+                record
+                for record in records_from_response(response)
+                if _same_point_of_sale(
+                    first_value(record, ("Comprobante_PtoVenta", "PuntoVenta", "PtoVenta")),
+                    profile.get("pointOfSale") or compatibility["profile"]["pointOfSale"],
+                )
+            ]
+        except Exception as lookup_exc:
+            logger.warning(
+                "bejerman_remito_recovery_lookup_failed",
+                extra={"group_id": group_id, "error": str(original_error), "lookup_error": str(lookup_exc)},
+                exc_info=True,
+            )
+            remote_lookup_outcome: dict[str, Any] = {}
+            candidates = _remote_sales_recovery_records(
+                bridge_request,
+                compatibility,
+                profile,
+                group_id,
+                issue_date,
+                lookup_outcome=remote_lookup_outcome,
+            )
+            source = "bejerman_sql_recovery_after_sdk_lookup_error"
+            if not candidates and remote_lookup_outcome.get("status") != "success":
+                if lookup_outcome is not None:
+                    lookup_outcome.update(
+                        {
+                            "status": "lookup_failed",
+                            "source": source,
+                            "detail": str(lookup_exc),
+                            "remoteLookupStatus": remote_lookup_outcome.get("status"),
+                        }
+                    )
+                _record_bejerman_integration_attempt(
+                    group_id,
+                    order_ids or [],
+                    actor_user_id,
+                    "recovery_lookup",
+                    status="lookup_failed",
+                    request_payload={"bridgeRequest": bridge_request},
+                    response_payload={
+                        "fallback": "sql_remote",
+                        "fallbackCandidateCount": 0,
+                        "remoteLookupStatus": remote_lookup_outcome.get("status"),
+                    },
+                    error_message=f"{original_error} | lookup: {lookup_exc}",
+                )
+                return None
 
     candidates.sort(
         key=lambda record: (
@@ -7440,6 +7825,7 @@ def _finalize_delivery_remito_group(
                     bridge_request["issueDate"],
                 )
                 _sync_rental_devices_after_remito([completed_id], group_id, actor_user_id, full_number)
+                _apply_swap_after_remito([completed_id], group_id, actor_user_id, full_number)
         _record_bejerman_integration_attempt(
             group_id,
             ids,
@@ -7492,9 +7878,11 @@ def _finalize_delivery_remito_group(
             source="Orden de entrega",
             details=_delivery_remito_pdf_email_details(orders, profile, billing_required),
             actor_user_id=actor_user_id,
+            attachment_optional=bool(bridge_data.get("recoveredAfterError")),
             pdf_loader=lambda remito_group_id=group_id, actor_id=actor_user_id: get_remito_group_pdf(
                 remito_group_id,
                 actor_user_id=actor_id,
+                allow_registered=True,
             ),
         )
 
@@ -7804,11 +8192,11 @@ def _reconcile_existing_uncertain_remito_group(
         request_payload={"bridgeRequest": bridge_request},
         reason="reintento_sin_confirmacion_bejerman",
     )
-    raise DeliveryOrderError(
-        REMITO_REVIEW_REQUIRED_CODE,
-        "La emisión sigue sin confirmación clara en Bejerman. La orden queda en revisión para evitar duplicar stock.",
-        status_code=409,
-    )
+    message = "La emisión sigue sin confirmación clara en Bejerman. La orden queda en revisión para evitar duplicar stock."
+    stuck = _note_stuck_import_on_group(group_id, compatibility["companyKey"])
+    if stuck:
+        message = f"{message} {stuck_import_message(stuck)}"
+    raise DeliveryOrderError(REMITO_REVIEW_REQUIRED_CODE, message, status_code=409)
 
 
 def _orders_for_review_group(group: dict[str, Any], actor_user_id: int | None) -> list[dict[str, Any]]:
@@ -7934,6 +8322,194 @@ def verify_bejerman_remito_review(group_id: str, actor_user_id: int | None) -> d
         review_action="verify",
     )
     return result or {"success": True, "groupId": group_id, "reviewState": REMITO_REVIEW_STATE_BLOCKED}
+
+
+def _note_stuck_import_on_group(group_id: str, company_key: Any) -> dict[str, Any] | None:
+    """Si Bejerman tiene una importación trabada, la anota en el proceso y la devuelve."""
+
+    stuck = bejerman_stuck_sdk_imports(company_key).get("stuck")
+    if stuck and group_id:
+        _patch_remito_review_summary(
+            group_id,
+            {"bejermanImportStuck": {**stuck, "checkedAt": timezone.now().isoformat()}},
+        )
+    return stuck
+
+
+def _remito_group_failed_in_transport(group: dict[str, Any]) -> bool:
+    """¿El envío de este proceso se cortó en la comunicación, y no por un rechazo de Bejerman?
+
+    Se mira el error que dejó el envío (fase `sdk_error`) y no `last_error`: cada
+    verificación posterior lo pisa con sus propios textos y se pierde qué pasó de verdad.
+    """
+
+    group_id = _optional_text(group.get("id"))
+    if not group_id:
+        return False
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT error_message
+              FROM bejerman_integration_attempts
+             WHERE group_id = %s
+               AND phase = 'sdk_error'
+            """,
+            [group_id],
+        )
+        messages = [row[0] for row in cur.fetchall()]
+    return any(is_transport_failure_message(message) for message in messages)
+
+
+def _adopt_stamped_remito_if_emitted(
+    group: dict[str, Any],
+    orders: list[dict[str, Any]],
+    actor_user_id: int | None,
+) -> dict[str, Any] | None:
+    """Si Bejerman tiene el comprobante con el sello de este proceso, lo adopta.
+
+    Es la misma búsqueda de «Verificar en Bejerman», dentro de un savepoint: si no
+    encuentra nada (o no puede preguntar), lo que haya anotado se deshace y quien llama
+    sigue con lo suyo. Devuelve el resultado de la adopción, o None.
+    """
+
+    try:
+        with transaction.atomic():
+            result = _reconcile_existing_uncertain_remito_group(
+                group,
+                orders,
+                actor_user_id,
+                None,
+                review_action="verify",
+            )
+    except DeliveryOrderError as exc:
+        logger.info(
+            "bejerman_remito_stamped_lookup_without_adoption",
+            extra={"group_id": group.get("id"), "code": exc.code, "error": str(exc)},
+        )
+        return None
+    if result and _optional_text(result.get("remitoNumber")):
+        return result
+    return None
+
+
+def _unlocked_review_groups_for_orders(order_ids: list[str]) -> list[dict[str, Any]]:
+    """Procesos en revisión que soltaron estas órdenes para corregirlas y reemitirlas.
+
+    Después de «no se emitió» la orden queda sin vínculo con el proceso, así que una
+    emisión nueva desde la orden no lo veía: si el comprobante del intento anterior
+    estaba en camino, salía duplicado.
+    """
+
+    if not order_ids:
+        return []
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id
+              FROM bejerman_remito_groups
+             WHERE status = 'failed_review'
+               AND COALESCE(response_summary->>'reviewState', '') = ANY(%s)
+               AND COALESCE(response_summary->>'reissueInProgress', 'false') <> 'true'
+               AND EXISTS (
+                     SELECT 1
+                       FROM jsonb_array_elements_text(order_ids) AS o(order_id)
+                      WHERE o.order_id = ANY(%s)
+                   )
+             ORDER BY created_at DESC
+             LIMIT 5
+            """,
+            [
+                [REMITO_REVIEW_STATE_READY_FOR_CORRECTION, REMITO_REVIEW_STATE_READY_TO_REISSUE],
+                list(order_ids),
+            ],
+        )
+        group_ids = [str(row[0]) for row in cur.fetchall()]
+    groups = [_load_remito_group_row(group_id) for group_id in group_ids]
+    return [group for group in groups if group]
+
+
+def _adopt_remito_from_unlocked_review_groups(
+    order_ids: list[str],
+    actor_user_id: int | None,
+) -> dict[str, Any] | None:
+    """Antes de emitir otra vez, mirar si el intento que se dio por no emitido salió igual.
+
+    El 21/10/2026 la OE-00675 se marcó «no se emitió» a las 11:00 con la importación
+    todavía trabada adentro de Bejerman, y el RT 00004-00005520 entró a las 11:15: emitir
+    de nuevo desde la orden habría sacado un segundo RT con el mismo stock. Si aparece el
+    comprobante con el sello del intento anterior, se adopta en lugar de emitir. Si no
+    aparece pero Bejerman tiene una importación trabada, tampoco se emite: el remito nuevo
+    quedaría esperando igual y el anterior todavía puede entrar.
+    """
+
+    groups = _unlocked_review_groups_for_orders(order_ids)
+    if not groups:
+        return None
+    for group in groups:
+        try:
+            orders = _orders_for_review_group(group, actor_user_id)
+        except DeliveryOrderError:
+            continue
+        adopted = _adopt_stamped_remito_if_emitted(group, orders, actor_user_id)
+        if adopted:
+            return {**adopted, "adoptedFromPreviousAttempt": _optional_text(group.get("id"))}
+    _raise_if_bejerman_import_stuck(
+        groups[0].get("company_key"),
+        prefix="No se emitió el remito: un intento anterior de esta orden quedó sin confirmar.",
+    )
+    return None
+
+
+def _guard_not_emitted_resolution(
+    group: dict[str, Any],
+    orders: list[dict[str, Any]],
+    actor_user_id: int | None,
+    resolution: dict[str, Any],
+) -> dict[str, Any] | None:
+    """«No se emitió» es la palabra del operador contra lo que Bejerman no pudo confirmar.
+
+    Antes de aceptarla se mira Bejerman una vez más. Si tiene una importación trabada,
+    todavía no se puede saber: el comprobante puede entrar en cualquier momento. Si tiene
+    el comprobante con el sello de este proceso, se adopta, porque salió. Es lo que pasó
+    con la OE-00675 el 21/10/2026: «no se emitió» a las 11:00, RT 00004-00005520 a las
+    11:15. Devuelve el resultado de la adopción, o None para seguir con «no se emitió».
+    """
+
+    group_id = _optional_text(group.get("id"))
+    _raise_if_bejerman_import_stuck(
+        group.get("company_key"),
+        prefix="No se puede marcar como no emitido todavía.",
+    )
+    adopted = _adopt_stamped_remito_if_emitted(group, orders, actor_user_id)
+    if not adopted:
+        return None
+    remito_number = _optional_text(adopted.get("remitoNumber"))
+    ids = [order["id"] for order in orders]
+    _record_bejerman_integration_attempt(
+        group_id,
+        ids,
+        actor_user_id,
+        "review_resolved",
+        status="operator_not_emitted_rejected",
+        response_payload={**resolution, "remitoNumber": remito_number},
+        error_message=group.get("last_error"),
+    )
+    for order_id in ids:
+        create_event(
+            order_id,
+            actor_user_id,
+            "bejerman_remito_review_resolved",
+            metadata={"groupId": group_id, **resolution, "remitoNumber": remito_number, "notEmittedRejected": True},
+        )
+    return {
+        **adopted,
+        "operatorResolution": resolution,
+        "notEmittedRejected": True,
+        "detail": (
+            f"No se marcó como no emitido: Bejerman tiene el remito {remito_number} con el sello de "
+            "este proceso, y quedó cargado en la orden."
+        ),
+    }
 
 
 REMITO_REVIEW_RESOLUTION_ADOPT = "adopt"
@@ -8166,6 +8742,9 @@ def resolve_bejerman_remito_review(
     ids = [order["id"] for order in orders]
 
     if decision == REMITO_REVIEW_RESOLUTION_NOT_EMITTED:
+        adopted = _guard_not_emitted_resolution(group, orders, actor_user_id, resolution)
+        if adopted is not None:
+            return adopted
         result = _prepare_remito_group_for_correction(group, ids, actor_user_id)
         _patch_remito_review_summary(
             _optional_text(group_id),
@@ -8358,6 +8937,9 @@ def reissue_corrected_bejerman_remito_review(
         if reconciled and _optional_text(reconciled.get("reviewState")) != "confirmed_not_imported":
             completed = True
             return reconciled
+        # No se encontró el comprobante, pero si el importador de Bejerman está trabado el
+        # intento anterior todavía puede entrar, y el nuevo se quedaría esperando igual.
+        _raise_if_bejerman_import_stuck(group.get("company_key"), prefix="No se reemitió el remito.")
         # La conciliación necesita el snapshot enviado. Una vez confirmado que
         # no se importó, la comparación debe usar la orden corregida actual.
         # Reutilizar los items congelados ocultaba cambios de cantidad o partida.
@@ -8374,7 +8956,14 @@ def reissue_corrected_bejerman_remito_review(
         )
         current = _current_review_comprobante(group, orders, actor_user_id, payload)
         previous_signature = _attempted_comprobante_signature(group)
-        if not sale_print_split_required and (not previous_signature or current["signature"] == previous_signature):
+        # Exigir un comprobante distinto tiene sentido cuando Bejerman rechazó los datos.
+        # Si el envío se cortó en la comunicación (un timeout) y quedó confirmado que no
+        # entró, reenviar el mismo comprobante es exactamente lo que corresponde.
+        if (
+            not sale_print_split_required
+            and (not previous_signature or current["signature"] == previous_signature)
+            and not _remito_group_failed_in_transport(group)
+        ):
             _patch_remito_review_summary(
                 _optional_text(group_id),
                 {
@@ -8910,6 +9499,19 @@ def generate_bejerman_remito(
             refresh_delivery_order_article_partida_flags(order, actor_user_id, strict=True, action="emitir el remito")
             for order in orders
         ]
+    elif _orders_override is None:
+        # La orden quedó libre porque un intento anterior se dio por no emitido. Antes de
+        # emitir otro remito, confirmar que ese intento no salió igual.
+        adopted_previous = _adopt_remito_from_unlocked_review_groups(ids, actor_user_id)
+        if adopted_previous is not None:
+            return adopted_previous
+    if _orders_override is None and "swap" in selected_delivery_types:
+        # La toma de los equipos recibidos se aplica sola cuando el RT queda confirmado: lo
+        # que después podría hacerla fallar se controla acá, antes de que salga el RT.
+        from .delivery_order_swaps import assert_swap_ready_for_remito
+
+        for order in orders:
+            assert_swap_ready_for_remito(order, actor_user_id=actor_user_id)
     if not _skip_print_split:
         original_ids = list(dict.fromkeys(order["id"] for order in orders))
         virtual_orders = _split_remito_orders_for_printing(orders, actor_user_id)
@@ -9218,6 +9820,13 @@ def generate_bejerman_remito(
                 )
                 if detail:
                     message = f"{message} Detalle Bejerman: {detail}"
+                # Un timeout no es un rechazo: el comprobante puede seguir entrando. Si es
+                # porque el importador está trabado, que el operador lo sepa ya, antes de
+                # decidir nada sobre este remito (OE-00675, 21/10/2026).
+                if is_transport_failure_message(detail):
+                    stuck = _note_stuck_import_on_group(group_id, compatibility["companyKey"])
+                    if stuck:
+                        message = f"{message} {stuck_import_message(stuck)}"
                 raise DeliveryOrderError(
                     REMITO_REVIEW_REQUIRED_CODE,
                     message,
@@ -9482,7 +10091,12 @@ def _effective_remito_pdf_customer_code(
     )
 
 
-def get_remito_group_pdf(group_id: str, actor_user_id: int | None = None) -> tuple[bytes, str, str]:
+def get_remito_group_pdf(
+    group_id: str,
+    actor_user_id: int | None = None,
+    *,
+    allow_registered: bool = False,
+) -> tuple[bytes, str, str]:
     started_at = time.monotonic()
     with connection.cursor() as cur:
         cur.execute(
@@ -9504,9 +10118,46 @@ def get_remito_group_pdf(group_id: str, actor_user_id: int | None = None) -> tup
         summary = row.get("response_summary") if isinstance(row.get("response_summary"), dict) else {}
         raise BillingError("REMITO_FAILED", _optional_text(summary.get("error")) or "No se pudo emitir el remito Bejerman", status_code=409)
     summary = _json_object(row.get("response_summary"))
-    if is_registered_remito_summary(summary):
+    is_registered_or_existing = (
+        is_registered_remito_summary(summary)
+        or bool(summary.get("existingBejermanRemito"))
+        or _optional_text(summary.get("documentMode")) == "existing"
+    )
+    if is_registered_remito_summary(summary) and not allow_registered:
         raise registered_remito_no_pdf_error(
             row.get("remito_number") or summary.get("manualRemitoNumber") or summary.get("manual_remito_number")
+        )
+    if allow_registered and is_registered_or_existing:
+        company_key = _company_key_for_remito_group(group_id, row.get("response_summary"), row.get("company_key"))
+        filename = f"remito-{row.get('remito_number') or group_id}.pdf".replace("/", "-")
+        comprobante = comprobante_from_emission(summary)
+        if comprobante:
+            pdf_bytes = _render_remito_pdf_bytes(comprobante, company_key, allow_remote_pm_lookup=False)
+            if pdf_bytes:
+                return pdf_bytes, "application/pdf", filename
+        raw_summary = _json_object(summary.get("raw"))
+        customer_code = _effective_remito_pdf_customer_code(group_id, row, raw_summary)
+        client = BejermanSDKClient(company_key=company_key, actor_user_id=actor_user_id)
+        reference = BejermanPdfReference(
+            type=_optional_text(row.get("comprobante_tipo")),
+            number=_optional_text(row.get("comprobante_numero")),
+            letter=_optional_text(row.get("comprobante_letra")) or "R",
+            point_of_sale=_optional_text(row.get("comprobante_pto_venta")),
+            issue_date=_local_remito_issue_date(row, raw_summary),
+            customer_code=customer_code,
+        )
+        pdf_copy, _ = probe_comprobante_pdf_copy(
+            client,
+            reference,
+            interactive=True,
+            allow_directory_scan=True,
+        )
+        if pdf_copy:
+            return pdf_copy, "application/pdf", filename
+        raise BillingError(
+            "BEJERMAN_PDF_NOT_FOUND",
+            f"No se encontró el PDF del remito {row.get('remito_number') or group_id} en Bejerman.",
+            status_code=404,
         )
     has_document_reference = bool(row.get("comprobante_numero") and row.get("comprobante_pto_venta"))
     if row.get("status") not in REMITO_GROUP_PDF_REFERENCE_STATUSES or not has_document_reference:

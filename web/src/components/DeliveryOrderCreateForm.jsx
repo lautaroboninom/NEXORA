@@ -23,9 +23,12 @@ import {
   deliveryOrderSelectedRentalKeys,
   deliveryOrderSplitRentalLots,
   deliveryOrderUsedPartidaKeys,
+  activeReceivedDevices,
+  isSwapOrder,
 } from "../lib/delivery-orders";
 import { applyPartidasMasivas } from "../lib/partidas-masivas.js";
 import DeliveryOrderPartidasMasivas from "./DeliveryOrderPartidasMasivas.jsx";
+import DeliveryOrderSwapDevices from "./DeliveryOrderSwapDevices.jsx";
 
 const BEJERMAN_COMPANIES = [
   { key: "SEPID", label: "SEPID" },
@@ -50,6 +53,7 @@ const ARTICLE_SEARCH_MIN_CHARS = 2;
 const RENTAL_SEARCH_DEBOUNCE_MS = 350;
 const REMITO_PROFILE_BY_TYPE = {
   sale: "RT / MC / VAL",
+  swap: "RT / MC / VAL",
   rental: "RTA / ALQ / STL",
   demo: "RTN / DEMO / VAL",
   service_release: "RSS / REP / STC",
@@ -122,8 +126,42 @@ const initialForm = (defaultSellerCode = "") => {
     commercialCondition: "",
     rawPedido: "",
     items: [emptyItem("ARS")],
+    // Cambio de equipos: OS del cliente que se reciben en parte de pago.
+    receivedDevices: [],
   };
 };
+
+// Lo que llega desde la OS ("Crear orden de cambio con esta OS"): cliente, empresa y la OS.
+function formFromPrefill(prefill, defaultSellerCode = "") {
+  const base = initialForm(defaultSellerCode);
+  if (!prefill) return base;
+  const customerName = clean(prefill.customerName);
+  return {
+    ...base,
+    deliveryType: clean(prefill.deliveryType) || base.deliveryType,
+    customerId: prefill.customerId ? String(prefill.customerId) : "",
+    customerName,
+    customerSearch: customerName,
+    companyKey: normalizeCompanyKey(prefill.companyKey || base.companyKey),
+    receivedDevices: Array.isArray(prefill.receivedDevices) ? prefill.receivedDevices : [],
+  };
+}
+
+function receivedDeviceForForm(device) {
+  return {
+    id: clean(device?.id),
+    ingresoId: device?.ingresoId,
+    destino: clean(device?.destino),
+    numeroInternoMg: clean(device?.numeroInternoMg),
+    osLabel: clean(device?.osLabel),
+    equipmentLabel: clean(device?.equipmentLabel),
+    equipmentSerial: clean(device?.equipmentSerial),
+    equipmentInternalNumber: clean(device?.equipmentInternalNumber),
+    status: clean(device?.status),
+    applyError: clean(device?.applyError),
+    sortOrder: device?.sortOrder ?? 0,
+  };
+}
 
 const customerDisplayMeta = (customer) =>
   [
@@ -445,6 +483,7 @@ function formFromOrder(order, defaultSellerCode = "") {
     commercialCondition: clean(order.commercialCondition),
     rawPedido: clean(order.rawPedido),
     items,
+    receivedDevices: activeReceivedDevices(order).map(receivedDeviceForForm),
   };
 }
 
@@ -508,13 +547,18 @@ export default function DeliveryOrderCreateForm({
   partidasSubmitRequiresAll = true,
   onPartidasSubmit = null,
   canEditItemDiscounts = false,
+  prefill = null,
 }) {
   const { user } = useAuth();
   const currentUserSellerCode =
     clean(user?.rol).toLowerCase() === "ventas" ? normalizeSellerCode(user?.bejermanSellerCode?.code) : "";
   const isEdit = Boolean(initialOrder?.id);
   const isPartidasMode = typeof onPartidasSubmit === "function";
-  const initialFormState = formFromOrder(initialOrder, currentUserSellerCode);
+  const formForProps = () =>
+    !initialOrder?.id && prefill
+      ? formFromPrefill(prefill, currentUserSellerCode)
+      : formFromOrder(initialOrder, currentUserSellerCode);
+  const initialFormState = formForProps();
   const [customers, setCustomers] = useState([]);
   const [form, setForm] = useState(() => initialFormState);
   const [depositCode, setDepositCode] = useState(() => depositFromForm(initialFormState));
@@ -577,7 +621,7 @@ export default function DeliveryOrderCreateForm({
     (!isEdit || PLANNING_STATUSES.has(clean(initialOrder?.status)));
 
   useEffect(() => {
-    const nextForm = formFromOrder(initialOrder, currentUserSellerCode);
+    const nextForm = formForProps();
     setForm(nextForm);
     setDepositCode(depositFromForm(nextForm));
     setPartidasOpenByItem(partidasOpenStateForForm(nextForm, partidasRequired || partidasOpenByDefault));
@@ -808,6 +852,10 @@ export default function DeliveryOrderCreateForm({
               : current.items,
         };
       }
+      if (field === "companyKey") {
+        // Las OS recibidas tienen que estar en el STR de la misma empresa que la orden.
+        return { ...current, companyKey: value, receivedDevices: [] };
+      }
       return { ...current, [field]: value };
     });
   };
@@ -831,6 +879,9 @@ export default function DeliveryOrderCreateForm({
       customerId: String(customer.id || ""),
       customerName: customer.razon_social || customer.nombre || "",
       customerSearch: customer.razon_social || customer.nombre || "",
+      // Los equipos recibidos tienen que ser del cliente de la orden.
+      receivedDevices:
+        String(customer.id || "") === String(current.customerId || "") ? current.receivedDevices : [],
     }));
     setCustomerSearchOpen(false);
     setCustomerActiveIndex(0);
@@ -1613,6 +1664,15 @@ export default function DeliveryOrderCreateForm({
       setError("Cargue al menos un renglón de artículo o detalle.");
       return;
     }
+    const isSwap = isSwapOrder(form.deliveryType);
+    if (isSwap && !form.customerId) {
+      setError("El cambio de equipos necesita un cliente registrado: los equipos que se reciben tienen que estar a su nombre.");
+      return;
+    }
+    if (isSwap && !form.receivedDevices.length) {
+      setError("Elegí al menos un equipo que se recibe en parte de pago.");
+      return;
+    }
 
     const effectiveSellerCode = isRental ? RENTAL_SELLER_CODE : normalizeSellerCode(form.sellerCode);
     const payload = {
@@ -1633,6 +1693,15 @@ export default function DeliveryOrderCreateForm({
       commercialExchangeRate: clean(form.commercialExchangeRate) || null,
       commercialCondition: clean(form.commercialCondition) || null,
       items,
+      ...(isSwap
+        ? {
+          receivedDevices: form.receivedDevices.map((device) => ({
+            ingresoId: Number(device.ingresoId),
+            destino: clean(device.destino) || null,
+            numeroInternoMg: clean(device.destino) === "mg" ? clean(device.numeroInternoMg) : "",
+          })),
+        }
+        : {}),
     };
 
     setSaving(true);
@@ -1680,6 +1749,7 @@ export default function DeliveryOrderCreateForm({
             disabled={headerDisabled}
           >
             <option value="sale">Venta</option>
+            <option value="swap">Cambio de equipos (venta con parte de pago)</option>
             <option value="rental">Alquiler</option>
             <option value="demo">Demo</option>
           </select>
@@ -1706,6 +1776,8 @@ export default function DeliveryOrderCreateForm({
                 ...current,
                 customerId: "",
                 customerSearch: event.target.value,
+                // Sin cliente elegido no hay equipos recibidos: tienen que ser suyos.
+                receivedDevices: [],
               }));
               setCustomerActiveIndex(0);
               setCustomerSearchOpen(true);
@@ -1883,9 +1955,28 @@ export default function DeliveryOrderCreateForm({
         </label>
       </div>
 
+      {isSwapOrder(form.deliveryType) && !isPartidasMode ? (
+        <DeliveryOrderSwapDevices
+          customerId={form.customerId}
+          companyKey={effectiveCompanyKey}
+          orderId={initialOrder?.id || ""}
+          value={form.receivedDevices}
+          onChange={(next) => setForm((current) => ({ ...current, receivedDevices: next }))}
+          disabled={headerDisabled}
+          items={form.items}
+          remitoGeneralLegend={form.remitoGeneralLegend}
+        />
+      ) : null}
+
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-gray-900">{isRental ? "Artículos de alquiler" : "Artículos"}</h3>
+          <h3 className="text-sm font-semibold text-gray-900">
+            {isRental
+              ? "Artículos de alquiler"
+              : isSwapOrder(form.deliveryType)
+                ? "Equipos y artículos que entregamos (venta)"
+                : "Artículos"}
+          </h3>
           <div className="flex flex-wrap items-center gap-2">
             <label className="flex items-center gap-2 text-xs text-gray-600">
               <span className="uppercase">Depósito</span>

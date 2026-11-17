@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import logging
 from collections import OrderedDict
@@ -55,9 +56,17 @@ def queue_notification_email(
     attachment_kind: str = "",
     attachment_reference: str = "",
     attachment_context: dict[str, Any] | None = None,
+    inline_attachment: dict[str, Any] | None = None,
     max_attempts: int = 12,
     reactivate_failed: bool = True,
 ) -> dict[str, Any]:
+    """Encola un correo por destinatario, sin duplicar el mismo aviso.
+
+    `inline_attachment` (`{"filename", "content_type", "content"}`, con `content` en bytes) es un
+    adjunto chico que se arma al encolar —la planilla de un alta de equipos propios— y viaja en el
+    contexto del correo. Los adjuntos que se generan al enviar (PDFs de remitos y presupuestos) siguen
+    yendo por `attachment_kind`.
+    """
     clean_notification_key = _clean(notification_key)
     clean_dedupe_key = _clean(dedupe_key)
     clean_attachment_kind = _clean(attachment_kind)
@@ -68,6 +77,10 @@ def queue_notification_email(
         raise ValueError(f"Tipo de adjunto inválido: {clean_attachment_kind}")
     if clean_attachment_kind and not _clean(attachment_reference):
         raise ValueError("attachment_reference es obligatorio cuando hay adjunto.")
+    if inline_attachment and clean_attachment_kind:
+        raise ValueError("Un correo lleva un adjunto generado al enviar o uno en línea, no los dos.")
+    if inline_attachment and not (inline_attachment.get("content") and _clean(inline_attachment.get("filename"))):
+        raise ValueError("El adjunto en línea necesita contenido y nombre de archivo.")
     if not clean_recipients:
         return {"queued": 0, "reactivated": 0, "duplicates": 0, "delivery_ids": []}
 
@@ -78,6 +91,12 @@ def queue_notification_email(
     context_payload = dict(attachment_context or {})
     if html_body:
         context_payload["html_body"] = str(html_body)
+    if inline_attachment:
+        context_payload["inline_attachment"] = {
+            "filename": _clean(inline_attachment.get("filename")),
+            "content_type": _clean(inline_attachment.get("content_type")) or "application/octet-stream",
+            "content_base64": base64.b64encode(bytes(inline_attachment["content"])).decode("ascii"),
+        }
     context_text = json.dumps(context_payload, ensure_ascii=False, default=str)
     attempts = max(1, min(50, int(max_attempts or 12)))
 
@@ -335,21 +354,41 @@ def _delivery_context(delivery: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _inline_attachment(context: dict[str, Any]) -> tuple[bytes, str, str] | None:
+    """El adjunto armado al encolar, si el correo trae uno (ver `queue_notification_email`)."""
+    inline = context.get("inline_attachment")
+    if not isinstance(inline, dict) or not inline.get("content_base64"):
+        return None
+    return (
+        base64.b64decode(inline["content_base64"]),
+        _clean(inline.get("content_type")) or "application/octet-stream",
+        _clean(inline.get("filename")) or "adjunto",
+    )
+
+
 def _attachment_for_delivery(delivery: dict[str, Any]) -> tuple[bytes, str, str] | None:
     kind = _clean(delivery.get("attachment_kind"))
     reference = _clean(delivery.get("attachment_reference"))
     context = _delivery_context(delivery)
     if not kind:
-        return None
+        return _inline_attachment(context)
     try:
         if kind == "delivery_remito_group":
             from .bejerman_delivery import get_remito_group_pdf
 
-            return get_remito_group_pdf(reference, actor_user_id=context.get("actor_user_id"))
+            return get_remito_group_pdf(
+                reference,
+                actor_user_id=context.get("actor_user_id"),
+                allow_registered=True,
+            )
         if kind == "ingress_remito":
             from .bejerman_ris import _load_ingress_remito_pdf_attachment
 
             return _load_ingress_remito_pdf_attachment(int(reference), context.get("actor_user_id"))
+        if kind == "rental_remito":
+            from .bejerman_rental_remito import _load_rental_remito_pdf_attachment
+
+            return _load_rental_remito_pdf_attachment(int(reference), actor_user_id=context.get("actor_user_id"))
         if kind == "service_order_billing":
             from .service_order_billing import render_service_order_billing_pdf
 
@@ -384,10 +423,17 @@ def _send_delivery(delivery: dict[str, Any], attachment: tuple[bytes, str, str] 
     context = _delivery_context(delivery)
     html_body = str(context.get("html_body") or "").strip()
 
+    body_text = str(delivery.get("body") or "")
+    if not attachment and "Se adjunta el PDF emitido por Bejerman." in body_text:
+        body_text = body_text.replace(
+            "Se adjunta el PDF emitido por Bejerman.",
+            "Comprobante registrado o asociado en NEXORA (sin copia PDF en carpeta).",
+        )
+
     def _message(connection_obj=None) -> EmailMessage:
         message = EmailMessage(
             delivery.get("subject") or "",
-            delivery.get("body") or "",
+            body_text,
             getattr(settings, "DEFAULT_FROM_EMAIL", None),
             [delivery.get("recipient")],
             connection=connection_obj,

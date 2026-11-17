@@ -14,6 +14,7 @@ from ..bejerman_purchase_entries import (
     discard_purchase_entry,
     emit_purchase_entry,
     get_purchase_entry,
+    is_repuestos_purchase_entry,
     list_purchase_articles,
     list_purchase_entries,
     list_purchase_history,
@@ -27,7 +28,8 @@ from ..bejerman_purchase_entries import (
     validate_purchase_entry,
     verify_purchase_entry,
 )
-from ..permissions import MappedPermissionGuard
+from ..permissions import MappedPermissionGuard, user_has_permission
+from .repuestos_views import _can_manage_repuestos
 
 
 def _actor_id(request):
@@ -40,8 +42,36 @@ def _error_response(exc: Exception):
     raise exc
 
 
+class BejermanPurchaseScopedPermission(MappedPermissionGuard):
+    """Administrar repuestos permite sus compras; mercadería conserva su permiso.
+
+    Las compras de repuestos las registra jefatura o el técnico habilitado por 24 h
+    desde la página de Repuestos, o sin vencimiento desde sus permisos; el permiso de
+    gestión solo no alcanza.
+    """
+    def has_permission(self, request, view):
+        if super().has_permission(request, view):
+            return True
+        if not _can_manage_repuestos(getattr(request, "user", None)):
+            return False
+        if not user_has_permission(request, "action.spare_parts.manage"):
+            return False
+        name = view.__class__.__name__
+        if name in {"BejermanPurchaseProvidersView", "BejermanPurchaseArticlesView"}:
+            return request.method == "GET" and request.query_params.get("companyKey", "SEPID") == "SEPID"
+        if name == "BejermanPurchaseEntriesView":
+            source = request.query_params if request.method == "GET" else request.data
+            return source.get("origin") == "repuestos" and source.get("companyKey", "SEPID") == "SEPID"
+        if name not in {
+            "BejermanPurchaseEntryDetailView", "BejermanPurchaseEntryValidateView",
+            "BejermanPurchaseEntryEmitView", "BejermanPurchaseEntryVerifyView",
+        }:
+            return False
+        return is_repuestos_purchase_entry(view.kwargs.get("entry_id", ""))
+
+
 class BejermanPurchasePermissionMixin:
-    permission_classes = [permissions.IsAuthenticated, MappedPermissionGuard]
+    permission_classes = [permissions.IsAuthenticated, BejermanPurchaseScopedPermission]
 
 
 class BejermanPurchaseProvidersView(BejermanPurchasePermissionMixin, APIView):

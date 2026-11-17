@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from django.db import connection
+from django.db import connection, transaction
 
 from .bejerman_sync import enqueue_stock_transfer_for_ingreso, ingreso_targets_rental_stock
 from .constants import is_rental_shelf_location_name
@@ -37,6 +37,7 @@ __all__ = [
     "ingreso_is_ready_for_rental_shelf",
     "rental_shelf_location",
     "move_ingreso_to_rental_shelf",
+    "move_ingreso_to_rental_shelf_on_commit",
 ]
 
 
@@ -143,3 +144,31 @@ def move_ingreso_to_rental_shelf(ingreso_id: int, *, actor_user_id: int | None =
         result["stock_error"] = str(exc)
 
     return result
+
+
+def move_ingreso_to_rental_shelf_on_commit(ingreso_id: int, *, actor_user_id: int | None = None) -> bool:
+    """Programa el pase a la estantería del equipo que pasó a ser nuestro con la OS terminada.
+
+    Lo usan el alta de MG y la toma en parte de pago con destino parque propio. Si la OS ya
+    estaba reparada, ninguna de las acciones que hacen el pase ("Marcar reparado", el "No
+    aplica" del presupuesto) va a volver a pasar: el equipo quedaba en el Taller y en STR,
+    a la vista en "Listos para liberar" como si fuera de un cliente (OS 29312 y 29314).
+
+    Corre recién cuando confirma la transacción de quien llama: `move_ingreso_to_rental_shelf`
+    atrapa sus propios errores, y un error de SQL atrapado adentro de una transacción la deja
+    abortada. Si la transacción se deshace, el pase no se hace. Devuelve si quedó programado.
+    """
+    if not ingreso_is_ready_for_rental_shelf(ingreso_id):
+        return False
+
+    def mover() -> None:
+        try:
+            move_ingreso_to_rental_shelf(ingreso_id, actor_user_id=actor_user_id)
+        except Exception:
+            logger.exception(
+                "No se pudo pasar a la estantería el equipo que pasó a ser propio",
+                extra={"ingreso_id": ingreso_id},
+            )
+
+    transaction.on_commit(mover)
+    return True

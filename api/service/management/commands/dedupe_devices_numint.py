@@ -104,9 +104,9 @@ class Command(BaseCommand):
                       FROM (
                         SELECT d.id, d.marca_id, d.model_id, d.customer_id, d.numero_interno,
                                UPPER(REGEXP_REPLACE(COALESCE(d.numero_interno,''),
-                                 '^(MG|NM|NV|CE)\s*(\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS numint_norm
+                                 '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS numint_norm
                           FROM devices d
-                         WHERE d.numero_interno ~* '^(MG|NM|NV|CE)\s*\d{1,4}$'
+                         WHERE d.numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$'
                       ) s
                      GROUP BY numint_norm
                      HAVING COUNT(*) > 1

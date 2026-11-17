@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Navigate, useLocation } from "react-router-dom";
 import {
   AlertTriangle,
@@ -17,7 +17,6 @@ import {
   getBillingCustomers,
   getBillingDocumentPdfBlob,
   getBillingDocuments,
-  getBillingRemitos,
   getDeliveryOrder,
   getDeliveryOrders,
   postDeliveryOrderBillingPostponement,
@@ -29,6 +28,7 @@ import {
 import { openPrintablePdf, PDF_REPRINT_STEPS, reservePdfWindow, waitForPdfBlob } from "../lib/pdf";
 import { useAuth } from "../context/AuthContext";
 import { can, PERMISSION_CODES } from "../lib/permissions";
+import RemitosBrowser from "../components/RemitosBrowser.jsx";
 import DeliveryOrderCommercialCorrectionModal from "../components/DeliveryOrderCommercialCorrectionModal.jsx";
 import { remitoDocumentNumber } from "../lib/remitos";
 import {
@@ -69,15 +69,6 @@ const BILLING_SORT_OPTIONS = [
   { value: "numero", label: "Número" },
   { value: "total", label: "Total" },
 ];
-const REMITO_SORT_OPTIONS = [
-  { value: "fecha", label: "Fecha" },
-  { value: "cliente", label: "Cliente" },
-  { value: "codigo", label: "Código" },
-  { value: "tipo", label: "Tipo" },
-  { value: "operacion", label: "Operación" },
-  { value: "numero", label: "Número" },
-  { value: "total", label: "Total" },
-];
 const PENDING_BILLING_PAGE_SIZE = 200;
 const BILLING_COMPANY_BY_POINT_OF_SALE = {
   "00004": "SEPID",
@@ -91,28 +82,6 @@ const EMPTY_PAGINATION = {
   hasNextPage: false,
   hasPreviousPage: false,
 };
-const BEJERMAN_COMPANY_OPTIONS = [
-  { value: "SEPID", label: "SEPID SA" },
-  { value: "MGBIO", label: "MG BIO" },
-  { value: "TEST", label: "Empresa de prueba" },
-];
-const REMITO_TYPE_OPTIONS = [
-  { value: "RT", label: "RT - Venta" },
-  { value: "RTA", label: "RTA - Alquiler" },
-  { value: "RTN", label: "RTN - Demo" },
-  { value: "RSS", label: "RSS - Servicio técnico" },
-  { value: "RIS", label: "RIS - Ingreso servicio" },
-  { value: "RDA", label: "RDA - Retorno alquiler" },
-  { value: "RDN", label: "RDN - Retorno demo" },
-];
-const REMITO_OPERATION_OPTIONS = [
-  { value: "MC", label: "MC - Mercadería" },
-  { value: "REP", label: "REP - Reparación" },
-  { value: "ALQ", label: "ALQ - Alquiler" },
-  { value: "DEMO", label: "DEMO - Demostración" },
-  { value: "BUSO", label: "BUSO - Venta bien de uso" },
-  { value: "FAB", label: "FAB - Fabricación" },
-];
 const REMITO_LOCATION_LABELS = {
   recepcion: "Recepción",
   oficina: "Oficina",
@@ -607,13 +576,6 @@ function canCorrectCommercialTerms(user, order) {
   return can(user, PERMISSION_CODES.ACTION_DELIVERY_ORDER_CORRECT_COMMERCIAL_TERMS) && hasPendingBilling(order);
 }
 
-function remitoOperationLabel(item) {
-  const code = valueOf(item, ["operationCode", "tipoOperacion"]);
-  const label = valueOf(item, ["operationLabel", "origin"]);
-  if (code && label && !String(label).startsWith(code)) return `${code} - ${label}`;
-  return label || code || "-";
-}
-
 function initialRemitoPdfState() {
   return {
     open: false,
@@ -774,10 +736,21 @@ function DeliveryOrderItemsTable({ order }) {
   );
 }
 
+function commercialCorrectionLabel(order) {
+  const correction = order?.lastCommercialCorrection;
+  if (!clean(correction?.correctedAt)) return "";
+  const actor = clean(correction?.actorName);
+  const when = formatDateTime(correction.correctedAt);
+  return actor ? `${when} por ${actor}` : when;
+}
+
 function DeliveryOrderBillingDetails({ order, showItems = true }) {
   if (!order) return null;
   const totals = deliveryOrderItemsTotals(order);
-  const commercial = deliveryOrderCommercialLabel(order);
+  // El plazo y el TC van en campos propios: se corrigen después del remito y
+  // Cobranzas factura con los valores vigentes en NEXORA.
+  const commercial = deliveryOrderCommercialLabel(order, { includeTerms: false });
+  const correction = commercialCorrectionLabel(order);
   const source = deliveryOrderSourceLabel(order);
   const printUrl = remitoPrintUrl(order);
 
@@ -796,6 +769,9 @@ function DeliveryOrderBillingDetails({ order, showItems = true }) {
         <DetailItem label="Ubicación del remito" value={remitoLocationLabel(order.remitoLocation)} />
         <DetailItem label="Total estimado" value={formatOrderTotalsAmount(totals, "total")} />
         <DetailItem label="Comercial" value={commercial || "-"} />
+        <DetailItem label="Plazo comercial" value={clean(order.commercialDeadline) || "-"} />
+        <DetailItem label="TC" value={clean(order.commercialExchangeRate) || "-"} />
+        {correction && <DetailItem label="Última corrección comercial" value={correction} />}
         <DetailItem label="Origen" value={source || "-"} />
         {printUrl && (
           <DetailItem label="Remito emitido">
@@ -955,19 +931,6 @@ export default function Billing() {
   const [pagination, setPagination] = useState(EMPTY_PAGINATION);
   const [page, setPage] = useState(1);
   const [documentSort, setDocumentSort] = useQueryState("sort_facturacion", "");
-  const [selectedRemitoCode, setSelectedRemitoCode] = useState("");
-  const [remitoFilters, setRemitoFilters] = useState({
-    companyKey: "SEPID",
-    dateFrom: "",
-    dateTo: "",
-    remitoType: "",
-    operationType: "",
-    search: "",
-  });
-  const [remitos, setRemitos] = useState([]);
-  const [remitosPagination, setRemitosPagination] = useState(EMPTY_PAGINATION);
-  const [remitoPage, setRemitoPage] = useState(1);
-  const [remitoSort, setRemitoSort] = useQueryState("sort_remitos", "");
   const [pendingOrders, setPendingOrders] = useState([]);
   const [postponedOrders, setPostponedOrders] = useState([]);
   const [pendingListComplete, setPendingListComplete] = useState(false);
@@ -976,7 +939,6 @@ export default function Billing() {
   const [selectedPendingOrderId, setSelectedPendingOrderId] = useState("");
   const [pendingDetailOrder, setPendingDetailOrder] = useState(null);
   const [documentsLoading, setDocumentsLoading] = useState(false);
-  const [remitosLoading, setRemitosLoading] = useState(false);
   const [pendingLoading, setPendingLoading] = useState(false);
   const [postponedLoading, setPostponedLoading] = useState(false);
   const [savingInvoice, setSavingInvoice] = useState(false);
@@ -992,7 +954,6 @@ export default function Billing() {
   const [error, setError] = useState("");
   const [documentsWarning, setDocumentsWarning] = useState("");
   const [remitoError, setRemitoError] = useState("");
-  const [remitoWarning, setRemitoWarning] = useState("");
   const [remitoPdf, setRemitoPdf] = useState(initialRemitoPdfState);
   const [loadingDocumentPdfId, setLoadingDocumentPdfId] = useState("");
   const [loadingRemitoPdfId, setLoadingRemitoPdfId] = useState("");
@@ -1055,11 +1016,6 @@ export default function Billing() {
     return typed;
   };
 
-  const remitoCustomerOptions = useMemo(
-    () => customers.filter((customer) => clean(customer.bejermanCustomerCode)),
-    [customers]
-  );
-
   useEffect(() => {
     setCustomerActiveIndex((current) => Math.min(current, Math.max(customerSuggestions.length - 1, 0)));
   }, [customerSuggestions.length]);
@@ -1092,37 +1048,6 @@ export default function Billing() {
       setPagination(EMPTY_PAGINATION);
     } finally {
       setDocumentsLoading(false);
-    }
-  };
-
-  const loadRemitos = async (
-    customerCode = selectedRemitoCode,
-    pageNumber = remitoPage,
-    sortValue = remitoSort
-  ) => {
-    const code = clean(customerCode);
-    setRemitosLoading(true);
-    try {
-      const params = {
-        ...remitoFilters,
-        page: pageNumber,
-        pageSize: BILLING_PAGE_SIZE,
-        sort: sortValue || undefined,
-      };
-      if (code) params.customerCode = code;
-      const data = await getBillingRemitos(params);
-      setRemitos(Array.isArray(data?.items) ? data.items : []);
-      setRemitosPagination(data?.pagination || EMPTY_PAGINATION);
-      setRemitoPage(data?.pagination?.page || pageNumber);
-      setRemitoError("");
-      setRemitoWarning(clean(data?.warning));
-    } catch (err) {
-      setRemitoError(err?.message || "No se pudieron consultar los remitos.");
-      setRemitoWarning("");
-      setRemitos([]);
-      setRemitosPagination(EMPTY_PAGINATION);
-    } finally {
-      setRemitosLoading(false);
     }
   };
 
@@ -1169,13 +1094,14 @@ export default function Billing() {
   };
 
   useEffect(() => {
+    if (isRemitosRoute) return;
     getBillingCustomers()
       .then((data) => {
         const items = Array.isArray(data?.items) ? data.items : [];
         setCustomers(items);
       })
       .catch((err) => setError(err?.message || "No se pudieron cargar clientes."));
-  }, []);
+  }, [isRemitosRoute]);
 
   useEffect(() => {
     if (isRemitosRoute) return;
@@ -1183,27 +1109,6 @@ export default function Billing() {
     loadPostponedOrders();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isRemitosRoute, requestedOrderId, requestedServiceOrderId]);
-
-  useEffect(() => {
-    if (!isRemitosRoute) return;
-    loadRemitos("", 1);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRemitosRoute]);
-
-  const remitoSearchSkipNextRef = useRef(true);
-  useEffect(() => {
-    if (!isRemitosRoute) return;
-    if (remitoSearchSkipNextRef.current) {
-      remitoSearchSkipNextRef.current = false;
-      return;
-    }
-    const timeoutId = setTimeout(() => {
-      setRemitoPage(1);
-      loadRemitos(selectedRemitoCode, 1);
-    }, 400);
-    return () => clearTimeout(timeoutId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [remitoFilters.search]);
 
   useEffect(() => {
     const selectedId = clean(selectedPendingOrderId);
@@ -1245,6 +1150,18 @@ export default function Billing() {
   const selectPendingOrder = (order) => {
     setSelectedPendingOrderId(order.id);
     setPendingDetailOrder(order);
+    // La lista pudo cargarse antes de una corrección comercial hecha desde otro
+    // puesto: el detalle se completa con la orden vigente (plazo, TC y precios).
+    getDeliveryOrder(order.id)
+      .then((fresh) => {
+        const freshId = clean(fresh?.id);
+        if (!freshId) return;
+        setPendingDetailOrder((current) => (clean(current?.id) === freshId ? fresh : current));
+        setPendingOrders((current) =>
+          current.map((item) => (clean(item?.id) === freshId ? { ...item, ...fresh } : item))
+        );
+      })
+      .catch(() => {});
   };
 
   const togglePendingCustomerGroup = (groupKey) => {
@@ -1496,14 +1413,14 @@ export default function Billing() {
     }
   };
 
-  const openRemitoPdf = async (item) => {
+  const openRemitoPdf = async (item, companyKey) => {
     const documentId = valueOf(item, ["documentId", "id"]);
-    const customerCode = valueOf(item, ["bejermanCustomerCode", "customerCode"]) || selectedRemitoCode;
+    const customerCode = valueOf(item, ["bejermanCustomerCode", "customerCode"]);
     if (!documentId) return;
     const documentLabel = remitoDocumentNumber(item);
     const pdfUrl = valueOf(item, ["pdfUrl"]) || billingRemitoPdfUrl(documentId, {
       customerCode,
-      companyKey: remitoFilters.companyKey,
+      companyKey,
     });
     const reservedWindow = reservePdfWindow({
       title: "Remito - NEXORA",
@@ -1622,10 +1539,6 @@ export default function Billing() {
   const currentPage = pagination?.page || page || 1;
   const totalPages = pagination?.totalPages || 1;
   const totalDocuments = pagination?.total || documents.length;
-  const currentRemitoPage = remitosPagination?.page || remitoPage || 1;
-  const totalRemitoPages = remitosPagination?.totalPages || 1;
-  const totalRemitos = remitosPagination?.total || remitos.length;
-
   const runSearch = () => {
     const customerCode = resolveCustomerCodeInput();
     setPage(1);
@@ -1669,24 +1582,6 @@ export default function Billing() {
     }
   };
 
-  const runRemitoSearch = () => {
-    setRemitoPage(1);
-    loadRemitos(selectedRemitoCode, 1);
-  };
-
-  const goToRemitoPage = (nextPage) => {
-    const safePage = Math.max(1, Math.min(totalRemitoPages, nextPage));
-    if (safePage === currentRemitoPage || remitosLoading) return;
-    setRemitoPage(safePage);
-    loadRemitos(selectedRemitoCode, safePage);
-  };
-
-  const updateRemitoSort = (value) => {
-    setRemitoSort(value);
-    setRemitoPage(1);
-    loadRemitos(selectedRemitoCode, 1, value);
-  };
-
   if (shouldRedirectToFacturacion) {
     return <Navigate to={`/cobranzas/facturacion${location.search || ""}`} replace />;
   }
@@ -1697,7 +1592,7 @@ export default function Billing() {
         <div>
           <h1 className="text-xl font-semibold">{isRemitosRoute ? "Remitos" : "Facturación"}</h1>
           <p className="text-sm text-gray-600">
-            {isRemitosRoute ? "Consulta de remitos Bejerman." : "Consulta de facturación y remitos pendientes."}
+            {isRemitosRoute ? "Buscá por número o cliente y abrí el PDF del remito." : "Consulta de facturación y remitos pendientes."}
           </p>
         </div>
       </div>
@@ -2183,286 +2078,12 @@ export default function Billing() {
         )}
       </div>
 
-      {isRemitosRoute && (
-      <section className="border">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b px-3 py-2">
-          <div>
-            <div className="text-sm font-semibold">Consulta de remitos Bejerman</div>
-            <div className="text-xs text-gray-500">Remitos emitidos en Bejerman por empresa, tipo, operación, cliente y fecha.</div>
-          </div>
-          <span className="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-700">{totalRemitos}</span>
-        </div>
-
-        <div className="grid gap-2 p-3 sm:grid-cols-2 xl:grid-cols-[150px_170px_150px_150px_minmax(150px,1fr)_minmax(180px,1fr)_auto] xl:items-end">
-          <label className="text-sm">
-            <span className="mb-1 block text-xs uppercase text-gray-500">Empresa</span>
-            <select
-              value={remitoFilters.companyKey}
-              onChange={(event) => {
-                setRemitoPage(1);
-                setRemitoFilters((prev) => ({ ...prev, companyKey: event.target.value }));
-              }}
-              className="h-9 w-full rounded border px-2"
-            >
-              {BEJERMAN_COMPANY_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="text-sm">
-            <span className="mb-1 block text-xs uppercase text-gray-500">Cliente</span>
-            <input
-              value={selectedRemitoCode}
-              onChange={(event) => {
-                setRemitoPage(1);
-                setSelectedRemitoCode(event.target.value);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") runRemitoSearch();
-              }}
-              list="billing-remito-customers"
-              className="h-9 w-full rounded border px-2"
-              placeholder="Código Bejerman"
-              autoComplete="off"
-            />
-            <datalist id="billing-remito-customers">
-              {remitoCustomerOptions.map((customer) => (
-                <option key={customer.id} value={customer.bejermanCustomerCode}>
-                  {customer.name}
-                </option>
-              ))}
-            </datalist>
-          </label>
-          <label className="text-sm">
-            <span className="mb-1 block text-xs uppercase text-gray-500">Desde</span>
-            <input
-              type="date"
-              value={remitoFilters.dateFrom}
-              onChange={(event) => setRemitoFilters((prev) => ({ ...prev, dateFrom: event.target.value }))}
-              className="h-9 w-full rounded border px-2"
-            />
-          </label>
-          <label className="text-sm">
-            <span className="mb-1 block text-xs uppercase text-gray-500">Hasta</span>
-            <input
-              type="date"
-              value={remitoFilters.dateTo}
-              onChange={(event) => setRemitoFilters((prev) => ({ ...prev, dateTo: event.target.value }))}
-              className="h-9 w-full rounded border px-2"
-            />
-          </label>
-          <label className="text-sm">
-            <span className="mb-1 block text-xs uppercase text-gray-500">Tipo remito</span>
-            <select
-              value={remitoFilters.remitoType}
-              onChange={(event) => {
-                setRemitoPage(1);
-                setRemitoFilters((prev) => ({ ...prev, remitoType: event.target.value }));
-              }}
-              className="h-9 w-full rounded border px-2"
-            >
-              <option value="">Todos</option>
-              {REMITO_TYPE_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="text-sm">
-            <span className="mb-1 block text-xs uppercase text-gray-500">Operación</span>
-            <select
-              value={remitoFilters.operationType}
-              onChange={(event) => {
-                setRemitoPage(1);
-                setRemitoFilters((prev) => ({ ...prev, operationType: event.target.value }));
-              }}
-              className="h-9 w-full rounded border px-2"
-            >
-              <option value="">Todas</option>
-              {REMITO_OPERATION_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            onClick={runRemitoSearch}
-            disabled={remitosLoading}
-            className="inline-flex h-9 items-center justify-center gap-2 rounded border px-3 text-sm hover:bg-gray-50 disabled:opacity-50 sm:col-span-2 xl:col-span-1"
-          >
-            {remitosLoading ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Search className="h-4 w-4" aria-hidden="true" />
-            )}
-            Consultar
-          </button>
-          <label className="text-sm sm:col-span-2 xl:col-span-7">
-            <span className="mb-1 block text-xs uppercase text-gray-500">Buscar</span>
-            <input
-              value={remitoFilters.search}
-              onChange={(event) => {
-                setRemitoPage(1);
-                setRemitoFilters((prev) => ({ ...prev, search: event.target.value }));
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") runRemitoSearch();
-              }}
-              className="h-9 w-full rounded border px-2"
-              placeholder="Número, cliente, código u operación"
-            />
-          </label>
-        </div>
-
-        {remitoWarning && <div className="border-t px-3 py-2 text-sm text-amber-800">{remitoWarning}</div>}
-        {remitoError && <div className="border-t px-3 py-2 text-sm text-red-700">{remitoError}</div>}
-
-        <MobileSortControl
-          sort={remitoSort}
-          onSortChange={updateRemitoSort}
-          options={REMITO_SORT_OPTIONS}
-          className="px-3 pt-3"
-        />
-        <MobileDataList className="p-3">
-          {remitosLoading && <MobileDataCard className="text-center text-gray-500">Cargando...</MobileDataCard>}
-          {!remitosLoading &&
-            remitos.map((item, index) => {
-              const documentId = valueOf(item, ["documentId", "id"]);
-              const pdfLoading = loadingRemitoPdfId === documentId;
-              return (
-                <MobileDataCard key={documentId || index} className="space-y-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="font-semibold text-gray-900">{remitoDocumentNumber(item)}</div>
-                      <div className="text-xs text-gray-500">{valueOf(item, ["type", "comprobanteTipo"]) || "-"}</div>
-                    </div>
-                    <div className="text-right text-sm font-semibold text-gray-900">
-                      {formatAmount(valueOf(item, ["totalAmount", "total", "importeTotal", "amount"]))}
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
-                    <MobileDataField label="Fecha" value={valueOf(item, ["date", "issueDate"]) || "-"} />
-                    <MobileDataField label="Cliente" value={valueOf(item, ["customerName", "cliente", "razonSocial"]) || "-"} />
-                    <MobileDataField label="Código" value={valueOf(item, ["bejermanCustomerCode", "customerCode"]) || "-"} />
-                    <MobileDataField label="Operación" value={remitoOperationLabel(item)} />
-                  </div>
-                  {documentId && (
-                    <button
-                      type="button"
-                      onClick={() => openRemitoPdf(item)}
-                      disabled={Boolean(loadingRemitoPdfId)}
-                      className="inline-flex h-9 w-full items-center justify-center gap-1 rounded border px-2 text-xs hover:bg-gray-50 disabled:opacity-50"
-                    >
-                      {pdfLoading ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                      )}
-                      {pdfLoading ? "Preparando..." : "PDF"}
-                    </button>
-                  )}
-                </MobileDataCard>
-              );
-            })}
-          {!remitosLoading && !remitos.length && <MobileDataCard className="text-center text-gray-500">Sin remitos.</MobileDataCard>}
-        </MobileDataList>
-
-        <DesktopTableWrap>
-          <table className="min-w-full text-sm">
-            <thead className="bg-gray-50 text-left text-xs uppercase text-gray-500">
-              <tr>
-                <SortableTh field="fecha" sort={remitoSort} onSortChange={updateRemitoSort} className="px-2 py-2">Fecha</SortableTh>
-                <SortableTh field="cliente" sort={remitoSort} onSortChange={updateRemitoSort} className="px-2 py-2">Cliente</SortableTh>
-                <SortableTh field="codigo" sort={remitoSort} onSortChange={updateRemitoSort} className="px-2 py-2">Código</SortableTh>
-                <SortableTh field="tipo" sort={remitoSort} onSortChange={updateRemitoSort} className="px-2 py-2">Tipo</SortableTh>
-                <SortableTh field="operacion" sort={remitoSort} onSortChange={updateRemitoSort} className="px-2 py-2">Operación</SortableTh>
-                <SortableTh field="numero" sort={remitoSort} onSortChange={updateRemitoSort} className="px-2 py-2">Número</SortableTh>
-                <SortableTh field="total" sort={remitoSort} onSortChange={updateRemitoSort} className="px-2 py-2 text-right">Total</SortableTh>
-                <th className="px-2 py-2"></th>
-              </tr>
-            </thead>
-            <tbody>
-              {remitosLoading ? (
-                <tr>
-                  <td colSpan={8} className="px-3 py-8 text-center text-gray-500">
-                    Cargando...
-                  </td>
-                </tr>
-              ) : (
-                remitos.map((item, index) => {
-                  const documentId = valueOf(item, ["documentId", "id"]);
-                  const pdfLoading = loadingRemitoPdfId === documentId;
-                  const total = valueOf(item, ["totalAmount", "total", "importeTotal", "amount"]);
-                  return (
-                    <tr key={documentId || index} className="border-t">
-                      <td className="px-2 py-2">{valueOf(item, ["date", "issueDate"]) || "-"}</td>
-                      <td className="px-2 py-2">{valueOf(item, ["customerName", "cliente", "razonSocial"]) || "-"}</td>
-                      <td className="px-2 py-2">{valueOf(item, ["bejermanCustomerCode", "customerCode"]) || "-"}</td>
-                      <td className="px-2 py-2">{valueOf(item, ["type", "comprobanteTipo"]) || "-"}</td>
-                      <td className="px-2 py-2">{remitoOperationLabel(item)}</td>
-                      <td className="px-2 py-2">{remitoDocumentNumber(item)}</td>
-                      <td className="px-2 py-2 text-right">{formatAmount(total)}</td>
-                      <td className="px-2 py-2 text-right">
-                        {documentId && (
-                          <button
-                            type="button"
-                            onClick={() => openRemitoPdf(item)}
-                            disabled={Boolean(loadingRemitoPdfId)}
-                            className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs hover:bg-gray-50 disabled:opacity-50"
-                          >
-                            {pdfLoading ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                            ) : (
-                              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                            )}
-                            {pdfLoading ? "Preparando..." : "PDF"}
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-              {!remitosLoading && !remitos.length && (
-                <tr>
-                  <td colSpan={8} className="px-3 py-8 text-center text-gray-500">
-                    Sin remitos.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </DesktopTableWrap>
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-sm text-gray-600">
-          <span>
-            {totalRemitos ? `${totalRemitos} remitos · página ${currentRemitoPage} de ${totalRemitoPages}` : "Sin remitos"}
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => goToRemitoPage(currentRemitoPage - 1)}
-              disabled={!remitosPagination?.hasPreviousPage || remitosLoading}
-              className="rounded border px-2 py-1 text-xs hover:bg-gray-50 disabled:opacity-50"
-            >
-              Anterior
-            </button>
-            <button
-              type="button"
-              onClick={() => goToRemitoPage(currentRemitoPage + 1)}
-              disabled={!remitosPagination?.hasNextPage || remitosLoading}
-              className="rounded border px-2 py-1 text-xs hover:bg-gray-50 disabled:opacity-50"
-            >
-              Siguiente
-            </button>
-          </div>
-        </div>
-      </section>
-      )}
+      {isRemitosRoute && <RemitosBrowser
+        onOpenPdf={openRemitoPdf}
+        loadingPdfId={loadingRemitoPdfId}
+        pdfError={remitoError}
+        onQueryChange={() => setRemitoError("")}
+      />}
 
       <RemitoPdfProgressModal
         state={remitoPdf}

@@ -46,9 +46,9 @@ class Command(BaseCommand):
                 SELECT numint_norm, COUNT(*)
                   FROM (
                     SELECT UPPER(REGEXP_REPLACE(COALESCE(numero_interno,''),
-                             '^(MG|NM|NV|CE)\s*(\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS numint_norm
+                             '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS numint_norm
                       FROM devices
-                     WHERE numero_interno ~* '^(MG|NM|NV|CE)\s*\d{1,4}$'
+                     WHERE numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$'
                   ) s
                  GROUP BY numint_norm
                 HAVING COUNT(*) > 1

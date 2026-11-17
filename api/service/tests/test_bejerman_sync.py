@@ -2418,7 +2418,7 @@ class BejermanSyncTest(TestCase):
                 (b"%PDF-1.4 first", "remito-1.pdf"),
                 (b"%PDF-1.4 second", "remito-2.pdf"),
             ]),
-            patch("service.views.reportes_views._merge_pdf_documents", return_value=b"%PDF-1.4 merged") as merge_pdfs,
+            patch("service.views.reportes_views.combine_exit_order_pdfs", return_value=b"%PDF-1.4 merged") as merge_pdfs,
             patch("service.views.reportes_views.notify_ingreso_liberado", return_value=0),
         ):
             response = self.client.get(url)
@@ -3640,7 +3640,6 @@ class BejermanSyncTest(TestCase):
             response = self.client.post("/api/ingresos/nuevo/lote/", payload, format="json")
 
         self.assertEqual(response.status_code, 409, response.data)
-        self.assertEqual(response.data["item_index"], 1)
         with connection.cursor() as cur:
             cur.execute(
                 """
@@ -3651,8 +3650,12 @@ class BejermanSyncTest(TestCase):
                 """
             )
             self.assertEqual(cur.fetchone()[0], 1)
-        self.assertEqual(response.data["conflict_type"], "INGRESO_DUPLICADO_HOY")
-        self.assertEqual(existing_id, response.data["payload"]["ingreso_id"])
+        # Desde el 19/10/2026 lo frena la validación previa del remito, antes de crear nada:
+        # la OS abierta es de hoy, así que es la misma entrada.
+        issue = next(issue for issue in response.data["issues"] if issue["code"] == "INGRESO_DUPLICADO")
+        self.assertEqual(issue["item_index"], 1)
+        self.assertTrue(issue["fix"]["blocking"])
+        self.assertEqual(existing_id, issue["fix"]["conflicting_ingreso_id"])
 
     def test_nuevo_ingreso_lote_falla_ris_conserva_ingresos_con_estado_visible(self):
         payload = self._lote_payload("SN-LOTE-FAIL-1", "SN-LOTE-FAIL-2")

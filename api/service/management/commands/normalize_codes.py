@@ -85,7 +85,7 @@ class Command(BaseCommand):
                 """
                 SELECT id, numero_interno
                   FROM devices
-                 WHERE numero_interno ~* '^(MG|NM|NV|CE)\s*\d{5,}$'
+                 WHERE numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{5,}$'
                 """
             )
             rows2 = cur.fetchall() or []
@@ -128,7 +128,7 @@ class Command(BaseCommand):
                 SELECT id, numero_interno
                   FROM devices
                  WHERE numero_interno IS NOT NULL
-                   AND NOT (numero_interno ~* '^(MG|NM|NV|CE)\s\d{4}$')
+                   AND NOT (numero_interno ~* '^(MG|NM|NV|CE)\\s\\d{4}$')
                  ORDER BY id DESC
                  LIMIT 50
                 """

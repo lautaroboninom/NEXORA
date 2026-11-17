@@ -1,3 +1,5 @@
+import base64
+import json
 from io import StringIO
 from unittest.mock import patch
 
@@ -7,6 +9,8 @@ from django.db import connection
 from django.test import SimpleTestCase, TestCase, override_settings
 
 from service.notification_email_outbox import (
+    _attachment_for_delivery,
+    _send_delivery,
     process_notification_email_outbox,
     queue_notification_email,
     retry_failed_notification_emails,
@@ -312,3 +316,62 @@ class ReactivarCorreosFallidosTests(TestCase):
 
         self.assertEqual(self._estado(delivery_id)[0], "retry")
         self.assertIn("Correos fallidos reactivados: 1", salida.getvalue())
+
+
+class AdjuntoEnLineaTests(SimpleTestCase):
+    # La planilla del alta de equipos propios se arma al encolar y viaja en el contexto del correo:
+    # no necesita un tipo de adjunto nuevo en la tabla de la cola.
+    def _entrega(self, contexto):
+        return {
+            "id": 1,
+            "subject": "Notificación de alta de 2 equipos propios",
+            "body": "N/S\tMG",
+            "recipient": "patrimonio@example.com",
+            "attachment_kind": "",
+            "attachment_reference": "",
+            "attachment_context": json.dumps(contexto),
+        }
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+        DEFAULT_FROM_EMAIL="nexora@example.com",
+    )
+    def test_sale_con_la_tabla_html_y_la_planilla(self):
+        entrega = self._entrega(
+            {
+                "html_body": "<table><tr><td>B3CBE407054</td></tr></table>",
+                "inline_attachment": {
+                    "filename": "alta-equipos-propios.xlsx",
+                    "content_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "content_base64": base64.b64encode(b"PK\x03\x04planilla").decode("ascii"),
+                },
+            }
+        )
+        adjunto = _attachment_for_delivery(entrega)
+        self.assertEqual(adjunto[0], b"PK\x03\x04planilla")
+        self.assertEqual(adjunto[2], "alta-equipos-propios.xlsx")
+
+        mail.outbox = []
+        _send_delivery(entrega, adjunto)
+        mensaje = mail.outbox[0]
+        self.assertEqual(mensaje.to, ["patrimonio@example.com"])
+        self.assertEqual(mensaje.attachments[0][0], "alta-equipos-propios.xlsx")
+        self.assertEqual(mensaje.attachments[0][1], b"PK\x03\x04planilla")
+        self.assertEqual(mensaje.alternatives[0][1], "text/html")
+        self.assertIn("B3CBE407054", mensaje.alternatives[0][0])
+
+    def test_sin_adjunto_en_linea_no_hay_adjunto(self):
+        self.assertIsNone(_attachment_for_delivery(self._entrega({"html_body": "<p>hola</p>"})))
+
+    def test_no_se_mezcla_con_un_adjunto_generado_al_enviar(self):
+        with self.assertRaises(ValueError):
+            queue_notification_email(
+                notification_key="alta_patrimonial",
+                dedupe_key="alta_propios:lote:1",
+                recipients=["patrimonio@example.com"],
+                subject="Asunto",
+                body="Texto",
+                attachment_kind="quote_pdf",
+                attachment_reference="1:2",
+                inline_attachment={"filename": "a.xlsx", "content": b"x"},
+            )

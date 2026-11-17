@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -112,7 +113,7 @@ class TechnicalInterventionAPITests(TestCase):
         quote=self.quote()
         self.assertEqual(len(quote['items']),3)
         self.assertEqual(Decimal(quote['mano_obra']),Decimal('120.00'))
-        self.assertEqual(q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand'],20)
+        self.assertEqual(self.stock(),20)
 
     def test_incomplete_submission_keeps_diagnosis_in_preparation(self):
         for changes in [dict(diagnostico=''),dict(items=[]),dict(minutos_estimados=0)]:
@@ -172,58 +173,123 @@ class TechnicalInterventionAPITests(TestCase):
                 self.assertEqual(q('SELECT estado::text,fecha_servicio FROM ingresos WHERE id=%s',[self.ingreso],one=True),
                                  dict(estado=state,fecha_servicio=date))
 
-    def configure_fixed(self, amount='35000.00'):
+    def configure_work_price(self, amount='35000.00', work=None):
         self.client.force_authenticate(self.manager)
-        response=self.client.put('/api/tarifas-mano-obra/',{'trabajo_id':self.work,'precio_final':amount},format='json')
+        response=self.client.put('/api/tarifas-mano-obra/',{'trabajo_id':work or self.work,'precio':amount},format='json')
         self.assertEqual(response.status_code,200,response.content)
         self.client.force_authenticate(self.tech)
 
-    def test_complete_fixed_price_is_charged_once_without_hourly_or_part_extras(self):
-        self.configure_fixed();self.save(minutos_estimados=180);self.send();self.send()
-        quote=self.quote()
-        self.assertEqual(Decimal(quote['subtotal']),35000)
-        self.assertEqual(Decimal(quote['mano_obra']),0)
-        self.assertEqual(Decimal(quote['tot_repuestos']),0)
-        part=next(row for row in quote['items'] if row['tipo']=='repuesto')
-        self.assertTrue(part['incluido_precio_final'])
-        self.assertEqual(Decimal(part['costo_u_neto']),10)
-        self.assertEqual(quote['technical']['labor_snapshot']['modo_cobro'],'precio_final')
-        for payload in [{'precio_u':999},{'costo_u_neto':99}]:
-            self.assertEqual(self.client.patch(self.quote_base+f"items/{part['id']}/",payload,format='json').status_code,400)
-        self.issue();self.approve();self.approve()
-        self.assertEqual(q('SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s',[self.part],one=True)['stock_on_hand'],19)
+    def charge(self, **data):
+        self.client.force_authenticate(self.manager)
+        response=self.client.patch(self.quote_base+'mano-obra-tecnica/',data,format='json')
+        self.assertEqual(response.status_code,200,response.content)
+        return response.json()
 
-    def test_fixed_price_review_restores_separate_prices_when_returning_to_hours(self):
-        self.save();self.send();quote=self.quote()
+    def work_line(self, quote):
+        return quote['technical']['labor_snapshot']['trabajos'][0]['technical_item_id']
+
+    def test_quote_starts_by_hours_even_when_a_work_has_a_price(self):
+        self.configure_work_price();self.save(minutos_estimados=180);self.send()
+        quote=self.quote()
+        labor=quote['technical']['labor_snapshot']
+        self.assertEqual(labor['modo_cobro'],'horas')
+        # Tres horas: la primera a 100 y dos más a 60.
+        self.assertEqual(Decimal(quote['mano_obra']),Decimal('220.00'))
+        self.assertEqual(Decimal(next(row for row in quote['items'] if row['tipo']=='servicio')['precio_u']),0)
+        part=next(row for row in quote['items'] if row['tipo']=='repuesto')
+        self.assertEqual(Decimal(quote['subtotal']),Decimal('220.00')+Decimal(part['subtotal']))
+        # La otra forma de cobro queda calculada para compararlas.
+        self.assertEqual((Decimal(labor['importe_horas']),Decimal(labor['importe_trabajos'])),(Decimal('220.00'),Decimal('35000.00')))
+        self.assertIsNone(quote['technical']['motivo_bloqueo'])
+
+    def test_charging_by_work_adds_each_work_price_and_the_parts(self):
+        self.configure_work_price();self.save();self.send();quote=self.quote()
         part=next(row for row in quote['items'] if row['tipo']=='repuesto')
         self.assertEqual(self.client.patch(self.quote_base+f"items/{part['id']}/",{'precio_u':99},format='json').status_code,200)
-        self.configure_fixed()
-        self.client.force_authenticate(self.manager)
-        result=self.client.patch(self.quote_base+'mano-obra-tecnica/',{'precio_final_trabajo_id':self.work,'importe_precio_final':'34000.00'},format='json')
-        self.assertEqual(result.status_code,200,result.content)
-        self.assertEqual(Decimal(result.json()['subtotal']),34000)
-        result=self.client.patch(self.quote_base+'mano-obra-tecnica/',{'precio_final_trabajo_id':None,'minutos_presupuestados':80},format='json')
-        self.assertEqual(result.status_code,200,result.content)
-        quote=result.json()
-        self.assertEqual(Decimal(quote['subtotal']),219)
-        self.assertFalse(next(row for row in quote['items'] if row['tipo']=='repuesto')['incluido_precio_final'])
-        self.assertFalse(q('SELECT id FROM quote_items WHERE quote_id=%s AND technical_final_price',[quote['quote_id']],one=True))
+        quote=self.charge(modo_cobro='trabajos')
+        self.assertEqual(Decimal(quote['subtotal']),Decimal('35099.00'))
+        self.assertEqual((Decimal(quote['mano_obra']),Decimal(quote['tot_trabajos']),Decimal(quote['tot_repuestos'])),
+                         (Decimal(0),Decimal('35000.00'),Decimal('99.00')))
+        self.assertFalse(any(row['tipo']=='mano_obra' for row in quote['items']))
+        # Volver a cobrar por horas recupera la mano de obra y deja el trabajo sin cargo.
+        quote=self.charge(modo_cobro='horas')
+        self.assertEqual(Decimal(quote['subtotal']),Decimal('219.00'))
+        self.assertEqual(Decimal(quote['tot_trabajos']),0)
+        self.issue()
 
-    def test_fixed_prices_and_configuration_are_never_exposed_to_technicians(self):
-        self.configure_fixed()
+    def test_work_without_price_must_be_completed_before_issuing(self):
+        exec_void('UPDATE technical_work_catalog SET precio=NULL WHERE id=%s',[self.work])
+        self.save();self.send()
+        quote=self.charge(modo_cobro='trabajos')
+        self.assertEqual(quote['technical']['motivo_bloqueo'],'Falta el precio de 1 trabajo. Completalo o cobrá por horas.')
+        response=self.client.post(self.quote_base+'emitir/',{'technical_revision':quote['technical']['technical_revision']},format='json')
+        self.assertEqual(response.status_code,400,response.content)
+        quote=self.charge(precios_trabajos={str(self.work_line(quote)):'500'})
+        self.assertIsNone(quote['technical']['motivo_bloqueo'])
+        self.assertEqual(Decimal(quote['tot_trabajos']),500)
+        # El precio cargado en el presupuesto se conserva al pasar por horas y volver.
+        self.charge(modo_cobro='horas');quote=self.charge(modo_cobro='trabajos')
+        self.assertEqual(Decimal(quote['tot_trabajos']),500)
+        self.issue()
+
+    def test_reviewed_work_price_overrides_the_catalog_until_cleared(self):
+        self.configure_work_price();self.save();self.send();quote=self.quote()
+        line=str(self.work_line(quote))
+        quote=self.charge(modo_cobro='trabajos',precios_trabajos={line:'30000'})
+        self.assertEqual(Decimal(quote['tot_trabajos']),30000)
+        self.configure_work_price('40000.00')
+        self.assertEqual(Decimal(self.charge()['tot_trabajos']),30000)
+        self.assertEqual(Decimal(self.charge(precios_trabajos={line:None})['tot_trabajos']),40000)
+        response=self.client.patch(self.quote_base+'mano-obra-tecnica/',{'precios_trabajos':{'999999':'1'}},format='json')
+        self.assertEqual(response.status_code,400,response.content)
+
+    def test_every_work_adds_its_own_price(self):
+        self.configure_work_price()
+        second=exec_returning("INSERT INTO technical_work_catalog(nombre,precio) VALUES ('Otro trabajo con precio',140000) RETURNING id")
+        saved=self.save()
+        self.save(items=[*saved['items'],dict(tipo='trabajo',trabajo_id=second,cantidad_prevista=2,cantidad_realizada=0)])
+        self.send()
+        quote=self.charge(modo_cobro='trabajos')
+        self.assertEqual(Decimal(quote['tot_trabajos']),Decimal('315000.00'))
+        self.issue()
+
+    def test_catalog_price_must_be_positive_and_can_be_removed(self):
+        from django.db import IntegrityError, transaction
+        self.client.force_authenticate(self.manager)
+        response=self.client.put('/api/tarifas-mano-obra/',{'trabajo_id':self.work,'precio':'0'},format='json')
+        self.assertEqual(response.status_code,400,response.content)
+        self.assertIn('mayor que cero',response.content.decode('utf-8'))
+        self.configure_work_price()
+        self.client.force_authenticate(self.manager)
+        response=self.client.put('/api/tarifas-mano-obra/',{'trabajo_id':self.work,'precio':''},format='json')
+        self.assertEqual(response.status_code,200,response.content)
+        self.assertIsNone(next(row for row in response.json()['precios_trabajos'] if row['id']==self.work)['precio'])
+        with self.assertRaises(IntegrityError),transaction.atomic():
+            exec_void('UPDATE technical_work_catalog SET precio=0 WHERE id=%s',[self.work])
+
+    def test_previous_screen_is_asked_to_reload(self):
+        self.save();self.send();self.quote()
+        response=self.client.patch(self.quote_base+'mano-obra-tecnica/',{'precio_final_trabajo_id':None,'minutos_presupuestados':80},format='json')
+        self.assertEqual(response.status_code,400,response.content)
+        self.assertIn('Recargá la página',response.content.decode('utf-8'))
+
+    def test_work_prices_and_configuration_are_never_exposed_to_technicians(self):
+        self.configure_work_price()
         works=self.client.get('/api/catalogo-trabajos/?todos=1').json()
         self.assertTrue(all(set(row)=={'id','nombre','activo'} for row in works))
         self.assertEqual(self.client.get('/api/tarifas-mano-obra/').status_code,403)
-        self.assertEqual(self.client.put('/api/tarifas-mano-obra/',{'trabajo_id':self.work,'precio_final':1},format='json').status_code,403)
+        self.assertEqual(self.client.put('/api/tarifas-mano-obra/',{'trabajo_id':self.work,'precio':1},format='json').status_code,403)
         data=self.save();self.send()
-        self.assertNotIn('precio_final',str(self.client.get(self.base).json()))
-        self.assertEqual(self.client.patch(self.base,{'revision':data['revision'],'precio_final':1},format='json').status_code,400)
+        self.assertNotIn('precio',str(self.client.get(self.base).json()))
+        self.assertEqual(self.client.patch(self.base,{'revision':data['revision'],'precio':1},format='json').status_code,400)
 
-    def test_fixed_price_works_without_hourly_tariff_and_is_preserved_after_issue(self):
-        self.configure_fixed()
+    def test_work_charging_needs_no_hourly_rate_and_is_frozen_at_issue(self):
+        self.configure_work_price()
         exec_void("DELETE FROM technical_labor_rates WHERE tipo_equipo='concentrador'")
-        self.save();self.send();issued=self.issue()
-        self.configure_fixed('40000.00')
+        self.save();self.send()
+        self.assertIn('tarifa de mano de obra',self.quote()['technical']['motivo_bloqueo'])
+        self.charge(modo_cobro='trabajos');issued=self.issue()
+        self.configure_work_price('40000.00')
         self.client.force_authenticate(self.tech)
         data=self.client.get(self.base).json()
         for item in data['items']:item['cantidad_realizada']=item['cantidad_prevista']
@@ -232,45 +298,49 @@ class TechnicalInterventionAPITests(TestCase):
         self.assertEqual(unchanged['subtotal'],issued['subtotal'])
         self.assertFalse(unchanged['technical']['requiere_actualizacion'])
 
-    def test_fixed_price_extension_preserves_pdf_and_applies_only_stock_difference(self):
-        self.configure_fixed();self.save();self.send();original=self.issue();self.approve()
+    def test_extension_keeps_work_charging_and_reviewed_prices(self):
+        self.configure_work_price();self.save();self.send();quote=self.quote()
+        self.charge(modo_cobro='trabajos',precios_trabajos={str(self.work_line(quote)):'30000'})
+        original=self.issue();self.approve()
         self.client.force_authenticate(self.tech)
         data=self.client.get(self.base).json();data['items'][1]['cantidad_prevista']=3
         self.save(items=data['items']);self.send()
         self.client.force_authenticate(self.manager)
         version=self.client.post(self.quote_base+'versiones/',{},format='json')
         self.assertEqual(version.status_code,200,version.content)
-        self.assertEqual(Decimal(version.json()['subtotal']),35000)
+        self.assertEqual(version.json()['technical']['labor_snapshot']['modo_cobro'],'trabajos')
+        self.assertEqual(Decimal(version.json()['tot_trabajos']),30000)
         self.issue();self.approve();self.approve()
-        self.assertEqual(q('SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s',[self.part],one=True)['stock_on_hand'],17)
+        self.assertEqual(self.stock(),17)
         document=self.client.get(self.quote_base+f"pdf/?quote_id={original['quote_id']}")
         self.assertEqual(document.content,b'%PDF-documento-original')
 
-    def test_multiple_fixed_jobs_require_explicit_review_of_the_whole_repair(self):
-        self.configure_fixed()
-        second=exec_returning("INSERT INTO technical_work_catalog(nombre,precio_final) VALUES ('Otro trabajo completo',140000) RETURNING id")
-        saved=self.save()
-        self.save(items=[*saved['items'],dict(tipo='trabajo',trabajo_id=second,cantidad_prevista=1,cantidad_realizada=0)])
-        self.send();quote=self.quote()
-        self.assertTrue(quote['technical']['labor_snapshot']['requiere_seleccion_precio_final'])
-        result=self.client.patch(self.quote_base+'mano-obra-tecnica/',{},format='json')
-        self.assertTrue(result.json()['technical']['labor_snapshot']['requiere_seleccion_precio_final'])
-        result=self.client.post(self.quote_base+'emitir/',{'technical_revision':quote['technical']['technical_revision']},format='json')
-        self.assertEqual(result.status_code,400)
-        result=self.client.patch(self.quote_base+'mano-obra-tecnica/',{'precio_final_trabajo_id':second},format='json')
-        self.assertEqual(result.status_code,200,result.content)
-        self.assertEqual(Decimal(result.json()['subtotal']),140000)
-        self.issue()
-
-    def test_full_price_pdf_explains_that_parts_and_labor_are_included(self):
-        import fitz
-        self.configure_fixed();self.save();self.send();quote=self.quote()
-        response=self.client.post(self.quote_base+'emitir/',{'technical_revision':quote['technical']['technical_revision']},format='json')
-        self.assertEqual(response.status_code,200,response.content)
-        pdf=self.client.get(self.quote_base+'pdf/')
-        with fitz.open(stream=pdf.content,filetype='pdf') as document:
-            text='\n'.join(page.get_text() for page in document)
-        self.assertIn('mano de obra y repuestos incluidos',text)
+    def test_schema_update_converts_final_price_drafts_and_drops_its_columns(self):
+        from service.management.commands.apply_technical_interventions_schema import retire_final_price
+        self.save(minutos_estimados=180);self.send();quote=self.quote()
+        part=next(row for row in quote['items'] if row['tipo']=='repuesto')
+        # Borrador con el cobro anterior: repuestos en $0 con su precio aparte y un renglón con el precio final.
+        exec_void("""ALTER TABLE quote_items ADD COLUMN technical_final_price BOOLEAN NOT NULL DEFAULT FALSE,
+                     ADD COLUMN precio_u_fuera_precio_final NUMERIC(12,2) NULL""")
+        exec_void("""UPDATE quote_items SET precio_u_fuera_precio_final=precio_u,precio_u=0
+                     WHERE quote_id=%s AND tipo IN ('repuesto','servicio')""",[quote['quote_id']])
+        exec_void("DELETE FROM quote_items WHERE quote_id=%s AND tipo='mano_obra'",[quote['quote_id']])
+        exec_void("""INSERT INTO quote_items(quote_id,tipo,descripcion,qty,precio_u,technical_final_price)
+                     VALUES (%s,'servicio','Revisión técnica · Precio final de la reparación',1,0,TRUE)""",[quote['quote_id']])
+        exec_void("""UPDATE quotes SET labor_snapshot=labor_snapshot||'{"modo_cobro":"precio_final","precio_final_trabajo_id":1,"importe":"0.00"}'::jsonb
+                     WHERE id=%s""",[quote['quote_id']])
+        drafts,remaining=retire_final_price()
+        self.assertEqual([row['id'] for row in drafts],[quote['quote_id']])
+        self.assertFalse(remaining)
+        self.assertFalse(q("""SELECT 1 AS x FROM information_schema.columns WHERE table_name='quote_items'
+                              AND column_name IN ('technical_final_price','precio_u_fuera_precio_final')"""))
+        converted=self.quote()
+        self.assertEqual(converted['technical']['labor_snapshot']['modo_cobro'],'horas')
+        self.assertNotIn('precio_final_trabajo_id',converted['technical']['labor_snapshot'])
+        self.assertEqual(Decimal(converted['mano_obra']),Decimal('220.00'))
+        self.assertEqual(next(row for row in converted['items'] if row['tipo']=='repuesto')['precio_u'],part['precio_u'])
+        self.assertEqual(len([row for row in converted['items'] if row['tipo']=='servicio']),1)
+        self.assertEqual(Decimal(converted['subtotal']),Decimal('220.00')+Decimal(part['subtotal']))
 
     def test_configured_fixed_prices_keep_confirmed_amounts(self):
         from service.management.commands.load_technical_fixed_prices import FIXED_PRICES
@@ -496,8 +566,13 @@ class TechnicalInterventionAPITests(TestCase):
         self.assertEqual(len(self.client.get(self.base).json()['items']),3)
 
     def test_approved_extension_consumes_only_difference_and_preserves_document(self):
-        self.save();self.send();original=self.issue();self.approve();self.approve()
-        self.assertEqual(q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand'],19)
+        self.save();self.send()
+        # El jefe elige de qué depósito sale un repuesto de la carga técnica, y la ampliación lo conserva.
+        part=next(row for row in self.quote()['items'] if row['tipo']=='repuesto')
+        chosen=self.client.patch(self.quote_base+f"items/{part['id']}/",{'stock_deposito':'SAR'},format='json')
+        self.assertEqual(chosen.status_code,200,chosen.content)
+        original=self.issue();self.approve();self.approve()
+        self.assertEqual(self.stock(),19)
         self.client.force_authenticate(self.tech)
         current=self.client.get(self.base).json()
         current['items'][1]['cantidad_prevista']=3
@@ -505,9 +580,10 @@ class TechnicalInterventionAPITests(TestCase):
         self.client.force_authenticate(self.manager)
         version=self.client.post(self.quote_base+'versiones/',{},format='json')
         self.assertEqual(version.status_code,200,version.content)
-        self.assertEqual(q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand'],19)
+        self.assertEqual(next(row for row in version.json()['items'] if row['tipo']=='repuesto')['stock_deposito'],'SAR')
+        self.assertEqual(self.stock(),19)
         self.issue();self.approve();self.approve()
-        self.assertEqual(q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand'],17)
+        self.assertEqual(self.stock(),17)
         old=q("SELECT estado::text FROM quotes WHERE id=%s",[original['quote_id']],one=True)
         self.assertEqual(old['estado'],'sustituido')
         response=self.client.get(self.quote_base+f"pdf/?quote_id={original['quote_id']}")
@@ -571,7 +647,7 @@ class TechnicalInterventionAPITests(TestCase):
         with patch('service.views.portal_integration_views._save_budget_pdf_copy'):
             self.assertTrue(_approve_budget_from_portal({'id':self.ingreso,'quote_id':issued['quote_id']})[0])
             self.assertFalse(_approve_budget_from_portal({'id':self.ingreso,'quote_id':issued['quote_id']})[0])
-        self.assertEqual(q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand'],17)
+        self.assertEqual(self.stock(),17)
 
     def test_real_pdf_renders_structured_diagnosis_and_work(self):
         import fitz
@@ -636,6 +712,20 @@ class TechnicalInterventionAPITests(TestCase):
         result=self.client.post('/api/catalogo-trabajos/',{'nombre':'Alta sin revisión'},format='json')
         self.assertEqual(result.status_code,403)
 
+    def test_technician_enabled_by_management_creates_parts(self):
+        # Habilitado por jefatura, por 24 h o sin vencimiento, el técnico da de alta repuestos como jefatura.
+        exec_void("INSERT INTO repuestos_stock_permisos(tecnico_id,enabled_by,expires_at) VALUES (%s,%s,now()+interval '1 day')",
+                  [self.tech.id,self.manager.id])
+        result=self.client.post('/api/repuestos/',{'subrubro_codigo':'1208','nombre':'Alta habilitada por 24 h'},format='json')
+        self.assertEqual(result.status_code,201,result.content)
+        self.client.force_authenticate(self.other)
+        result=self.client.post('/api/repuestos/',{'subrubro_codigo':'1208','nombre':'Alta sin habilitación'},format='json')
+        self.assertEqual(result.status_code,403)
+        exec_void("INSERT INTO user_permission_overrides(user_id,permission_code,effect) VALUES (%s,'action.spare_parts.manage_permanent','allow')",
+                  [self.other.id])
+        result=self.client.post('/api/repuestos/',{'subrubro_codigo':'1208','nombre':'Alta con permiso permanente'},format='json')
+        self.assertEqual(result.status_code,201,result.content)
+
     def test_legacy_approved_budget_is_changed_by_annulling_it_first(self):
         initial=self.quote()
         exec_void("INSERT INTO quote_items(quote_id,tipo,repuesto_id,descripcion,qty,precio_u) VALUES (%s,'repuesto',%s,'Filtro anterior',1,20)",[initial['quote_id'],self.part])
@@ -659,7 +749,7 @@ class TechnicalInterventionAPITests(TestCase):
         with patch('service.views.quotes_views.render_quote_pdf',return_value=('Ampliado.pdf',b'%PDF-ampliado')):
             self.assertEqual(self.client.post(self.quote_base+'emitir/',{},format='json').status_code,200)
         self.approve();self.approve()
-        self.assertEqual(q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand'],17)
+        self.assertEqual(self.stock(),17)
 
     def test_existing_no_fault_action_selects_the_global_diagnostic_fee(self):
         self.save()
@@ -685,7 +775,7 @@ class TechnicalInterventionAPITests(TestCase):
         result=self.client.post(self.quote_base+'anular/',{},format='json')
         self.assertEqual(result.status_code,200,result.content)
         self.issue();self.approve()
-        self.assertEqual(q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand'],17)
+        self.assertEqual(self.stock(),17)
 
     def reject(self):
         self.client.force_authenticate(self.manager)
@@ -697,7 +787,13 @@ class TechnicalInterventionAPITests(TestCase):
         return response.json()
 
     def stock(self):
-        return q("SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s",[self.part],one=True)['stock_on_hand']
+        # Bejerman descuenta el stock: queda el inicial menos los consumos vigentes, netos de sus reversiones.
+        consumed = Decimal(0)
+        for row in q("SELECT tipo,request_payload FROM repuestos_presupuesto_operaciones WHERE ingreso_id=%s AND estado<>'cancelled'",[self.ingreso]) or []:
+            payload = row['request_payload'] if isinstance(row['request_payload'],dict) else json.loads(row['request_payload'])
+            quantity = sum(Decimal(item['cantidad']) for item in payload['items'] if item['repuesto_id']==self.part)
+            consumed += quantity if row['tipo']=='consumo' else -quantity
+        return 20-consumed
 
     def order_state(self):
         return q("SELECT estado::text AS estado FROM ingresos WHERE id=%s",[self.ingreso],one=True)['estado']
@@ -801,19 +897,17 @@ class TechnicalInterventionAPITests(TestCase):
         exec_void("UPDATE devices SET variante='Simple' WHERE id=(SELECT device_id FROM ingresos WHERE id=%s)",[self.ingreso])
         self.assertEqual(rate(),400)
 
-    def test_final_price_metrics_split_parts_and_labor(self):
+    def test_metrics_count_work_prices_as_labor(self):
         from service.views.metricas_views import _revenue_sql
         quote_id=self.quote()['quote_id']
         exec_void("DELETE FROM quote_items WHERE quote_id=%s",[quote_id])
-        exec_void("""INSERT INTO quote_items(quote_id,tipo,descripcion,qty,precio_u,precio_u_fuera_precio_final,technical_final_price)
-                     VALUES (%s,'repuesto','Pieza',2,0,300,FALSE),(%s,'servicio','Reparación completa',1,1000,NULL,TRUE)""",[quote_id,quote_id])
+        exec_void("""INSERT INTO quote_items(quote_id,tipo,descripcion,qty,precio_u)
+                     VALUES (%s,'repuesto','Pieza',2,300),(%s,'servicio','Revisión técnica',1,1000),(%s,'mano_obra','Mano de obra (1 h)',1,50)""",
+                  [quote_id,quote_id,quote_id])
         labor,_=_revenue_sql('mano_obra')
         parts,_=_revenue_sql('repuesto')
-        totals=lambda: q(f"SELECT SUM({labor}) AS labor,SUM({parts}) AS parts FROM quote_items qi WHERE qi.quote_id=%s",[quote_id],one=True)
-        self.assertEqual((totals()['labor'],totals()['parts']),(400,600))
-        # Si el precio final no cubre los repuestos, todo cuenta como repuestos.
-        exec_void("UPDATE quote_items SET precio_u=500 WHERE quote_id=%s AND technical_final_price",[quote_id])
-        self.assertEqual((totals()['labor'],totals()['parts']),(0,500))
+        totals=q(f"SELECT SUM({labor}) AS labor,SUM({parts}) AS parts FROM quote_items qi WHERE qi.quote_id=%s",[quote_id],one=True)
+        self.assertEqual((totals['labor'],totals['parts']),(1050,600))
 
     def test_pending_catalog_request_is_closed_with_the_order(self):
         self.save()

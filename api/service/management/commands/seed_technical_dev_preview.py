@@ -49,10 +49,10 @@ SCENARIOS = [
     ('DIAG-MONITOR', 'Diagnóstico pendiente: monitor con lectura intermitente', 'Monitor multiparamétrico', 0, [], 'nuevo'),
     ('DIAG-NEBULIZADOR', 'Diagnóstico pendiente: nebulizador que no nebuliza', 'Nebulizador', 0, [], 'nuevo'),
     ('DIAG-CONCENTRADOR', 'Diagnóstico pendiente: concentrador con alarma', 'Concentrador de oxígeno', 0, [], 'nuevo'),
-    ('FIJO-CANULA', 'Polywatch: cambio de cánula con precio final', 'Polywatch', 30, ['CANULA-POLYWATCH'], 'revision'),
-    ('FIJO-PILA', 'Polywatch: cambio de pila con precio final', 'Polywatch', 30, ['PILA-POLYWATCH'], 'revision'),
-    ('FIJO-SOFTWARE', 'Polywatch: cambio de pila y software con precio final', 'Polywatch', 60, ['PILA-POLYWATCH'], 'revision'),
-    ('FIJO-COMPRESOR', 'Reparación completa de compresor con precio final', 'Compresor', 120, ['KIT-COMPRESOR'], 'revision'),
+    ('FIJO-CANULA', 'Polywatch: cambio de cánula con precio de trabajo', 'Polywatch', 30, ['CANULA-POLYWATCH'], 'revision'),
+    ('FIJO-PILA', 'Polywatch: cambio de pila con precio de trabajo', 'Polywatch', 30, ['PILA-POLYWATCH'], 'revision'),
+    ('FIJO-SOFTWARE', 'Polywatch: cambio de pila y software con precio de trabajo', 'Polywatch', 60, ['PILA-POLYWATCH'], 'revision'),
+    ('FIJO-COMPRESOR', 'Reparación de compresor con precio de trabajo', 'Compresor', 120, ['KIT-COMPRESOR'], 'revision'),
 ]
 
 FIXED_SCENARIOS = {
@@ -145,7 +145,7 @@ class Command(BaseCommand):
     def seed_scenario(self, index, code, label, kind, minutes, part_codes, stage):
         fixed_work = None
         if code in FIXED_SCENARIOS:
-            fixed_work = q('SELECT id FROM technical_work_catalog WHERE nombre=%s AND precio_final IS NOT NULL AND activo',[FIXED_SCENARIOS[code]],one=True)
+            fixed_work = q('SELECT id FROM technical_work_catalog WHERE nombre=%s AND precio IS NOT NULL AND activo',[FIXED_SCENARIOS[code]],one=True)
             if not fixed_work:
                 self.stdout.write(f'{label}: pendiente de configurar con load_technical_fixed_prices --apply.')
                 return
@@ -168,7 +168,7 @@ class Command(BaseCommand):
                          observaciones='Realizar y verificar el funcionamiento antes de la entrega.') for w in self.works]
             if fixed_work:
                 rows.append(dict(tipo='trabajo',trabajo_id=fixed_work['id'],cantidad_prevista=1,cantidad_realizada=0,
-                                 observaciones='Reparación completa según el diagnóstico.'))
+                                 observaciones='Trabajo con precio propio, para comparar el cobro por horas y por trabajos.'))
             rows += [dict(tipo='repuesto', repuesto_id=self.parts[c], cantidad_prevista=1, cantidad_realizada=0,
                           observaciones='Reemplazo previsto según el diagnóstico.') for c in part_codes]
             saved = technical.save(ingreso, self.tech, dict(revision=0,

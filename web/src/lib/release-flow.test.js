@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { getReleaseFlow } from "./release-flow.js";
+import {
+  confirmApprovalPrintMessage,
+  getReleaseFlow,
+  offersReleaseOrderOnApproval,
+} from "./release-flow.js";
 import { classifyReleaseSelection } from "./release-bulk.js";
 
 // Caso del 07/09/2026 (OS 29666): la OS llegó a "Listo para liberar" y se liberó con el
@@ -32,7 +36,7 @@ test("no deja liberar la reparación de un cliente que nadie presupuestó", () =
     const flow = getReleaseFlow({ id: 29639, estado: "reparado", presupuesto_estado, motivo: "reparación" });
 
     assert.equal(flow.canSubmit, false, `dejó liberar con presupuesto ${presupuesto_estado}`);
-    assert.match(flow.blockedReason, /no tiene presupuesto/);
+    assert.match(flow.blockedReason, /no está cerrado/);
   }
 });
 
@@ -43,9 +47,7 @@ test("el \"No aplica\" es la salida para el trabajo que no se cobra", () => {
   assert.equal(flow.canSubmit, true);
 });
 
-test("lo que no se le cobra a nadie sigue saliendo sin presupuesto", () => {
-  // Garantías, equipos nuestros, alquileres y demos se reparan sin presupuestar: el corte
-  // no los puede frenar o el taller se queda con los equipos adentro.
+test("la garantía y el trabajo sin cargo también requieren cerrar el presupuesto", () => {
   const casos = [
     { nombre: "garantía de fábrica", row: { garantia_fabrica: true } },
     { nombre: "garantía de reparación", row: { garantia_reparacion: true } },
@@ -60,8 +62,9 @@ test("lo que no se le cobra a nadie sigue saliendo sin presupuesto", () => {
 
   for (const { nombre, row } of casos) {
     const flow = getReleaseFlow({ id: 1, estado: "reparado", presupuesto_estado: "pendiente", ...row });
-    assert.equal(flow.blockedReason, "", `bloqueó ${nombre}`);
-    assert.equal(flow.canSubmit, true, `no dejó liberar ${nombre}`);
+    assert.match(flow.blockedReason, /no está cerrado/, `dejó liberar ${nombre}`);
+    assert.equal(flow.canSubmit, false, `dejó liberar ${nombre}`);
+    assert.equal(getReleaseFlow({ id: 1, estado: "reparado", ...row, presupuesto_estado: "aprobado", total: 0 }).canSubmit, true);
   }
 });
 
@@ -76,14 +79,14 @@ test("el MG vendido vuelve a necesitar presupuesto", () => {
   });
 
   assert.equal(flow.canSubmit, false);
-  assert.match(flow.blockedReason, /no tiene presupuesto/);
+  assert.match(flow.blockedReason, /no está cerrado/);
 });
 
-test("el equipo vuelve al cliente cuando no se repara", () => {
-  // `no_se_repara` devuelve el equipo sin trabajo que cobrar y no frena por presupuesto pendiente.
+test("la devolución sin reparar también requiere cerrar el presupuesto", () => {
   const flow = getReleaseFlow({ id: 1, estado: "no_se_repara", presupuesto_estado: "pendiente" });
-  assert.equal(flow.blockedReason, "");
-  assert.equal(flow.canSubmit, true);
+  assert.match(flow.blockedReason, /no está cerrado/);
+  assert.equal(flow.canSubmit, false);
+  assert.equal(getReleaseFlow({ id: 1, estado: "no_se_repara", presupuesto_estado: "rechazado" }).canSubmit, true);
 });
 
 test("controlado sin defecto en equipo de cliente requiere presupuesto cerrado para salir", () => {
@@ -91,15 +94,15 @@ test("controlado sin defecto en equipo de cliente requiere presupuesto cerrado p
   // debe estar aprobado, rechazado o marcado explícitamente como no_aplica.
   const flowPendiente = getReleaseFlow({ id: 1, estado: "controlado_sin_defecto", presupuesto_estado: "pendiente" });
   assert.equal(flowPendiente.canSubmit, false);
-  assert.match(flowPendiente.blockedReason, /no tiene presupuesto/);
+  assert.match(flowPendiente.blockedReason, /no está cerrado/);
 
   const flowNoAplica = getReleaseFlow({ id: 1, estado: "controlado_sin_defecto", presupuesto_estado: "no_aplica" });
   assert.equal(flowNoAplica.blockedReason, "");
   assert.equal(flowNoAplica.canSubmit, true);
 
   const flowPropio = getReleaseFlow({ id: 1, estado: "controlado_sin_defecto", presupuesto_estado: "pendiente", numero_interno: "MG 1234" });
-  assert.equal(flowPropio.blockedReason, "");
-  assert.equal(flowPropio.canSubmit, true);
+  assert.match(flowPropio.blockedReason, /no está cerrado/);
+  assert.equal(flowPropio.canSubmit, false);
 });
 
 test("una OS ya liberada puede reimprimir aunque el presupuesto siga sin aprobar", () => {
@@ -151,13 +154,13 @@ test("el lote también aparta la OS con el presupuesto sin aprobar", () => {
 
 test("un presupuesto anulado, emitido o desconocido no habilita la reparación cobrable", () => {
   for (const presupuesto_estado of ["anulado", "emitido", "desconocido"]) {
-    assert.equal(getReleaseFlow({ estado: "reparado", presupuesto_estado }).canSubmit, false);
+    assert.equal(getReleaseFlow({ id: 1, estado: "reparado", presupuesto_estado }).canSubmit, false);
   }
 });
 
 test("una serie con aspecto de MG o una garantía falsa no eximen del presupuesto", () => {
   for (const extra of [{ numero_serie: "MG 1234" }, { garantia_fabrica: "false" }]) {
-    assert.equal(getReleaseFlow({ estado: "reparado", presupuesto_estado: "pendiente", ...extra }).canSubmit, false);
+    assert.equal(getReleaseFlow({ id: 1, estado: "reparado", presupuesto_estado: "pendiente", ...extra }).canSubmit, false);
   }
 });
 
@@ -169,3 +172,89 @@ test("el lote aparta también la reparación sin presupuesto", () => {
   assert.deepEqual(ready.map((item) => item.id), [1]);
   assert.deepEqual(blocked.map((item) => item.id), [2]);
 });
+
+test("SIED OS 29868 solo queda lista después de aprobar el presupuesto de garantía por $0", () => {
+  const row = { id: 29868, estado: "reparado", garantia_reparacion: true, total: 0 };
+  for (const presupuesto_estado of ["pendiente", "presupuestado", "emitido"]) {
+    assert.equal(getReleaseFlow({ ...row, presupuesto_estado }).canSubmit, false);
+    assert.deepEqual(classifyReleaseSelection([{ ...row, presupuesto_estado }]).ready, []);
+  }
+  assert.equal(getReleaseFlow({ ...row, presupuesto_estado: "aprobado" }).canSubmit, true);
+  assert.equal(classifyReleaseSelection([{ ...row, presupuesto_estado: "aprobado" }]).ready[0].id, 29868);
+});
+
+test("una resolución anticipada no saltea el presupuesto pendiente", () => {
+  assert.equal(getReleaseFlow({ id: 1, estado: "reparar", resolucion: "no_reparado", presupuesto_estado: "pendiente" }).canSubmit, false);
+});
+
+test("offersReleaseOrderOnApproval incluye controlados sin defecto igual que reparados para equipos de clientes", () => {
+  assert.equal(offersReleaseOrderOnApproval({ id: 1, estado: "reparado" }), true);
+  assert.equal(offersReleaseOrderOnApproval({ id: 2, estado: "controlado_sin_defecto" }), true);
+  assert.equal(offersReleaseOrderOnApproval({ id: 3, estado: "CONTROLADO_SIN_DEFECTO" }), true);
+
+  // Lote en Presupuestados: 3 reparados + 1 controlado sin defecto -> los 4 imprimen orden de salida
+  const lote = [
+    { id: 30037, estado: "reparado" },
+    { id: 30038, estado: "reparado" },
+    { id: 30039, estado: "controlado_sin_defecto" },
+    { id: 30040, estado: "reparado" },
+  ];
+  assert.deepEqual(
+    lote.filter(offersReleaseOrderOnApproval).map((r) => r.id),
+    [30037, 30038, 30039, 30040],
+  );
+});
+
+test("offersReleaseOrderOnApproval excluye equipos propios de MG BIO y estados aún no finalizados", () => {
+  for (const estado of ["reparado", "controlado_sin_defecto"]) {
+    assert.equal(offersReleaseOrderOnApproval({ id: 1, estado, numero_interno: "MG 1234" }), false);
+    assert.equal(offersReleaseOrderOnApproval({ id: 1, estado, es_propietario_mg: true }), false);
+    assert.equal(offersReleaseOrderOnApproval({ id: 1, estado, es_cliente_mg_owner: true }), false);
+    // Un MG vendido pertenece al cliente y sí ofrece orden de salida
+    assert.equal(
+      offersReleaseOrderOnApproval({ id: 1, estado, numero_interno: "MG 1234", mg_estado: "inactivo_venta" }),
+      true,
+    );
+  }
+
+  for (const estado of ["ingresado", "diagnosticado", "presupuestado", "reparar", "no_se_repara", "liberado", "", null]) {
+    assert.equal(offersReleaseOrderOnApproval({ id: 1, estado }), false, `ofreció orden para estado ${estado}`);
+  }
+});
+
+test("confirmApprovalPrintMessage adapta el texto a reparados, controlados sin defecto y lotes mixtos", () => {
+  assert.equal(confirmApprovalPrintMessage([]), "");
+  assert.equal(
+    confirmApprovalPrintMessage({ id: 30037, estado: "reparado" }),
+    "Este equipo ya está reparado. ¿Imprimir orden de salida?",
+  );
+  assert.equal(
+    confirmApprovalPrintMessage([{ id: 30039, estado: "controlado_sin_defecto" }]),
+    "Este equipo ya está controlado sin defecto. ¿Imprimir orden de salida?",
+  );
+  assert.equal(
+    confirmApprovalPrintMessage([
+      { id: 30037, estado: "reparado" },
+      { id: 30038, estado: "reparado" },
+    ]),
+    "Hay 2 equipos reparados. ¿Imprimir todas las órdenes de salida juntas?",
+  );
+  assert.equal(
+    confirmApprovalPrintMessage([
+      { id: 30039, estado: "controlado_sin_defecto" },
+      { id: 30041, estado: "controlado_sin_defecto" },
+    ]),
+    "Hay 2 equipos controlados sin defecto. ¿Imprimir todas las órdenes de salida juntas?",
+  );
+  assert.equal(
+    confirmApprovalPrintMessage([
+      { id: 30037, estado: "reparado" },
+      { id: 30038, estado: "reparado" },
+      { id: 30039, estado: "controlado_sin_defecto" },
+      { id: 30040, estado: "reparado" },
+    ]),
+    "Hay 4 equipos listos para salir (reparados / controlados sin defecto). ¿Imprimir todas las órdenes de salida juntas?",
+  );
+});
+
+

@@ -222,6 +222,42 @@ def delivery_order_general_legend_lines(order: dict[str, Any]) -> list[str]:
     return result
 
 
+SWAP_RECEIVED_TITLE = "Se reciben en parte de pago:"
+
+
+def swap_received_device_line(device: dict[str, Any]) -> str:
+    """Un equipo recibido en parte de pago: marca y modelo, serie y su OS."""
+    label = _text(device.get("equipmentLabel") or device.get("equipment_label")) or "Equipo"
+    serial = _text(device.get("equipmentSerial") or device.get("equipment_serial"))
+    internal = _text(device.get("equipmentInternalNumber") or device.get("equipment_internal_number"))
+    identifier = f"NS {serial}" if serial else (f"Interno {internal}" if internal else "")
+    reference = format_os_reference(device.get("ingresoId") or device.get("ingreso_id"))
+    line = " ".join(part for part in ("-", label, identifier) if part)
+    return f"{line} ({reference})" if reference else line
+
+
+def swap_received_legend_lines(order: dict[str, Any]) -> list[str]:
+    """Pie del RT de un cambio de equipos: lo que el cliente deja en parte de pago.
+
+    Va después de los artículos vendidos. Los equipos recibidos no son renglones de
+    artículo: si lo fueran, Bejerman los descontaría del stock como si salieran.
+    """
+    devices = [
+        device
+        for device in (order.get("receivedDevices") or order.get("received_devices") or [])
+        if isinstance(device, dict)
+        and not device.get("discardedAt")
+        and _text(device.get("status")).lower() != "descartado"
+    ]
+    if not devices:
+        return []
+    devices = sorted(devices, key=lambda device: device.get("sortOrder") or 0)
+    lines = [SWAP_RECEIVED_TITLE]
+    for device in devices:
+        lines.extend(wrap_remito_legend_lines(swap_received_device_line(device), max_width=50))
+    return lines
+
+
 def format_rental_article_accessories_legend(accessories: Any) -> str:
     """Formatea la leyenda de accesorios para un tipo/artículo de equipos en alquiler.
 

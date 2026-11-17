@@ -1853,8 +1853,12 @@ export default function ServiceSheet() {
       await refreshIngreso({ strong: 1 });
       setErr("");
       setPropioMgModalOpen(false);
+      // Con el taller ya terminado, el equipo propio pasa en el momento a la estantería.
+      const pase = resp?.pase_estanteria
+        ? " El taller ya había terminado la OS: el equipo pasó a la Estantería de Alquiler y se pidió el pase de su stock a STL."
+        : "";
       anunciarPatrimonial(
-        `Alta de MG registrada (${numeroInterno}).`,
+        `Alta de MG registrada (${numeroInterno}).${pase}`,
         resp?.patrimonial_email,
         "alta_mg",
       );
@@ -1910,7 +1914,8 @@ export default function ServiceSheet() {
     let active = true;
     (async () => {
       try {
-        const rows = await getVariantesPorModelo(modeloIdSel);
+        // Sin caché: la variante pudo agregarse recién en el catálogo, incluso desde otra pestaña.
+        const rows = await getVariantesPorModelo(modeloIdSel, true);
         const seen = new Set();
         const variantes = (Array.isArray(rows) ? rows : [])
           .filter((item) => item?.active !== false)
@@ -1971,6 +1976,9 @@ export default function ServiceSheet() {
 
   const estadoLower = (data?.estado || "").toLowerCase();
   const isEntregadoOBaja = estadoLower === "entregado" || estadoLower === "baja" || isSaleTicketState(estadoLower);
+  // El diagnóstico y los trabajos quedan cerrados con la OS entregada o vendida. De baja no:
+  // el técnico tiene que poder asentar por qué el equipo quedó fuera de servicio.
+  const isDiagnosticoCongelado = estadoLower === "entregado" || isSaleTicketState(estadoLower);
 
   // carga general
   useEffect(() => {
@@ -2021,7 +2029,7 @@ export default function ServiceSheet() {
     const assignedToMe = userId && data?.asignado_a === userId;
     const canEditDiagLocal = canEditDiagPermission && (canAssignTecnico || assignedToMe);
     if (!canEditDiagLocal) return;
-    if (isEntregadoOBaja) return;
+    if (isDiagnosticoCongelado) return;
 
     const curDesc = data?.descripcion_problema ?? "";
     const curTrab = data?.trabajos_realizados ?? "";
@@ -2449,6 +2457,7 @@ export default function ServiceSheet() {
           canHabilitarReparacionCotizacion={canAutorizarReparar}
           actAsTech={actAsTech}
           canEditDiag={canEditDiag}
+          diagnosticoCongelado={isDiagnosticoCongelado}
           canMarkReparado={canMarkReparado}
           patch={patch}
           setErr={setErr}
@@ -2490,7 +2499,7 @@ export default function ServiceSheet() {
 
       {/* DERIVACIONES */}
       {activeTab === "derivaciones" && canViewDerivacionesTab && (
-        <DerivacionesTab id={id} canManage={canManageDerivations} setErr={setErr} refreshIngreso={refreshIngreso} />
+        <DerivacionesTab id={id} ingreso={data} canManage={canManageDerivations} setErr={setErr} refreshIngreso={refreshIngreso} />
       )}
 
       {relatedOpen && (
@@ -3205,6 +3214,13 @@ export default function ServiceSheet() {
               <div className="text-xs text-gray-500">
                 Se validará que el MG no exista en otro equipo antes de guardar.
               </div>
+
+              {["reparado", "controlado_sin_defecto"].includes(String(data?.estado || "").toLowerCase()) && (
+                <div className="rounded border border-sky-200 bg-sky-50 p-2 text-xs text-sky-900">
+                  El taller ya terminó esta OS: al confirmar, el equipo pasa a la Estantería de Alquiler y se
+                  pide el pase de su stock a STL.
+                </div>
+              )}
 
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button

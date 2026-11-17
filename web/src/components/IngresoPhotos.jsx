@@ -489,7 +489,7 @@ export default function IngresoPhotos({ ingresoId, canManage, showFilters = fals
             type="button"
             disabled={loading}
           >
-            {loading ? "Cargando..." : "Ver ms"}
+            {loading ? "Cargando..." : "Ver más"}
           </button>
         </div>
       )}

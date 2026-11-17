@@ -20,8 +20,14 @@ from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from ..bejerman_catalog_cache import article_descriptions, stock_rows as cached_stock_rows
-from ..bejerman_companies import list_ingress_companies
+from ..alta_propios_articulos import (
+    buscar_articulos_equipo,
+    clave_articulo,
+    contar_stock_por_articulo,
+    ubicar_articulo,
+)
+from ..bejerman_catalog_cache import article_catalog, article_descriptions, stock_rows as cached_stock_rows
+from ..bejerman_companies import company_for_key, list_ingress_companies
 from ..bejerman_sdk import (
     BejermanSDKClient,
     BejermanSdkConfigError,
@@ -35,7 +41,9 @@ from ..bejerman_sync import (
     BejermanConfigError,
     _mapping_for_context,
     enqueue_stock_val_to_stl_lote,
+    upsert_article_mapping,
 )
+from ..patrimonial_notifications import notify_alta_propios_email
 from ..permissions import MappedPermissionGuard
 from .devices_views import (
     MG_KEY_PATTERN,
@@ -143,6 +151,42 @@ def _leer_filas(raw) -> list[dict]:
     return filas
 
 
+def _empresa_label(company_key) -> str:
+    company = company_for_key(company_key, default=None)
+    return company.label if company else str(company_key or "")
+
+
+def _mapeo_del_modelo(cabecera) -> dict:
+    """La asociación artículo ↔ modelo guardada para el modelo y la variante del alta, en su empresa.
+
+    Es la misma que mira el worker (`_mapping_for_context` con la variante del equipo o, si no
+    tiene, la del modelo).
+    """
+    context = {"model_id": cabecera["model_id"], "variante": cabecera["variante"] or cabecera["model_variante"]}
+    return _mapping_for_context(context, cabecera["company_key"]) or {}
+
+
+def _conflicto_de_mapeo(cabecera, mapeo) -> "_PedidoInvalido | None":
+    """El modelo ya está asociado a otro artículo en esa empresa: no se pisa desde el alta.
+
+    Esa asociación la usan también los remitos y los movimientos de stock de los equipos de clientes
+    del mismo modelo; cambiarla de rebote al dar de alta un equipo propio los desviaría a todos.
+    """
+    actual = str(mapeo.get("article_code") or "").strip()
+    elegido = cabecera.get("article_code") or ""
+    if not elegido or not actual or clave_articulo(actual) == clave_articulo(elegido):
+        return None
+    variante = cabecera["variante"] or cabecera["model_variante"]
+    descripcion = str(mapeo.get("article_description") or "").strip()
+    return _PedidoInvalido(
+        f"En {_empresa_label(cabecera['company_key'])}, {cabecera['modelo_label']}"
+        f"{f' (variante {variante})' if variante else ''} ya está asociado al artículo {actual}"
+        f"{f' ({descripcion})' if descripcion else ''}, no al {elegido}. Si es otro equipo, elegí la "
+        "variante que lo distingue; si la asociación está mal, corregila antes de dar de alta.",
+        "MODELO_CON_OTRO_ARTICULO",
+    )
+
+
 def _leer_cabecera(data) -> dict:
     company_key = _bejerman_company_key_or_default(data.get("empresa") or data.get("company_key"))
     if not company_key:
@@ -154,9 +198,16 @@ def _leer_cabecera(data) -> dict:
             f"El depósito {source} no es un origen válido para un alta de equipos propios.",
             "DEPOSITO_INVALIDO",
         )
-    tipo_equipo = sentence_case_tipo_equipo(data.get("tipo_equipo"))
-    if not tipo_equipo:
-        raise _PedidoInvalido("Elegí el tipo de equipo.", "TIPO_REQUERIDO")
+    # El artículo de Bejerman elegido en el buscador. Es opcional para no romper un pedido viejo: sin
+    # él, el artículo sale de la partida y de la asociación del modelo, como antes.
+    article_code = str(data.get("article_code") or "").strip()
+    if article_code:
+        prefijo = _ingresos_views()._swap_equipment_article_prefix().upper()
+        if not clave_articulo(article_code).startswith(prefijo):
+            raise _PedidoInvalido(
+                f"El artículo {article_code} no es un equipo: los equipos son los artículos que empiezan con {prefijo}.",
+                "ARTICULO_NO_ES_EQUIPO",
+            )
     marca_id = _parse_int_or_none(data.get("marca_id"))
     model_id = _parse_int_or_none(data.get("model_id"))
     if not marca_id or not model_id:
@@ -182,6 +233,10 @@ def _leer_cabecera(data) -> dict:
     if model.get("marca_id") is not None and int(model["marca_id"]) != marca_id:
         raise _PedidoInvalido("El modelo elegido no pertenece a esa marca.", "MODELO_DE_OTRA_MARCA")
     tipo_modelo = str(model.get("tipo_equipo") or "").strip()
+    # Con el equipo tomado de la asociación del artículo el tipo es el del modelo; si no viene, se usa ése.
+    tipo_equipo = sentence_case_tipo_equipo(data.get("tipo_equipo")) or sentence_case_tipo_equipo(tipo_modelo)
+    if not tipo_equipo:
+        raise _PedidoInvalido("Elegí el tipo de equipo.", "TIPO_REQUERIDO")
     if tipo_modelo and tipo_modelo.lower() != tipo_equipo.lower():
         raise _PedidoInvalido(
             f"El modelo {model['modelo']} es de tipo {tipo_modelo}, no {tipo_equipo}.",
@@ -200,7 +255,7 @@ def _leer_cabecera(data) -> dict:
             "en la estantería de alquiler.",
             "RENTAL_SHELF_MISSING",
         )
-    return {
+    cabecera = {
         "company_key": company_key,
         "source": source,
         "target": target,
@@ -210,9 +265,22 @@ def _leer_cabecera(data) -> dict:
         "variante": str(data.get("variante") or "").strip(),
         "model_variante": str(model.get("variante") or "").strip(),
         "modelo_label": " ".join(p for p in (model.get("marca"), model.get("modelo")) if p) or f"el modelo {model_id}",
+        "marca_nombre": str(model.get("marca") or "").strip(),
+        "modelo_nombre": str(model.get("modelo") or "").strip(),
         "customer_id": customer_id,
         "ubicacion_id": ubicacion_id,
+        "article_code": article_code,
+        "article_description": str(data.get("article_description") or "").strip(),
+        "guardar_mapeo": False,
     }
+    if article_code:
+        mapeo = _mapeo_del_modelo(cabecera)
+        conflicto = _conflicto_de_mapeo(cabecera, mapeo)
+        if conflicto:
+            raise conflicto
+        # Sin asociación guardada, la que indicó el operador queda para las próximas altas.
+        cabecera["guardar_mapeo"] = not str(mapeo.get("article_code") or "").strip()
+    return cabecera
 
 
 def _articulos_del_modelo(cabecera) -> tuple[str, str]:
@@ -232,6 +300,52 @@ def _articulos_del_modelo(cabecera) -> tuple[str, str]:
     code = str(mapping.get("article_code") or "").strip()
     manual = str(mapping.get("match_source") or "").strip().lower() == "manual"
     return (code if manual else ""), code
+
+
+def _mapeos_de_articulos(codigos, company_key) -> dict:
+    """Artículo de Bejerman -> equipos de NEXORA asociados en esa empresa, los confirmados a mano primero.
+
+    El cambio de equipo usa `_swap_article_model_map`, que mira todas las empresas. Acá no alcanza:
+    hay códigos que en SEPID y en MG BIO son productos distintos (el 1111002 es CPAP G1 en una y G1
+    en la otra), y el equipo de una empresa se le atribuiría al artículo de la otra.
+    """
+    codes = sorted({_norm_code(code) for code in (codigos or []) if _norm_code(code)})
+    if not codes:
+        return {}
+    rows = q(
+        """
+        SELECT UPPER(TRIM(am.article_code)) AS article_code,
+               am.model_id,
+               COALESCE(am.variante,'') AS variante,
+               COALESCE(am.match_source,'') AS match_source,
+               COALESCE(m.nombre,'') AS modelo,
+               COALESCE(m.tipo_equipo,'') AS tipo_equipo,
+               m.marca_id,
+               COALESCE(b.nombre,'') AS marca
+          FROM bejerman_article_mappings am
+          JOIN models m ON m.id = am.model_id
+          LEFT JOIN marcas b ON b.id = m.marca_id
+         WHERE UPPER(TRIM(am.article_code)) = ANY(%s)
+           AND am.company_key = %s
+         ORDER BY (am.match_source = 'manual') DESC, am.id
+        """,
+        [codes, company_key],
+    ) or []
+    out: dict = {}
+    for row in rows:
+        out.setdefault(row["article_code"], []).append(row)
+    return out
+
+
+def _modelos_por_articulo(codigos, company_key, model_id) -> dict:
+    """Un modelo por artículo, para el aviso de "asociado a otro modelo".
+
+    Si el artículo está asociado a varios modelos y uno es el del alta, va ése, para no avisar de más.
+    """
+    out = {}
+    for code, rows in _mapeos_de_articulos(codigos, company_key).items():
+        out[code] = next((row for row in rows if row.get("model_id") == model_id), rows[0])
+    return out
 
 
 def _contexto_stock(cabecera, filas, actor_user_id, *, refrescar: bool) -> dict:
@@ -267,13 +381,15 @@ def _contexto_stock(cabecera, filas, actor_user_id, *, refrescar: bool) -> dict:
             )
             codigos.add(article_code)
     descripciones = {}
-    if codigos:
+    # La descripción del artículo elegido también, para nombrarlo en los errores aunque ninguna serie lo tenga.
+    a_describir = codigos | ({cabecera["article_code"]} if cabecera.get("article_code") else set())
+    if a_describir:
         try:
-            descripciones = article_descriptions(client, sorted(codigos), company_key) or {}
+            descripciones = article_descriptions(client, sorted(a_describir), company_key) or {}
         except Exception:
             # El catálogo es opcional: sin él la fila se muestra igual con el código.
             logger.exception("No se pudieron leer las descripciones de artículos")
-    modelos = ingresos._swap_article_model_map(sorted(codigos)) if codigos else {}
+    modelos = _modelos_por_articulo(codigos, company_key, cabecera["model_id"])
     confirmado, mapeado = _articulos_del_modelo(cabecera)
     return {
         "stock_por_serie": por_serie,
@@ -318,6 +434,11 @@ def _mg_existentes(filas) -> dict:
         [valores],
     ) or []
     return {row["mg"]: row["id"] for row in rows}
+
+
+def _etiqueta_articulo(code, descripciones) -> str:
+    descripcion = str((descripciones or {}).get(code) or "").strip()
+    return f"{code} ({descripcion})" if descripcion else str(code)
 
 
 def _elegir_articulo(
@@ -389,8 +510,13 @@ def evaluar_filas(
     articulo_mapeado,
     series_existentes,
     mg_existentes,
+    articulo_elegido="",
 ):
-    """Qué pasa con cada fila. Función pura: todo lo que sabe de la base y de Bejerman le llega."""
+    """Qué pasa con cada fila. Función pura: todo lo que sabe de la base y de Bejerman le llega.
+
+    Con `articulo_elegido` (el del buscador) cada serie tiene que ser de ese artículo; sin él, el
+    artículo sale de la partida y de la asociación del modelo.
+    """
     source = cabecera["source"]
     target = cabecera["target"]
     filas_por_serie: dict[str, list] = {}
@@ -440,7 +566,30 @@ def evaluar_filas(
         accion = ""
         article_code = ""
         deposito = ""
-        if clave and not cientifica:
+        if clave and not cientifica and articulo_elegido:
+            en_origen, en_destino, otros, codigo_real = ubicar_articulo(
+                stock_por_serie.get(clave) or [], articulo_elegido, source, target
+            )
+            if en_origen and en_destino:
+                errores.append(
+                    f"La partida figura con stock en {source} y en {target} a la vez: corregí el stock en "
+                    "Bejerman antes de darla de alta."
+                )
+            elif en_origen or en_destino:
+                article_code = codigo_real or articulo_elegido
+                deposito = source if en_origen else target
+                accion = ACCION_TRANSFERIR if en_origen else ACCION_YA_EN_DESTINO
+                if accion == ACCION_YA_EN_DESTINO:
+                    avisos.append(f"Ya está en {target}: no se mueve stock.")
+            elif otros:
+                errores.append(
+                    f"En Bejerman esta serie es del artículo "
+                    f"{', '.join(_etiqueta_articulo(code, descripciones) for code in otros)}, no del elegido "
+                    f"({_etiqueta_articulo(articulo_elegido, descripciones)}): revisá la serie o el artículo."
+                )
+            else:
+                errores.append(f"No tiene stock en {source} ni en {target} en Bejerman.")
+        elif clave and not cientifica:
             renglones = stock_por_serie.get(clave) or []
             en_origen = [r for r in renglones if _norm_code(r["deposito"]) == source]
             en_destino = [r for r in renglones if _norm_code(r["deposito"]) == target]
@@ -508,8 +657,41 @@ def _evaluar_con_base(cabecera, filas, contexto) -> dict:
         cabecera=cabecera,
         series_existentes=_series_existentes(filas, cabecera["tipo_equipo"]),
         mg_existentes=_mg_existentes(filas),
+        articulo_elegido=cabecera.get("article_code") or "",
         **contexto,
     )
+
+
+def _datos_del_aviso(cabecera, contexto, creados, lote) -> dict:
+    """Lo que el aviso a patrimonio necesita saber del alta (ver `alta_propios_aviso`)."""
+    articulos = sorted({creado["article_code"] for creado in creados if creado.get("article_code")})
+    articulo = cabecera["article_code"] or (articulos[0] if len(articulos) == 1 else ", ".join(articulos))
+    descripciones = contexto.get("descripciones") or {}
+    return {
+        "empresa": _empresa_label(cabecera["company_key"]),
+        "empresa_key": cabecera["company_key"],
+        "articulo": articulo,
+        "articulo_descripcion": str(descripciones.get(articulo) or cabecera["article_description"] or "").strip(),
+        "tipo_equipo": cabecera["tipo_equipo"],
+        "marca": cabecera["marca_nombre"],
+        "modelo": cabecera["modelo_nombre"],
+        "variante": cabecera["variante"] or cabecera["model_variante"],
+        "origen": cabecera["source"],
+        "destino": cabecera["target"],
+        "ubicacion": RENTAL_SHELF_LOCATION_NAME,
+        "lote_id": lote.get("lote_id"),
+        "lote": lote.get("reference") or "",
+        "equipos": [
+            {
+                "device_id": creado["id"],
+                "numero_serie": creado["numero_serie"],
+                "numero_interno": creado["numero_interno"],
+                "accion": creado["accion"],
+                "articulo": creado["article_code"],
+            }
+            for creado in creados
+        ],
+    }
 
 
 def _actor_id(request):
@@ -606,6 +788,33 @@ class DeviceAltaMasivaView(_AltaMasivaBase):
                         },
                         status=400,
                     )
+                mapeo_guardado = False
+                if cabecera["article_code"]:
+                    # Se vuelve a mirar adentro de la transacción: otro usuario pudo asociar el modelo
+                    # mientras tanto, y desde el alta una asociación existente no se pisa.
+                    mapeo = _mapeo_del_modelo(cabecera)
+                    conflicto = _conflicto_de_mapeo(cabecera, mapeo)
+                    if conflicto:
+                        transaction.set_rollback(True)
+                        return conflicto.response()
+                    if not str(mapeo.get("article_code") or "").strip():
+                        upsert_article_mapping(
+                            model_id=cabecera["model_id"],
+                            variante=cabecera["variante"] or cabecera["model_variante"],
+                            article_code=cabecera["article_code"],
+                            article_description=(
+                                str((contexto.get("descripciones") or {}).get(cabecera["article_code"]) or "")
+                                or cabecera["article_description"]
+                            ),
+                            match_source="manual",
+                            source_payload={
+                                "source": "alta_equipos_propios",
+                                "series": [fila["numero_serie"] for fila in resultado["filas"]][:20],
+                            },
+                            confirmed_by=actor_user_id,
+                            company_key=cabecera["company_key"],
+                        )
+                        mapeo_guardado = True
                 creados = []
                 for fila in resultado["filas"]:
                     device_id = exec_returning(
@@ -661,6 +870,24 @@ class DeviceAltaMasivaView(_AltaMasivaBase):
                 status=409,
             )
 
+        # El aviso a patrimonio, como con las bajas y las altas de una OS. Va en su propio savepoint:
+        # si falla, los equipos quedan dados de alta igual y la respuesta dice qué pasó con el aviso.
+        # Se encola en la misma transacción que el alta, así que no sale si el alta no se confirma.
+        try:
+            with transaction.atomic():
+                aviso_patrimonial = notify_alta_propios_email(
+                    request, alta=_datos_del_aviso(cabecera, contexto, creados, lote)
+                )
+        except Exception as exc:
+            logger.exception("No se pudo avisar a patrimonio el alta del lote %s", lote.get("lote_id"))
+            aviso_patrimonial = {
+                "event": "alta_propios",
+                "status": "error",
+                "detail": f"No se pudo preparar el aviso a patrimonio: {type(exc).__name__}: {exc}",
+                "recipients": [],
+                "deliveryIds": [],
+            }
+
         resumen = resultado["resumen"]
         return Response(
             {
@@ -676,12 +903,79 @@ class DeviceAltaMasivaView(_AltaMasivaBase):
                     "target_deposit": lote["target_deposit"],
                     "jobs": len(lote["jobs"]),
                 },
+                "article_code": cabecera["article_code"],
+                "mapeo_guardado": mapeo_guardado,
+                "aviso_patrimonial": aviso_patrimonial,
             },
             status=201,
         )
 
 
+class DeviceAltaMasivaArticulosView(APIView):
+    """Buscador de artículos de equipo de Bejerman para el alta de propios, por código o descripción.
+
+    Es el primer paso del alta, como cuando se busca la referencia de Bejerman de un modelo en el
+    catálogo: con el artículo elegido, el equipo de NEXORA sale de la asociación guardada en esa
+    empresa o lo indica el operador. Cada artículo trae cuántas unidades tiene en el depósito de
+    origen y los equipos de NEXORA a los que está asociado; sin texto de búsqueda se listan sólo los
+    que tienen unidades ahí. El catálogo y el stock salen de la cache de Bejerman: tipear no baja
+    nada de nuevo.
+    """
+
+    permission_classes = [permissions.IsAuthenticated, MappedPermissionGuard]
+
+    def get(self, request):
+        require_roles(request, ROLES_ALTA)
+        company_key = _bejerman_company_key_or_default(request.GET.get("empresa"))
+        if not company_key:
+            return _PedidoInvalido("Empresa Bejerman no válida.", "EMPRESA_INVALIDA").response()
+        source = str(request.GET.get("deposito") or "VAL").strip().upper()
+        if source not in _source_deposits():
+            return _PedidoInvalido(
+                f"El depósito {source} no es un origen válido para un alta de equipos propios.",
+                "DEPOSITO_INVALIDO",
+            ).response()
+        limite = min(max(_parse_int_or_none(request.GET.get("limit")) or 30, 1), 50)
+        prefijo = _ingresos_views()._swap_equipment_article_prefix()
+        try:
+            client = BejermanSDKClient(
+                company_key=company_key, actor_user_id=_actor_id(request), allow_system_credentials=True
+            )
+            catalogo = article_catalog(client, company_key)
+            stock = contar_stock_por_articulo(cached_stock_rows(client, company_key, source) or [], prefijo)
+        except BEJERMAN_NO_DISPONIBLE as exc:
+            return _bejerman_no_disponible(exc)
+        except Exception:
+            logger.exception("No se pudo leer el catálogo de artículos de %s", company_key)
+            return Response(
+                {
+                    "detail": "No se pudo consultar el catálogo de artículos de Bejerman. Probá de nuevo en un momento.",
+                    "conflict_type": "BEJERMAN_UNAVAILABLE",
+                },
+                status=502,
+            )
+        items = buscar_articulos_equipo(
+            catalogo.items, request.GET.get("q") or "", prefijo=prefijo, stock_por_articulo=stock, limite=limite
+        )
+        mapeos = _mapeos_de_articulos([item["article_code"] for item in items], company_key)
+        for item in items:
+            item["modelos"] = [
+                {
+                    "model_id": row["model_id"],
+                    "marca_id": row["marca_id"],
+                    "marca": row["marca"],
+                    "modelo": row["modelo"],
+                    "tipo_equipo": row["tipo_equipo"],
+                    "variante": row["variante"],
+                    "confirmado": str(row.get("match_source") or "").lower() == "manual",
+                }
+                for row in mapeos.get(clave_articulo(item["article_code"]), [])
+            ]
+        return Response({"items": items, "empresa": company_key, "deposito": source})
+
+
 __all__ = [
+    "DeviceAltaMasivaArticulosView",
     "DeviceAltaMasivaView",
     "DeviceAltaMasivaValidarView",
     "evaluar_filas",

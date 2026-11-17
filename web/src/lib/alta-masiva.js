@@ -72,6 +72,60 @@ export function removeAltaMasivaLines(text, lineNumbers) {
     .join("\n");
 }
 
+// "BPAP · BMC G3 B30VT · Con humidificador"
+export function equipoTexto(equipo) {
+  if (!equipo) return "";
+  const modelo = [equipo.marca, equipo.modelo].map((p) => clean(p)).filter(Boolean).join(" ");
+  return [clean(equipo.tipo_equipo), modelo, clean(equipo.variante)].filter(Boolean).join(" · ");
+}
+
+// El equipo de NEXORA del alta de propios. Con el artículo de Bejerman elegido, sale de la
+// asociación guardada en esa empresa (si hay varias, de la que se eligió); sin asociación, o si el
+// operador pidió elegirlo a mano, de tipo, marca y modelo. Devuelve lo que viaja en el pedido y lo
+// que falta elegir para poder validar.
+export function equipoDelAlta({
+  articulo = null,
+  manual = false,
+  asociadoIndex = null,
+  tipo = "",
+  marcaId = null,
+  modeloId = "",
+  variante = "",
+} = {}) {
+  if (!articulo) return { modo: "", equipo: null, faltan: ["el artículo de Bejerman"] };
+  const modelos = Array.isArray(articulo.modelos) ? articulo.modelos : [];
+  if (!manual && modelos.length) {
+    const asociado = modelos[modelos.length === 1 ? 0 : asociadoIndex] || null;
+    if (!asociado) return { modo: "asociado", equipo: null, faltan: ["el equipo de NEXORA"] };
+    return {
+      modo: "asociado",
+      equipo: {
+        tipo_equipo: clean(asociado.tipo_equipo),
+        marca_id: Number(asociado.marca_id) || null,
+        model_id: Number(asociado.model_id) || null,
+        variante: clean(asociado.variante),
+      },
+      faltan: [],
+    };
+  }
+  const faltan = [!clean(tipo) && "el tipo", !marcaId && "la marca", !modeloId && "el modelo"].filter(Boolean);
+  if (faltan.length) return { modo: "manual", equipo: null, faltan };
+  return {
+    modo: "manual",
+    equipo: { tipo_equipo: clean(tipo), marca_id: Number(marcaId), model_id: Number(modeloId), variante: clean(variante) },
+    faltan: [],
+  };
+}
+
+// El alta de un solo equipo propio usa la misma validación que la lista: es una lista de una fila.
+// Con los dos campos vacíos no hay fila, igual que un texto en blanco.
+export function altaPropiaUnaFila(numeroSerie, numeroInterno) {
+  const serie = clean(numeroSerie);
+  const mg = clean(numeroInterno);
+  if (!serie && !mg) return [];
+  return [{ linea: 1, numero_serie: serie, numero_interno: mg }];
+}
+
 export function altaMasivaPayloadRows(rows) {
   return (rows || []).map((row) => ({
     fila: row.linea,

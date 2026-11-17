@@ -31,8 +31,8 @@ class Command(BaseCommand):
                         """
                         CREATE UNIQUE INDEX IF NOT EXISTS uq_devices_numint_norm
                           ON devices ((UPPER(REGEXP_REPLACE(numero_interno,
-                               '^(MG|NM|NV|CE)\s*(\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0')))))
-                          WHERE numero_interno ~* '^(MG|NM|NV|CE)\s*\d{1,4}$';
+                               '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0')))))
+                          WHERE numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$';
                         """
                     )
                 except Exception:
@@ -40,10 +40,10 @@ class Command(BaseCommand):
                     cur.execute(
                         """
                         SELECT UPPER(REGEXP_REPLACE(numero_interno,
-                                   '^(MG|NM|NV|CE)\s*(\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS key,
+                                   '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0'))) AS key,
                                ARRAY_AGG(id ORDER BY id)
                           FROM devices
-                         WHERE numero_interno ~* '^(MG|NM|NV|CE)\s*\d{1,4}$'
+                         WHERE numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$'
                          GROUP BY 1
                         HAVING COUNT(*) > 1
                         ORDER BY 1
@@ -69,8 +69,8 @@ class Command(BaseCommand):
                         """
                         CREATE INDEX IF NOT EXISTS idx_devices_numint_norm
                           ON devices ((UPPER(REGEXP_REPLACE(numero_interno,
-                               '^(MG|NM|NV|CE)\s*(\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0')))))
-                          WHERE numero_interno ~* '^(MG|NM|NV|CE)\s*\d{1,4}$';
+                               '^(MG|NM|NV|CE)\\s*(\\d{1,4})$', '\\1 ' || LPAD('\\2',4,'0')))))
+                          WHERE numero_interno ~* '^(MG|NM|NV|CE)\\s*\\d{1,4}$';
                         """
                     )
 
@@ -120,7 +120,7 @@ class Command(BaseCommand):
                        ORDER BY COALESCE(t.fecha_ingreso, t.fecha_creacion) DESC, t.id DESC
                        LIMIT 1;
 
-                      SELECT (CASE WHEN d.numero_serie ~* '^(MG|NM|NV)\s*\d{1,4}$' THEN TRUE ELSE FALSE END)
+                      SELECT (CASE WHEN d.numero_serie ~* '^(MG|NM|NV)\\s*\\d{1,4}$' THEN TRUE ELSE FALSE END)
                         INTO v_is_own
                         FROM devices d
                        WHERE d.id = v_device_id;

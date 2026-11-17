@@ -1,6 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { createBrowserRouter, Navigate, RouterProvider } from "react-router-dom";
+import { createBrowserRouter, Navigate, RouterProvider, useParams } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import ErrorBoundary from "./components/ErrorBoundary";
 
@@ -21,6 +21,7 @@ import CatalogoProveedores from "./pages/CatalogoProveedores";
 import TiposEquipo from "./pages/TiposEquipo.jsx";
 import Accesorios from "./pages/Accesorios.jsx";
 import Repuestos from "./pages/Repuestos.jsx";
+import Produccion from "./pages/Produccion.jsx";
 import ProtectedRoute from "./components/ProtectedRoute";
 import PendientesGeneral from "./pages/PendientesGeneral.jsx";
 import PendientesReparacion from "./pages/PendientesReparacion.jsx";
@@ -28,7 +29,6 @@ import ListosParaLiberar from "./pages/ListosParaLiberar.jsx";
 import HistoricoIngresos from "./pages/HistoricoIngresos.jsx";
 import ServiceSheet from "./pages/ServiceSheet";
 import PendientesPorTecnico from "./pages/PendientesPorTecnico.jsx";
-import DerivarIngreso from "./pages/DerivarIngreso.jsx";
 import WorkDashboard from "./pages/WorkDashboard.jsx";
 import BuscarNS from "./pages/BuscarNS.jsx";
 import BuscarAccesorio from "./pages/BuscarAccesorio.jsx";
@@ -49,9 +49,19 @@ import DeliveryOrders from "./pages/DeliveryOrders.jsx";
 import HojaDeRuta from "./pages/HojaDeRuta.jsx";
 import Billing from "./pages/Billing.jsx";
 import { can, canAny, PERMISSION_CODES } from "./lib/permissions";
+import { installBackdropClickGuard } from "./lib/backdrop-click-guard.js";
+
+// Ningún modal se cierra por soltar el click afuera del cuadro (ver backdrop-click-guard.js).
+installBackdropClickGuard();
 
 function NotFound() {
   return <div className="p-8 text-center text-gray-600">Página no encontrada</div>;
+}
+
+// La derivación se carga en un modal de la pestaña Derivaciones; la ruta vieja lleva ahí.
+function DerivarIngresoRedirect() {
+  const { id } = useParams();
+  return <Navigate to={`/ingresos/${id}`} replace state={{ tab: "derivaciones" }} />;
 }
 
 function IndexRoute() {
@@ -67,6 +77,9 @@ function IndexRoute() {
   }
   if (canAny(user, [PERMISSION_CODES.PAGE_BEJERMAN_PURCHASE_ENTRIES])) {
     return <Navigate to="/ingresos/nuevo?tab=mercaderia" replace />;
+  }
+  if (can(user, PERMISSION_CODES.PAGE_PRODUCTION)) {
+    return <Navigate to="/produccion/ordenes" replace />;
   }
   return <Forbidden />;
 }
@@ -95,6 +108,7 @@ const router = createBrowserRouter([
               PERMISSION_CODES.PAGE_NEW_INGRESO,
               PERMISSION_CODES.PAGE_LIBERADOS,
               PERMISSION_CODES.PAGE_BEJERMAN_PURCHASE_ENTRIES,
+              PERMISSION_CODES.PAGE_PRODUCTION,
             ]}
           >
             <IndexRoute />
@@ -420,6 +434,14 @@ const router = createBrowserRouter([
         ),
       },
       {
+        path: "produccion/ordenes",
+        element: (
+          <ProtectedRoute permissions={PERMISSION_CODES.PAGE_PRODUCTION}>
+            <Produccion />
+          </ProtectedRoute>
+        ),
+      },
+      {
         path: "catalogo/proveedores",
         element: (
           <ProtectedRoute permissions={PERMISSION_CODES.PAGE_CATALOGS}>
@@ -462,11 +484,7 @@ const router = createBrowserRouter([
       },
       {
         path: "ingresos/:id/derivar",
-        element: (
-          <ProtectedRoute permissions={PERMISSION_CODES.ACTION_INGRESO_MANAGE_DERIVATIONS}>
-            <DerivarIngreso />
-          </ProtectedRoute>
-        ),
+        element: <DerivarIngresoRedirect />,
       },
     ],
   },

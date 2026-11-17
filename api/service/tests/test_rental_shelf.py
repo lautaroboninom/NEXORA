@@ -12,10 +12,11 @@ Verifica:
    se guarda pero rental_shelf indica que no aplica y no se encola STL.
 """
 from unittest import skipUnless
+from unittest.mock import patch
 from uuid import uuid4
 
 from django.db import connection
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from rest_framework.test import APIClient
 
 from service.auth import issue_token
@@ -27,8 +28,42 @@ from service.constants import (
     location_display_name,
     is_sepid_location_name,
 )
-from service.rental_shelf import RENTAL_SHELF_LOCATION_NAME
+from service.rental_shelf import RENTAL_SHELF_LOCATION_NAME, move_ingreso_to_rental_shelf_on_commit
 from service.views.helpers_impl import ensure_default_locations
+
+
+class PaseAEstanteriaAlConfirmarTests(SimpleTestCase):
+    """El equipo que pasa a ser propio con la OS ya terminada (alta de MG o parte de pago)."""
+
+    def test_con_la_os_sin_terminar_no_programa_nada(self):
+        with (
+            patch("service.rental_shelf.ingreso_is_ready_for_rental_shelf", return_value=False),
+            patch("service.rental_shelf.transaction.on_commit") as on_commit,
+        ):
+            self.assertFalse(move_ingreso_to_rental_shelf_on_commit(29312))
+        on_commit.assert_not_called()
+
+    def test_el_pase_corre_recien_al_confirmar_la_transaccion(self):
+        pendientes = []
+        with (
+            patch("service.rental_shelf.ingreso_is_ready_for_rental_shelf", return_value=True),
+            patch("service.rental_shelf.transaction.on_commit", side_effect=pendientes.append),
+            patch("service.rental_shelf.move_ingreso_to_rental_shelf") as mover,
+        ):
+            self.assertTrue(move_ingreso_to_rental_shelf_on_commit(29312, actor_user_id=2))
+            mover.assert_not_called()
+            pendientes[0]()
+        mover.assert_called_once_with(29312, actor_user_id=2)
+
+    def test_una_falla_del_pase_no_rompe_lo_que_ya_se_confirmo(self):
+        pendientes = []
+        with (
+            patch("service.rental_shelf.ingreso_is_ready_for_rental_shelf", return_value=True),
+            patch("service.rental_shelf.transaction.on_commit", side_effect=pendientes.append),
+            patch("service.rental_shelf.move_ingreso_to_rental_shelf", side_effect=RuntimeError("caído")),
+        ):
+            move_ingreso_to_rental_shelf_on_commit(29312)
+            pendientes[0]()
 
 
 @skipUnless(connection.vendor == "postgresql", "Requiere PostgreSQL")
@@ -277,6 +312,75 @@ class RentalShelfTests(TestCase):
             presu, ubic = cur.fetchone()
             self.assertEqual(presu, "no_aplica")
             self.assertEqual(ubic, "Taller")
+
+    def _alta_de_mg(self, ingreso_id, numero_interno):
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM customers WHERE LOWER(razon_social) LIKE %s LIMIT 1", ["%mg%bio%"]
+            )
+            if cur.fetchone() is None:
+                cur.execute("INSERT INTO customers(razon_social) VALUES ('MG BIO SRL')")
+        with (
+            patch("service.views.ingresos_views._notify_estado_patrimonial", return_value=None),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            res = self.client.post(
+                f"/api/ingresos/{ingreso_id}/convertir-propio-mg/",
+                {"numero_interno": numero_interno},
+                format="json",
+                HTTP_HOST="localhost",
+            )
+        self.assertEqual(res.status_code, 200, res.data)
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT loc.nombre
+                  FROM ingresos i
+                  LEFT JOIN locations loc ON loc.id = i.ubicacion_id
+                 WHERE i.id = %s
+                """,
+                [ingreso_id],
+            )
+            ubicacion = cur.fetchone()[0]
+            cur.execute(
+                "SELECT sync_type, target_deposit FROM bejerman_sync_jobs WHERE ingreso_id = %s",
+                [ingreso_id],
+            )
+            jobs = cur.fetchall()
+        return res, ubicacion, jobs
+
+    def test_alta_de_mg_con_la_os_reparada_pasa_a_estanteria_y_encola_stl(self):
+        """Caso OS 29312/29314: el equipo pasa a ser nuestro con la reparación ya hecha, y
+        nada más lo iba a llevar a la estantería: quedaba en Listos para liberar."""
+        ingreso_id = self._crear_ingreso(
+            es_propio=False,
+            motivo="reparación",
+            estado="reparado",
+            presupuesto_estado="no_aplica",
+            ubicacion_nombre="Taller",
+        )
+
+        res, ubicacion, jobs = self._alta_de_mg(ingreso_id, "MG 7703")
+
+        self.assertTrue(res.data["pase_estanteria"])
+        self.assertEqual(ubicacion, RENTAL_SHELF_LOCATION_NAME)
+        self.assertEqual(jobs, [("stock_str_to_stl", "STL")])
+
+    def test_alta_de_mg_con_la_os_en_reparacion_sigue_en_el_taller(self):
+        """Sin terminar, el pase lo hace después "Marcar reparado", como en cualquier propio."""
+        ingreso_id = self._crear_ingreso(
+            es_propio=False,
+            motivo="reparación",
+            estado="diagnosticado",
+            presupuesto_estado="pendiente",
+            ubicacion_nombre="Taller",
+        )
+
+        res, ubicacion, jobs = self._alta_de_mg(ingreso_id, "MG 7704")
+
+        self.assertFalse(res.data["pase_estanteria"])
+        self.assertEqual(ubicacion, "Taller")
+        self.assertEqual(jobs, [])
 
     def test_patch_ubicacion_a_estanteria_encola_stl_para_propio(self):
         """Cambiar la ubicación a Estantería de Alquiler en un equipo propio encola

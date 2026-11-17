@@ -33,10 +33,12 @@ from .customer_bejerman_sync import (
     BEJERMAN_CUSTOMER_COLUMNS,
     _execute_write,
     _sync_values,
+    absorbed_customer_id,
     bejerman_customer_details_from_record,
     clean,
     clean_upper,
     digits_only,
+    load_absorbed_codes,
     table_columns,
 )
 from .warranty import compute_warranty_from_sale_date
@@ -672,6 +674,21 @@ def resolve_customer_for_sale(sale_payload: dict[str, Any], *, create: bool = Tr
         if len(matches) == 1:
             target = matches[0]
             match_reason = "code"
+        if target is None:
+            # El código es de una ficha de Bejerman que se unificó en otro cliente: la venta
+            # es de ese cliente, sin pisarle los datos con los de la ficha duplicada.
+            absorbed_id = absorbed_customer_id(
+                load_absorbed_codes(),
+                code_key,
+                details.get("bejerman_company_key"),
+            )
+            absorbed_row = next((row for row in local_rows if int(row["id"]) == absorbed_id), None)
+            if absorbed_row is not None:
+                return {
+                    "status": "matched",
+                    "reason": "absorbed_code",
+                    "local_customer": _customer_response(absorbed_row),
+                }
 
     if target is None and name_key:
         matches = [

@@ -473,6 +473,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_customers_alias_interno_ci
   WHERE alias_interno IS NOT NULL
     AND BTRIM(alias_interno) <> '';
 
+-- Códigos de Bejerman de clientes que se unificaron en otro. Bejerman puede tener dos
+-- fichas del mismo cliente (p. ej. `ALC` y `ALCLA`): el código del cliente borrado queda
+-- apuntando al que se conservó, y la sincronización no vuelve a crear el duplicado.
+CREATE TABLE IF NOT EXISTS customer_bejerman_absorbed_codes (
+  id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id         INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+  company_key         TEXT NOT NULL DEFAULT '',
+  cod_empresa         TEXT NOT NULL,
+  source_customer_id  INTEGER NULL,
+  source_razon_social TEXT NULL,
+  created_by          INTEGER NULL,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_customer_bejerman_absorbed_codes
+  ON customer_bejerman_absorbed_codes(company_key, cod_empresa);
+CREATE INDEX IF NOT EXISTS ix_customer_bejerman_absorbed_codes_customer
+  ON customer_bejerman_absorbed_codes(customer_id);
+
 -- Seed minimo para flujos de equipos particulares
 INSERT INTO customers(cod_empresa, razon_social)
 SELECT NULL, 'Particular'
@@ -727,10 +745,15 @@ CREATE TABLE IF NOT EXISTS device_mg_events (
   ingreso_id INTEGER NULL REFERENCES ingresos(id) ON DELETE SET NULL,
   venta_customer_id INTEGER NULL REFERENCES customers(id) ON DELETE SET NULL,
   venta_numero_alternativo TEXT,
-  source TEXT NOT NULL DEFAULT 'equipos' CHECK (source IN ('equipos', 'service_sheet'))
+  source TEXT NOT NULL DEFAULT 'equipos' CHECK (source IN ('equipos', 'service_sheet', 'orden_entrega'))
 );
 ALTER TABLE device_mg_events ADD COLUMN IF NOT EXISTS venta_customer_id INTEGER NULL REFERENCES customers(id) ON DELETE SET NULL;
 ALTER TABLE device_mg_events ADD COLUMN IF NOT EXISTS venta_numero_alternativo TEXT;
+-- 'orden_entrega': la venta de un equipo propio entregado en una orden de cambio de equipos.
+ALTER TABLE device_mg_events DROP CONSTRAINT IF EXISTS device_mg_events_source_check;
+ALTER TABLE device_mg_events
+  ADD CONSTRAINT device_mg_events_source_check
+  CHECK (source IN ('equipos', 'service_sheet', 'orden_entrega'));
 CREATE INDEX IF NOT EXISTS idx_device_mg_events_device_fecha_desc
   ON device_mg_events (device_id, fecha_evento DESC);
 CREATE INDEX IF NOT EXISTS idx_device_mg_events_fecha_desc
@@ -1470,7 +1493,7 @@ CREATE TABLE IF NOT EXISTS delivery_orders (
   invoiced_at                     TIMESTAMPTZ NULL,
   cancelled_at                    TIMESTAMPTZ NULL,
   remito_general_legend           TEXT NULL,
-  CONSTRAINT chk_delivery_orders_type CHECK (delivery_type IN ('sale','service_release','rental','demo')),
+  CONSTRAINT chk_delivery_orders_type CHECK (delivery_type IN ('sale','service_release','rental','demo','swap')),
   CONSTRAINT chk_delivery_orders_company_key CHECK (company_key IS NULL OR company_key IN ('SEPID','MGBIO')),
   CONSTRAINT chk_delivery_orders_price_currency CHECK (price_currency IN ('ARS','USD')),
   CONSTRAINT chk_delivery_orders_status CHECK (status IN ('pendiente_stock','pendiente_armado','armado_pendiente_entrega','entregado_pendiente_facturacion','entregado_no_facturable','facturado','cancelado')),
@@ -1497,10 +1520,12 @@ ALTER TABLE delivery_orders
   ADD CONSTRAINT chk_delivery_orders_price_currency
   CHECK (price_currency IN ('ARS','USD'));
 
+-- 'swap' es el cambio de equipos: una venta en la que el cliente deja equipos en parte de
+-- pago (ver delivery_order_received_devices).
 ALTER TABLE delivery_orders DROP CONSTRAINT IF EXISTS chk_delivery_orders_type;
 ALTER TABLE delivery_orders
   ADD CONSTRAINT chk_delivery_orders_type
-  CHECK (delivery_type IN ('sale','service_release','rental','demo'));
+  CHECK (delivery_type IN ('sale','service_release','rental','demo','swap'));
 
 ALTER TABLE delivery_orders DROP CONSTRAINT IF EXISTS chk_delivery_orders_company_key;
 ALTER TABLE delivery_orders
@@ -1992,6 +2017,39 @@ CREATE TABLE IF NOT EXISTS delivery_order_events (
   created_at            TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Cambio de equipos: equipos del cliente que SEPID recibe en parte de pago dentro de una
+-- orden 'swap'. Mientras la orden está abierta, la fila reserva la OS (el índice único
+-- parcial impide que la misma OS entre en dos cambios). Al confirmarse el RT se aplica la
+-- toma (propiedad, stock y estado de la OS) y queda registrada en `applied_at`.
+-- `discarded_at` libera la reserva cuando la orden se cancela o el equipo se quita de ella.
+CREATE TABLE IF NOT EXISTS delivery_order_received_devices (
+  id                         TEXT PRIMARY KEY,
+  order_id                   TEXT NOT NULL REFERENCES delivery_orders(id) ON DELETE CASCADE,
+  ingreso_id                 INTEGER NOT NULL REFERENCES ingresos(id) ON DELETE RESTRICT,
+  device_id                  INTEGER NOT NULL REFERENCES devices(id) ON DELETE RESTRICT,
+  equipment_label            TEXT NOT NULL DEFAULT '',
+  equipment_serial           TEXT NOT NULL DEFAULT '',
+  equipment_internal_number  TEXT NULL,
+  destino                    TEXT NULL,
+  numero_interno_mg          TEXT NULL,
+  destino_definido_por       INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+  destino_definido_at        TIMESTAMPTZ NULL,
+  sort_order                 INTEGER NOT NULL DEFAULT 0,
+  applied_at                 TIMESTAMPTZ NULL,
+  applied_remito_number      TEXT NULL,
+  apply_error                TEXT NULL,
+  apply_attempts             INTEGER NOT NULL DEFAULT 0,
+  discarded_at               TIMESTAMPTZ NULL,
+  created_at                 TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at                 TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT chk_delivery_order_received_devices_destino
+    CHECK (destino IS NULL OR destino IN ('mg','venta','desguace')),
+  CONSTRAINT chk_delivery_order_received_devices_applied_destino
+    CHECK (applied_at IS NULL OR destino IS NOT NULL),
+  CONSTRAINT chk_delivery_order_received_devices_attempts
+    CHECK (apply_attempts >= 0)
+);
+
 DO $$ BEGIN
   ALTER TABLE delivery_orders
     ADD CONSTRAINT fk_delivery_orders_remito_group
@@ -2047,6 +2105,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_order_remito_allocations_item_with
   ON delivery_order_remito_item_allocations(link_id, order_item_id)
   WHERE order_item_partida_id IS NULL;
 CREATE INDEX IF NOT EXISTS ix_delivery_order_events_order ON delivery_order_events(order_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_order_received_devices_active_ingreso
+  ON delivery_order_received_devices(ingreso_id)
+  WHERE discarded_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_delivery_order_received_devices_order
+  ON delivery_order_received_devices(order_id, sort_order);
 CREATE INDEX IF NOT EXISTS ix_bejerman_remito_groups_status ON bejerman_remito_groups(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS ix_bejerman_remito_groups_company_key ON bejerman_remito_groups(company_key, created_at DESC);
 CREATE INDEX IF NOT EXISTS ix_bejerman_remito_groups_customer ON bejerman_remito_groups(customer_code, created_at DESC);
@@ -2082,6 +2145,11 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='trg_delivery_order_remito_allocations_set_updated_at') THEN
     CREATE TRIGGER trg_delivery_order_remito_allocations_set_updated_at
     BEFORE UPDATE ON delivery_order_remito_item_allocations
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='trg_delivery_order_received_devices_set_updated_at') THEN
+    CREATE TRIGGER trg_delivery_order_received_devices_set_updated_at
+    BEFORE UPDATE ON delivery_order_received_devices
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
   END IF;
 END $$;
@@ -3087,10 +3155,7 @@ INSERT INTO repuestos_subrubros(codigo, nombre, activo, updated_at) VALUES
   ('1522','Flowmeter',TRUE,NOW()),
   ('1601','Instalaciones de equip.',TRUE,NOW()),
   ('1602','Aspirador de uso continuo',TRUE,NOW())
-ON CONFLICT (codigo) DO UPDATE SET
-  nombre = EXCLUDED.nombre,
-  activo = TRUE,
-  updated_at = NOW();
+ON CONFLICT (codigo) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS repuestos_config (
   id                    INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -3732,6 +3797,243 @@ DO $$ BEGIN
   END IF;
 END $$;
 
+-- BEGIN REPUESTOS_BEJERMAN_SCHEMA
+-- Stock legal SEPID, reservas de presupuestos y movimientos pendientes.
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS bejerman_codigo TEXT;
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS bejerman_descripcion TEXT;
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS bejerman_controla_stock BOOLEAN;
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS bejerman_controla_partida BOOLEAN;
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS subrubro_codigo TEXT;
+ALTER TABLE catalogo_repuestos ALTER COLUMN stock_on_hand TYPE NUMERIC(18,4);
+ALTER TABLE repuestos_subrubros ADD COLUMN IF NOT EXISTS fuente TEXT NOT NULL DEFAULT 'local';
+ALTER TABLE repuestos_subrubros ADD COLUMN IF NOT EXISTS sincronizado_at TIMESTAMPTZ;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_repuesto_bejerman_codigo
+ ON catalogo_repuestos(bejerman_codigo) WHERE bejerman_codigo IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_repuesto_bejerman_codigo_normalizado
+ ON catalogo_repuestos(UPPER(BTRIM(bejerman_codigo))) WHERE bejerman_codigo IS NOT NULL;
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='fk_repuestos_subrubro_bejerman'
+                AND conrelid='catalogo_repuestos'::regclass) THEN
+  ALTER TABLE catalogo_repuestos ADD CONSTRAINT fk_repuestos_subrubro_bejerman
+   FOREIGN KEY(subrubro_codigo) REFERENCES repuestos_subrubros(codigo);
+ END IF;
+END $$;
+ALTER TABLE quote_items ADD COLUMN IF NOT EXISTS stock_deposito TEXT NOT NULL DEFAULT 'VAL';
+ALTER TABLE quote_items ADD COLUMN IF NOT EXISTS stock_partida TEXT;
+CREATE INDEX IF NOT EXISTS ix_quote_items_repuesto_deposito ON quote_items(repuesto_id, stock_deposito);
+
+CREATE TABLE IF NOT EXISTS repuestos_stock_bejerman (
+ repuesto_id INTEGER NOT NULL REFERENCES catalogo_repuestos(id),
+ company_key TEXT NOT NULL DEFAULT 'SEPID' CHECK (company_key = 'SEPID'),
+ deposito TEXT NOT NULL CHECK (deposito IN ('VAL','SAR')),
+ partida TEXT NOT NULL DEFAULT '',
+ stock_real NUMERIC(18,4) NOT NULL,
+ stock_comprometido NUMERIC(18,4) NOT NULL DEFAULT 0,
+ stock_disponible NUMERIC(18,4) NOT NULL,
+ sincronizado_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ evidencia JSONB NOT NULL DEFAULT '{}'::jsonb,
+ PRIMARY KEY (repuesto_id, company_key, deposito, partida)
+);
+CREATE TABLE IF NOT EXISTS repuestos_presupuesto_operaciones (
+ id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+ ingreso_id INTEGER REFERENCES ingresos(id),
+ quote_id INTEGER REFERENCES quotes(id),
+ tipo TEXT NOT NULL CHECK (tipo IN ('consumo','reversion','ajuste_entrada','ajuste_salida')),
+ origen_operacion_id BIGINT REFERENCES repuestos_presupuesto_operaciones(id),
+ estado TEXT NOT NULL DEFAULT 'pending' CHECK (estado IN
+  ('pending','running','succeeded','blocked','cancelled','failed_review')),
+ company_key TEXT NOT NULL DEFAULT 'SEPID' CHECK (company_key = 'SEPID'),
+ request_payload JSONB NOT NULL,
+ response_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+ last_error TEXT,
+ created_by INTEGER REFERENCES users(id),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ UNIQUE (quote_id, tipo)
+);
+CREATE INDEX IF NOT EXISTS ix_repuestos_operaciones_pending
+ ON repuestos_presupuesto_operaciones(estado, id);
+CREATE TABLE IF NOT EXISTS repuestos_sync_estado (
+ company_key TEXT PRIMARY KEY DEFAULT 'SEPID' CHECK (company_key = 'SEPID'),
+ requested BOOLEAN NOT NULL DEFAULT FALSE,
+ running BOOLEAN NOT NULL DEFAULT FALSE,
+ last_stock_at TIMESTAMPTZ,
+ last_catalog_at TIMESTAMPTZ,
+ last_purchases_at TIMESTAMPTZ,
+ last_history_at TIMESTAMPTZ,
+ last_error TEXT,
+ last_report JSONB NOT NULL DEFAULT '{}'::jsonb,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+INSERT INTO repuestos_sync_estado(company_key) VALUES ('SEPID') ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS repuestos_conciliaciones (
+ id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+ tipo TEXT NOT NULL,
+ detalle JSONB NOT NULL,
+ created_by INTEGER REFERENCES users(id),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS repuestos_conteos (
+ id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+ repuesto_id INTEGER NOT NULL REFERENCES catalogo_repuestos(id),
+ deposito TEXT NOT NULL CHECK (deposito IN ('VAL','SAR','TALLER')),
+ cantidad NUMERIC(18,4) NOT NULL CHECK (cantidad >= 0),
+ stock_bejerman NUMERIC(18,4),
+ diferencia NUMERIC(18,4),
+ nota TEXT,
+ created_by INTEGER REFERENCES users(id),
+ created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Nuevo o usado: el tipo de artículo decide dónde vive el stock. Los nuevos
+-- tienen el saldo legal en Bejerman (VAL y SAR); los usados, sólo en el
+-- depósito TALLER de NEXORA. Los valores de texto libre anteriores quedan
+-- guardados una sola vez en la conciliación antes de normalizarlos.
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS tipo_articulo TEXT;
+INSERT INTO repuestos_conciliaciones(tipo,detalle)
+SELECT 'tipo_articulo',
+       jsonb_agg(jsonb_build_object('id',id,'codigo',codigo,'antes',tipo_articulo) ORDER BY id)
+  FROM catalogo_repuestos
+ WHERE tipo_articulo IS NULL OR tipo_articulo NOT IN ('nuevo','usado')
+HAVING COUNT(*)>0;
+UPDATE catalogo_repuestos
+   SET tipo_articulo=CASE WHEN tipo_articulo ILIKE '%usad%' AND bejerman_codigo IS NULL
+                          THEN 'usado' ELSE 'nuevo' END
+ WHERE tipo_articulo IS NULL OR tipo_articulo NOT IN ('nuevo','usado');
+ALTER TABLE catalogo_repuestos ALTER COLUMN tipo_articulo SET DEFAULT 'nuevo';
+ALTER TABLE catalogo_repuestos ALTER COLUMN tipo_articulo SET NOT NULL;
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_catalogo_repuestos_tipo_articulo'
+                AND conrelid='catalogo_repuestos'::regclass) THEN
+  ALTER TABLE catalogo_repuestos ADD CONSTRAINT chk_catalogo_repuestos_tipo_articulo
+   CHECK (tipo_articulo IN ('nuevo','usado'));
+ END IF;
+END $$;
+-- Factor UM1 -> UM2 del maestro: los movimientos sólo se emiten con factor 1.
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS bejerman_factor_conversion NUMERIC(18,6);
+
+-- Stock de los usados: existe sólo en NEXORA.
+CREATE TABLE IF NOT EXISTS repuestos_stock_local (
+ repuesto_id INTEGER NOT NULL REFERENCES catalogo_repuestos(id),
+ deposito TEXT NOT NULL DEFAULT 'TALLER' CHECK (deposito IN ('TALLER')),
+ cantidad NUMERIC(18,4) NOT NULL DEFAULT 0,
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ PRIMARY KEY (repuesto_id, deposito)
+);
+ALTER TABLE repuestos_movimientos ADD COLUMN IF NOT EXISTS deposito TEXT;
+-- Un presupuesto descuenta o devuelve un usado una sola vez.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_repuestos_movimientos_taller_presupuesto
+ ON repuestos_movimientos(ref_tipo, ref_id, tipo, repuesto_id)
+ WHERE deposito='TALLER' AND ref_tipo='quote';
+
+-- Conteo físico: cada renglón (total o partida) guarda contra qué se comparó.
+DO $$ BEGIN
+ IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname='repuestos_conteos_deposito_check'
+            AND conrelid='repuestos_conteos'::regclass
+            AND pg_get_constraintdef(oid) NOT LIKE '%TALLER%') THEN
+  ALTER TABLE repuestos_conteos DROP CONSTRAINT repuestos_conteos_deposito_check;
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='repuestos_conteos_deposito_check'
+                AND conrelid='repuestos_conteos'::regclass) THEN
+  ALTER TABLE repuestos_conteos ADD CONSTRAINT repuestos_conteos_deposito_check
+   CHECK (deposito IN ('VAL','SAR','TALLER'));
+ END IF;
+END $$;
+ALTER TABLE repuestos_conteos ADD COLUMN IF NOT EXISTS partida TEXT NOT NULL DEFAULT '';
+ALTER TABLE repuestos_conteos ADD COLUMN IF NOT EXISTS grupo UUID;
+ALTER TABLE repuestos_conteos ADD COLUMN IF NOT EXISTS esperado NUMERIC(18,4);
+ALTER TABLE repuestos_conteos ADD COLUMN IF NOT EXISTS consumo_pendiente NUMERIC(18,4) NOT NULL DEFAULT 0;
+ALTER TABLE repuestos_conteos ADD COLUMN IF NOT EXISTS ajuste_pendiente NUMERIC(18,4) NOT NULL DEFAULT 0;
+ALTER TABLE repuestos_conteos ADD COLUMN IF NOT EXISTS resultado TEXT;
+-- Los conteos anteriores al 30/10/2026 eran observaciones sin ajuste.
+UPDATE repuestos_conteos SET resultado='observacion' WHERE resultado IS NULL;
+ALTER TABLE repuestos_conteos ALTER COLUMN resultado SET NOT NULL;
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_repuestos_conteos_resultado'
+                AND conrelid='repuestos_conteos'::regclass) THEN
+  ALTER TABLE repuestos_conteos ADD CONSTRAINT chk_repuestos_conteos_resultado
+   CHECK (resultado IN ('observacion','sin_diferencia','ajuste','ajuste_local','sin_control_stock','reemplazado'));
+ END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS ix_repuestos_conteos_repuesto ON repuestos_conteos(repuesto_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS ix_repuestos_conteos_grupo ON repuestos_conteos(grupo) WHERE grupo IS NOT NULL;
+
+-- Los ajustes por conteo usan el mismo emisor que los consumos de presupuestos.
+ALTER TABLE repuestos_presupuesto_operaciones ALTER COLUMN ingreso_id DROP NOT NULL;
+ALTER TABLE repuestos_presupuesto_operaciones ALTER COLUMN quote_id DROP NOT NULL;
+ALTER TABLE repuestos_presupuesto_operaciones ADD COLUMN IF NOT EXISTS conteo_grupo UUID;
+DO $$ BEGIN
+ IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname='repuestos_presupuesto_operaciones_tipo_check'
+            AND conrelid='repuestos_presupuesto_operaciones'::regclass
+            AND pg_get_constraintdef(oid) NOT LIKE '%ajuste_entrada%') THEN
+  ALTER TABLE repuestos_presupuesto_operaciones DROP CONSTRAINT repuestos_presupuesto_operaciones_tipo_check;
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='repuestos_presupuesto_operaciones_tipo_check'
+                AND conrelid='repuestos_presupuesto_operaciones'::regclass) THEN
+  ALTER TABLE repuestos_presupuesto_operaciones ADD CONSTRAINT repuestos_presupuesto_operaciones_tipo_check
+   CHECK (tipo IN ('consumo','reversion','ajuste_entrada','ajuste_salida'));
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_repuestos_operaciones_origen'
+                AND conrelid='repuestos_presupuesto_operaciones'::regclass) THEN
+  ALTER TABLE repuestos_presupuesto_operaciones ADD CONSTRAINT chk_repuestos_operaciones_origen CHECK (
+   (tipo IN ('consumo','reversion') AND quote_id IS NOT NULL AND ingreso_id IS NOT NULL AND conteo_grupo IS NULL)
+   OR (tipo IN ('ajuste_entrada','ajuste_salida') AND conteo_grupo IS NOT NULL
+       AND quote_id IS NULL AND ingreso_id IS NULL));
+ END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_repuestos_operaciones_conteo
+ ON repuestos_presupuesto_operaciones(conteo_grupo, tipo) WHERE conteo_grupo IS NOT NULL;
+
+-- Fecha de cada lote (StockPar.stp_FechVtoIng: vencimiento o, si no se cargó, ingreso).
+CREATE TABLE IF NOT EXISTS repuestos_partidas_bejerman (
+ repuesto_id INTEGER NOT NULL REFERENCES catalogo_repuestos(id),
+ deposito TEXT NOT NULL CHECK (deposito IN ('VAL','SAR')),
+ partida TEXT NOT NULL,
+ fecha_vto_ingreso DATE,
+ sincronizado_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+ PRIMARY KEY (repuesto_id, deposito, partida)
+);
+ALTER TABLE repuestos_sync_estado ADD COLUMN IF NOT EXISTS last_partidas_at TIMESTAMPTZ;
+
+-- Historial importado de Bejerman. Nunca se utiliza para sumar existencias.
+CREATE TABLE IF NOT EXISTS repuestos_compras_historial (
+  company_key TEXT NOT NULL CHECK (company_key = 'SEPID'),
+  remote_company TEXT NOT NULL,
+  remote_branch TEXT NOT NULL DEFAULT '',
+  remote_document_id BIGINT NOT NULL,
+  remote_line_id BIGINT NOT NULL,
+  document_type TEXT NOT NULL,
+  document_letter TEXT NOT NULL DEFAULT '',
+  point_of_sale TEXT NOT NULL DEFAULT '',
+  document_number TEXT NOT NULL DEFAULT '',
+  supplier_code TEXT NOT NULL DEFAULT '',
+  supplier_name TEXT NOT NULL DEFAULT '',
+  issue_date DATE NULL,
+  remote_modified_at TEXT NOT NULL DEFAULT '',
+  repuesto_id INTEGER NULL REFERENCES catalogo_repuestos(id) ON DELETE SET NULL,
+  article_code TEXT NOT NULL,
+  article_description TEXT NOT NULL DEFAULT '',
+  deposit_code TEXT NOT NULL DEFAULT '',
+  partida TEXT NOT NULL DEFAULT '',
+  quantity NUMERIC(18,4) NOT NULL DEFAULT 0,
+  unit_value NUMERIC(18,4) NOT NULL DEFAULT 0,
+  total_value NUMERIC(18,2) NOT NULL DEFAULT 0,
+  stock_sign SMALLINT NOT NULL DEFAULT 1,
+  updates_stock BOOLEAN NOT NULL DEFAULT TRUE,
+  nexora_entry_id TEXT NULL,
+  fingerprint TEXT NOT NULL,
+  raw JSONB NOT NULL DEFAULT '{}'::jsonb,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  imported_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (company_key, remote_company, remote_branch, remote_document_id, remote_line_id)
+);
+CREATE INDEX IF NOT EXISTS idx_repuestos_compras_historial_repuesto
+  ON repuestos_compras_historial (repuesto_id, issue_date DESC);
+CREATE INDEX IF NOT EXISTS idx_repuestos_compras_historial_entry
+  ON repuestos_compras_historial (nexora_entry_id) WHERE nexora_entry_id IS NOT NULL;
+
+-- END REPUESTOS_BEJERMAN_SCHEMA
 -- Carga técnica y presupuestos por horas
 CREATE TABLE IF NOT EXISTS technical_work_catalog (
   id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -3739,7 +4041,23 @@ CREATE TABLE IF NOT EXISTS technical_work_catalog (
   activo BOOLEAN NOT NULL DEFAULT TRUE
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_technical_work_name ON technical_work_catalog (LOWER(BTRIM(nombre)));
-ALTER TABLE technical_work_catalog ADD COLUMN IF NOT EXISTS precio_final NUMERIC(12,2) NULL CHECK (precio_final >= 0);
+-- Precio de cada trabajo para cobrar por trabajos realizados; los repuestos se cobran aparte.
+-- Reemplaza al precio final que cubría toda la reparación y conserva los importes cargados.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+             AND table_name='technical_work_catalog' AND column_name='precio_final') THEN
+    ALTER TABLE technical_work_catalog RENAME COLUMN precio_final TO precio;
+  END IF;
+END $$;
+ALTER TABLE technical_work_catalog ADD COLUMN IF NOT EXISTS precio NUMERIC(12,2) NULL;
+-- Un precio en cero no es un precio: el trabajo queda sin precio y se completa en el presupuesto.
+UPDATE technical_work_catalog SET precio=NULL WHERE precio=0;
+ALTER TABLE technical_work_catalog DROP CONSTRAINT IF EXISTS technical_work_catalog_precio_final_check;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='ck_technical_work_price') THEN
+    ALTER TABLE technical_work_catalog ADD CONSTRAINT ck_technical_work_price CHECK (precio IS NULL OR precio > 0);
+  END IF;
+END $$;
 -- Equipos donde se usó cada trabajo, una línea «Marca | Modelo» por equipo, como los repuestos.
 ALTER TABLE technical_work_catalog ADD COLUMN IF NOT EXISTS equipos TEXT NOT NULL DEFAULT '';
 INSERT INTO technical_work_catalog(nombre) VALUES
@@ -3815,8 +4133,9 @@ CREATE TABLE IF NOT EXISTS technical_quote_documents (
 );
 ALTER TABLE quotes ADD COLUMN IF NOT EXISTS stock_applied BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE quote_items ADD COLUMN IF NOT EXISTS technical_item_id INTEGER NULL;
-ALTER TABLE quote_items ADD COLUMN IF NOT EXISTS technical_final_price BOOLEAN NOT NULL DEFAULT FALSE;
-ALTER TABLE quote_items ADD COLUMN IF NOT EXISTS precio_u_fuera_precio_final NUMERIC(12,2) NULL CHECK (precio_u_fuera_precio_final >= 0);
+-- Las columnas del precio final que cubría toda la reparación (technical_final_price y
+-- precio_u_fuera_precio_final) las retira apply_technical_interventions_schema después de
+-- convertir los borradores que las usaban.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_quote_technical_item ON quote_items(quote_id,technical_item_id)
   WHERE technical_item_id IS NOT NULL;
 
@@ -3892,16 +4211,566 @@ DO $$ BEGIN
   CROSS JOIN LATERAL UNNEST(rates.aliases) AS item(nombre)
   ON CONFLICT DO NOTHING;
 
-  -- Precios completos confirmados, sin el aumento de la tabla de horas.
+  -- Precios de trabajos confirmados, sin el aumento de la tabla de horas.
   -- Una configuración monetaria existente tiene prioridad sobre este valor inicial.
-  INSERT INTO technical_work_catalog(nombre,precio_final) VALUES
+  INSERT INTO technical_work_catalog(nombre,precio) VALUES
     ('Polywatch: cambio de cánula nasal',35000.00),
     ('Polywatch: cambio de pila',30000.00),
     ('Polywatch: cambio de pila y actualización de software',40000.00),
     ('Reparación de compresores en general',140000.00)
   ON CONFLICT (LOWER(BTRIM(nombre))) DO UPDATE
-    SET precio_final=EXCLUDED.precio_final
-    WHERE technical_work_catalog.precio_final IS NULL;
+    SET precio=EXCLUDED.precio
+    WHERE technical_work_catalog.precio IS NULL;
 
   INSERT INTO technical_data_seeds(nombre) VALUES ('technical_pricing_20261016_v1');
 END $$;
+
+-- Órdenes de producción MoviVac y reserva de componentes.
+CREATE TABLE IF NOT EXISTS production_orders (
+  id                         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  product_code               TEXT NOT NULL,
+  version_code               TEXT NOT NULL,
+  valve_variant_code         TEXT NULL,
+  power_variant_code         TEXT NULL,
+  quantity                   INTEGER NOT NULL CHECK (quantity > 0),
+  company_key                TEXT NOT NULL DEFAULT 'SEPID' CHECK (company_key = 'SEPID'),
+  deposit_code               TEXT NOT NULL DEFAULT 'VAL' CHECK (deposit_code = 'VAL'),
+  status                     TEXT NOT NULL DEFAULT 'reservada'
+                             CHECK (status IN ('reservada', 'confirmando', 'confirmada', 'anulada', 'requiere_revision')),
+  comment                    TEXT NULL,
+  created_by                 INTEGER NOT NULL REFERENCES users(id),
+  created_at                 TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at                 TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  confirmed_at               TIMESTAMPTZ NULL,
+  cancelled_at               TIMESTAMPTZ NULL,
+  bejerman_document_number   TEXT NULL,
+  bejerman_request           JSONB NOT NULL DEFAULT '{}'::jsonb,
+  bejerman_response          JSONB NOT NULL DEFAULT '{}'::jsonb,
+  bejerman_before            JSONB NOT NULL DEFAULT '{}'::jsonb,
+  bejerman_error             TEXT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_production_orders_status_created
+  ON production_orders(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS production_order_components (
+  id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id     BIGINT NOT NULL REFERENCES production_orders(id) ON DELETE CASCADE,
+  repuesto_id  INTEGER NOT NULL REFERENCES catalogo_repuestos(id) ON DELETE RESTRICT,
+  codigo       TEXT NOT NULL,
+  nombre       TEXT NOT NULL,
+  por_unidad   NUMERIC(14,2) NOT NULL CHECK (por_unidad > 0),
+  requerido    NUMERIC(14,2) NOT NULL CHECK (requerido > 0),
+  controla_stock BOOLEAN,
+  controla_partida BOOLEAN,
+  factor_conversion NUMERIC(18,6),
+  CONSTRAINT uq_production_order_component_code UNIQUE (order_id, codigo)
+);
+-- Las columnas quedan nulas para registros anteriores: requieren revisión,
+-- sin atribuirles controles del catálogo actual de forma silenciosa.
+ALTER TABLE production_order_components ADD COLUMN IF NOT EXISTS controla_stock BOOLEAN;
+ALTER TABLE production_order_components ADD COLUMN IF NOT EXISTS controla_partida BOOLEAN;
+ALTER TABLE production_order_components ADD COLUMN IF NOT EXISTS factor_conversion NUMERIC(18,6);
+
+CREATE INDEX IF NOT EXISTS idx_production_order_components_repuesto
+  ON production_order_components(repuesto_id);
+
+-- El saldo de catalogo_repuestos es un espejo de Bejerman VAL+SAR. Las reservas
+-- se proyectan por depósito y se protegen en el emisor, no sobre ese espejo.
+DROP TRIGGER IF EXISTS trg_production_guard_reserved_stock ON catalogo_repuestos;
+DROP FUNCTION IF EXISTS production_guard_reserved_stock();
+
+-- Cambios que afectan disponibilidad: transacciones simultáneas comparten el
+-- lock. Una emisión de producción lo adquiere en exclusivo, sin espera, antes
+-- del lock de stock y hasta conciliar el comprobante. Se falla sin esperar si
+-- el lock no está disponible, incluso si la transacción ya tomó otras filas.
+CREATE OR REPLACE FUNCTION movivac_guardar_reservas() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT pg_try_advisory_xact_lock_shared(726498302::bigint) THEN
+    RAISE EXCEPTION USING ERRCODE = 'NXP01',
+      MESSAGE = 'Se está conciliando una orden de producción. Volvé a intentarlo.';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_movi_res_quote_items_cambio ON quote_items;
+CREATE TRIGGER trg_movi_res_quote_items_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON quote_items
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_quote_items_actualizacion ON quote_items;
+CREATE TRIGGER trg_movi_res_quote_items_actualizacion BEFORE UPDATE OF id, quote_id, tipo, qty, repuesto_id, stock_deposito, stock_partida ON quote_items
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+DROP TRIGGER IF EXISTS trg_movi_res_quotes_cambio ON quotes;
+CREATE TRIGGER trg_movi_res_quotes_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON quotes
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_quotes_actualizacion ON quotes;
+CREATE TRIGGER trg_movi_res_quotes_actualizacion BEFORE UPDATE OF id, ingreso_id, estado, version_num ON quotes
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+DROP TRIGGER IF EXISTS trg_movi_res_ingresos_cambio ON ingresos;
+CREATE TRIGGER trg_movi_res_ingresos_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON ingresos
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_ingresos_actualizacion ON ingresos;
+CREATE TRIGGER trg_movi_res_ingresos_actualizacion BEFORE UPDATE OF id, estado ON ingresos
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+DROP TRIGGER IF EXISTS trg_movi_res_catalogo_repuestos_cambio ON catalogo_repuestos;
+CREATE TRIGGER trg_movi_res_catalogo_repuestos_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON catalogo_repuestos
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_catalogo_repuestos_actualizacion ON catalogo_repuestos;
+CREATE TRIGGER trg_movi_res_catalogo_repuestos_actualizacion BEFORE UPDATE OF id, codigo, activo, tipo_articulo, bejerman_codigo, bejerman_controla_stock, bejerman_controla_partida, bejerman_factor_conversion ON catalogo_repuestos
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+DROP TRIGGER IF EXISTS trg_movi_res_repuestos_presupuesto_operaciones_cambio ON repuestos_presupuesto_operaciones;
+CREATE TRIGGER trg_movi_res_repuestos_presupuesto_operaciones_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON repuestos_presupuesto_operaciones
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_repuestos_presupuesto_operaciones_actualizacion ON repuestos_presupuesto_operaciones;
+CREATE TRIGGER trg_movi_res_repuestos_presupuesto_operaciones_actualizacion BEFORE UPDATE OF id, tipo, estado, request_payload, response_payload ON repuestos_presupuesto_operaciones
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+DROP TRIGGER IF EXISTS trg_movi_res_repuestos_stock_bejerman_cambio ON repuestos_stock_bejerman;
+CREATE TRIGGER trg_movi_res_repuestos_stock_bejerman_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON repuestos_stock_bejerman
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_repuestos_stock_bejerman_actualizacion ON repuestos_stock_bejerman;
+CREATE TRIGGER trg_movi_res_repuestos_stock_bejerman_actualizacion BEFORE UPDATE OF repuesto_id, company_key, deposito, partida, stock_real, stock_comprometido, stock_disponible ON repuestos_stock_bejerman
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+DROP TRIGGER IF EXISTS trg_movi_res_repuestos_partidas_bejerman_cambio ON repuestos_partidas_bejerman;
+CREATE TRIGGER trg_movi_res_repuestos_partidas_bejerman_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON repuestos_partidas_bejerman
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_repuestos_partidas_bejerman_actualizacion ON repuestos_partidas_bejerman;
+CREATE TRIGGER trg_movi_res_repuestos_partidas_bejerman_actualizacion BEFORE UPDATE OF repuesto_id, deposito, partida, fecha_vto_ingreso ON repuestos_partidas_bejerman
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+DROP TRIGGER IF EXISTS trg_movi_res_repuestos_stock_local_cambio ON repuestos_stock_local;
+CREATE TRIGGER trg_movi_res_repuestos_stock_local_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON repuestos_stock_local
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_repuestos_stock_local_actualizacion ON repuestos_stock_local;
+CREATE TRIGGER trg_movi_res_repuestos_stock_local_actualizacion BEFORE UPDATE OF repuesto_id, deposito, cantidad ON repuestos_stock_local
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+DROP TRIGGER IF EXISTS trg_movi_res_production_orders_cambio ON production_orders;
+CREATE TRIGGER trg_movi_res_production_orders_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON production_orders
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_production_orders_actualizacion ON production_orders;
+CREATE TRIGGER trg_movi_res_production_orders_actualizacion BEFORE UPDATE OF id, status, deposit_code ON production_orders
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+DROP TRIGGER IF EXISTS trg_movi_res_production_order_components_cambio ON production_order_components;
+CREATE TRIGGER trg_movi_res_production_order_components_cambio BEFORE INSERT OR DELETE OR TRUNCATE ON production_order_components
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+DROP TRIGGER IF EXISTS trg_movi_res_production_order_components_actualizacion ON production_order_components;
+CREATE TRIGGER trg_movi_res_production_order_components_actualizacion BEFORE UPDATE OF id, order_id, repuesto_id, codigo, requerido, controla_stock, controla_partida, factor_conversion ON production_order_components
+  FOR EACH STATEMENT EXECUTE FUNCTION movivac_guardar_reservas();
+
+-- Barrera durable para componentes cuyo envío a Bejerman quedó en conciliación.
+-- Debe combinarse con el lock de sesión y aplicarse antes de habilitar producción.
+CREATE TABLE IF NOT EXISTS production_guard_epoch (
+  id SMALLINT PRIMARY KEY CHECK (id = 1), revision BIGINT NOT NULL DEFAULT 0,
+  CONSTRAINT uq_production_guard_epoch_revision UNIQUE (id, revision)
+);
+INSERT INTO production_guard_epoch(id) VALUES (1) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS production_component_guards (
+  repuesto_id INTEGER PRIMARY KEY, revision BIGINT NOT NULL DEFAULT 0,
+  order_id BIGINT REFERENCES production_orders(id) ON DELETE RESTRICT,
+  CONSTRAINT uq_production_guard_component_revision UNIQUE (repuesto_id, revision)
+);
+INSERT INTO production_component_guards(repuesto_id)
+  SELECT id FROM catalogo_repuestos ON CONFLICT DO NOTHING;
+CREATE INDEX IF NOT EXISTS idx_production_component_guards_order
+  ON production_component_guards(order_id) WHERE order_id IS NOT NULL;
+
+-- Key-share fuerza 40001 bajo REPEATABLE READ si la versión global cambió
+-- después del snapshot, incluso si este todavía no ve los ítems del presupuesto.
+CREATE OR REPLACE FUNCTION movivac_guard_epoch_check() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM revision FROM production_guard_epoch WHERE id=1 FOR KEY SHARE NOWAIT;
+  IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='Falta la barrera global de producción.'; END IF;
+EXCEPTION WHEN lock_not_available OR serialization_failure THEN
+  RAISE EXCEPTION USING ERRCODE='NXP01', MESSAGE='Hay una orden de producción en conciliación. Volvé a intentarlo.';
+END $$;
+
+-- Solo el reconciliador dueño de la orden y del lock de sesión puede tocar
+-- sus repuestos mientras el marcador está activo. Las demás sesiones fallan.
+CREATE OR REPLACE FUNCTION movivac_guard_component_check(p_id INTEGER) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_order BIGINT; v_owner TEXT; v_exclusive BOOLEAN;
+BEGIN
+  IF p_id IS NULL THEN RETURN; END IF;
+  SELECT order_id INTO v_order FROM production_component_guards WHERE repuesto_id=p_id FOR KEY SHARE NOWAIT;
+  IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='Falta la barrera de un repuesto.'; END IF;
+  IF v_order IS NULL THEN RETURN; END IF;
+  v_owner := current_setting('nexora.production_guard_order_id', true);
+  SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'
+    AND classid=0 AND objid=726498302 AND objsubid=1 AND mode='ExclusiveLock' AND granted) INTO v_exclusive;
+  IF NOT v_exclusive OR v_owner IS DISTINCT FROM v_order::text THEN
+    RAISE EXCEPTION USING ERRCODE='NXP01', MESSAGE='Un repuesto está pendiente de conciliación de producción. Volvé a intentarlo.';
+  END IF;
+EXCEPTION WHEN lock_not_available OR serialization_failure THEN
+  RAISE EXCEPTION USING ERRCODE='NXP01', MESSAGE='Un repuesto está siendo conciliado. Volvé a intentarlo.';
+END $$;
+
+CREATE OR REPLACE FUNCTION movivac_guard_components(p_ids INTEGER[]) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_id INTEGER;
+BEGIN
+  PERFORM movivac_guard_epoch_check();
+  FOR v_id IN SELECT DISTINCT x FROM unnest(p_ids) AS x WHERE x IS NOT NULL ORDER BY x LOOP
+    PERFORM movivac_guard_component_check(v_id);
+  END LOOP;
+END $$;
+
+-- Ítems, catálogo y saldos identifican el repuesto de manera directa.
+CREATE OR REPLACE FUNCTION movivac_guard_direct_row() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE ids INTEGER[] := ARRAY[]::INTEGER[];
+BEGIN
+  IF TG_TABLE_NAME='catalogo_repuestos' THEN
+    IF TG_OP='INSERT' THEN
+      INSERT INTO production_component_guards(repuesto_id) VALUES(NEW.id) ON CONFLICT DO NOTHING;
+    END IF;
+    IF TG_OP IN ('UPDATE','DELETE') THEN ids:=array_append(ids,OLD.id); END IF;
+    IF TG_OP IN ('UPDATE','INSERT') THEN ids:=array_append(ids,NEW.id); END IF;
+  ELSE
+    IF TG_OP IN ('UPDATE','DELETE') THEN ids:=array_append(ids,OLD.repuesto_id); END IF;
+    IF TG_OP IN ('UPDATE','INSERT') THEN ids:=array_append(ids,NEW.repuesto_id); END IF;
+  END IF;
+  PERFORM movivac_guard_components(ids);
+  IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+  RETURN NEW;
+END $$;
+
+-- Cambiar el estado o la última versión de una OS puede alterar reservas de
+-- cualquiera de sus presupuestos, por eso se consideran todas sus versiones.
+CREATE OR REPLACE FUNCTION movivac_guard_quote_row() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE ingresos_ids INTEGER[] := ARRAY[]::INTEGER[]; ids INTEGER[];
+BEGIN
+  PERFORM movivac_guard_epoch_check();
+  IF TG_OP IN ('UPDATE','DELETE') THEN ingresos_ids:=array_append(ingresos_ids,OLD.ingreso_id); END IF;
+  IF TG_OP IN ('UPDATE','INSERT') THEN ingresos_ids:=array_append(ingresos_ids,NEW.ingreso_id); END IF;
+  SELECT array_agg(DISTINCT qi.repuesto_id ORDER BY qi.repuesto_id) INTO ids
+    FROM quotes q JOIN quote_items qi ON qi.quote_id=q.id
+   WHERE q.ingreso_id=ANY(ingresos_ids) AND qi.repuesto_id IS NOT NULL;
+  PERFORM movivac_guard_components(COALESCE(ids,ARRAY[]::INTEGER[]));
+  IF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION movivac_guard_ingreso_row() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE ids INTEGER[]; target_id INTEGER;
+BEGIN
+  PERFORM movivac_guard_epoch_check();
+  IF TG_OP='INSERT' THEN RETURN NEW; END IF;
+  target_id:=OLD.id;
+  SELECT array_agg(DISTINCT qi.repuesto_id ORDER BY qi.repuesto_id) INTO ids
+    FROM quotes q JOIN quote_items qi ON qi.quote_id=q.id
+   WHERE q.ingreso_id=target_id AND qi.repuesto_id IS NOT NULL;
+  PERFORM movivac_guard_components(COALESCE(ids,ARRAY[]::INTEGER[]));
+  IF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;
+END $$;
+
+-- Los movimientos pendientes conservan los ids dentro del JSON congelado.
+CREATE OR REPLACE FUNCTION movivac_guard_operation_row() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE docs JSONB[] := ARRAY[]::JSONB[]; doc JSONB; item JSONB; ids INTEGER[] := ARRAY[]::INTEGER[]; raw TEXT;
+BEGIN
+  PERFORM movivac_guard_epoch_check();
+  IF TG_OP IN ('UPDATE','DELETE') THEN docs:=array_append(docs,OLD.request_payload); END IF;
+  IF TG_OP IN ('UPDATE','INSERT') THEN docs:=array_append(docs,NEW.request_payload); END IF;
+  FOREACH doc IN ARRAY docs LOOP
+    IF doc IS NULL OR doc->'items' IS NULL OR doc->'items'='null'::JSONB THEN CONTINUE; END IF;
+    IF jsonb_typeof(doc->'items')<>'array' THEN RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='No se pueden identificar los repuestos del movimiento.'; END IF;
+    FOR item IN SELECT value FROM jsonb_array_elements(doc->'items') LOOP
+      raw:=NULLIF(item->>'repuesto_id','');
+      IF raw IS NOT NULL THEN
+        IF raw !~ '^[0-9]+$' THEN RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='El movimiento contiene un repuesto inválido.'; END IF;
+        ids:=array_append(ids,raw::INTEGER);
+      END IF;
+    END LOOP;
+  END LOOP;
+  PERFORM movivac_guard_components(ids);
+  IF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION movivac_guard_order_row() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE ids INTEGER[]; target_id BIGINT;
+BEGIN
+  PERFORM movivac_guard_epoch_check();
+  IF TG_OP='INSERT' THEN RETURN NEW; END IF;
+  target_id:=OLD.id;
+  SELECT array_agg(DISTINCT repuesto_id ORDER BY repuesto_id) INTO ids
+    FROM production_order_components WHERE order_id=target_id;
+  PERFORM movivac_guard_components(COALESCE(ids,ARRAY[]::INTEGER[]));
+  IF TG_OP='DELETE' THEN RETURN OLD; END IF; RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION movivac_guard_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM movivac_guard_epoch_check();
+  IF EXISTS(SELECT 1 FROM production_component_guards WHERE order_id IS NOT NULL) THEN
+    RAISE EXCEPTION USING ERRCODE='NXP01', MESSAGE='Hay órdenes de producción pendientes de conciliación.';
+  END IF;
+  RETURN NULL;
+END $$;
+
+DO $$
+DECLARE t TEXT; f TEXT; cols TEXT;
+BEGIN
+  FOR t,f,cols IN SELECT * FROM (VALUES
+    ('quote_items','movivac_guard_direct_row','id, quote_id, tipo, qty, repuesto_id, stock_deposito, stock_partida'),
+    ('quotes','movivac_guard_quote_row','id, ingreso_id, estado, version_num'),
+    ('ingresos','movivac_guard_ingreso_row','id, estado'),
+    ('catalogo_repuestos','movivac_guard_direct_row','id, codigo, activo, tipo_articulo, bejerman_codigo, bejerman_controla_stock, bejerman_controla_partida, bejerman_factor_conversion'),
+    ('repuestos_presupuesto_operaciones','movivac_guard_operation_row','id, tipo, estado, request_payload, response_payload'),
+    ('repuestos_stock_bejerman','movivac_guard_direct_row','repuesto_id, company_key, deposito, partida, stock_real, stock_comprometido, stock_disponible'),
+    ('repuestos_partidas_bejerman','movivac_guard_direct_row','repuesto_id, deposito, partida, fecha_vto_ingreso'),
+    ('repuestos_stock_local','movivac_guard_direct_row','repuesto_id, deposito, cantidad'),
+    ('production_orders','movivac_guard_order_row','id, status, deposit_code'),
+    ('production_order_components','movivac_guard_direct_row','id, order_id, repuesto_id, codigo, requerido, controla_stock, controla_partida, factor_conversion')
+  ) AS selected(tabla,funcion,columnas) LOOP
+    EXECUTE format('DROP TRIGGER IF EXISTS trg_movi_durable_row ON %I',t);
+    EXECUTE format('DROP TRIGGER IF EXISTS trg_movi_durable_change ON %I',t);
+    EXECUTE format('CREATE TRIGGER trg_movi_durable_change BEFORE INSERT OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION %I()',t,f);
+    EXECUTE format('DROP TRIGGER IF EXISTS trg_movi_durable_update ON %I',t);
+    EXECUTE format('CREATE TRIGGER trg_movi_durable_update BEFORE UPDATE OF %s ON %I FOR EACH ROW EXECUTE FUNCTION %I()',cols,t,f);
+    EXECUTE format('DROP TRIGGER IF EXISTS trg_movi_durable_truncate ON %I',t);
+    EXECUTE format('CREATE TRIGGER trg_movi_durable_truncate BEFORE TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION movivac_guard_truncate()',t);
+  END LOOP;
+END $$;
+
+-- Ejecutar en la misma transacción durable que marca la orden confirmando.
+-- El lock de sesión exclusivo debe haberse adquirido antes de esta función.
+CREATE OR REPLACE FUNCTION movivac_guard_mark(p_order BIGINT, p_ids INTEGER[]) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_id INTEGER; v_order BIGINT; v_ids INTEGER[]; v_actual INTEGER[]; v_exclusive BOOLEAN;
+BEGIN
+  SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'
+    AND classid=0 AND objid=726498302 AND objsubid=1 AND mode='ExclusiveLock' AND granted) INTO v_exclusive;
+  IF NOT v_exclusive THEN RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='Falta el lock de producción.'; END IF;
+  IF NOT EXISTS(SELECT 1 FROM production_orders WHERE id=p_order AND status='reservada') OR
+     EXISTS(SELECT 1 FROM production_order_components WHERE order_id=p_order AND controla_stock IS NULL) OR
+     EXISTS(SELECT 1 FROM production_stock_documents WHERE order_id=p_order) THEN
+    RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='La orden no se puede preparar o ya tiene comprobantes registrados.';
+  END IF;
+  SELECT array_agg(DISTINCT x ORDER BY x) INTO v_ids FROM unnest(p_ids) AS x WHERE x IS NOT NULL;
+  SELECT array_agg(DISTINCT repuesto_id ORDER BY repuesto_id) INTO v_actual
+    FROM production_order_components WHERE order_id=p_order AND controla_stock IS TRUE;
+  IF COALESCE(v_ids,ARRAY[]::INTEGER[]) IS DISTINCT FROM COALESCE(v_actual,ARRAY[]::INTEGER[]) OR v_ids IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='Los repuestos no coinciden con la orden de producción.';
+  END IF;
+  PERFORM revision FROM production_guard_epoch WHERE id=1 FOR UPDATE NOWAIT;
+  IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='Falta la barrera global de producción.'; END IF;
+  UPDATE production_guard_epoch SET revision=revision+1 WHERE id=1;
+  FOREACH v_id IN ARRAY v_ids LOOP
+    SELECT order_id INTO v_order FROM production_component_guards WHERE repuesto_id=v_id FOR UPDATE NOWAIT;
+    IF NOT FOUND OR (v_order IS NOT NULL AND v_order<>p_order) THEN
+      RAISE EXCEPTION USING ERRCODE='NXP01', MESSAGE='Un repuesto ya está pendiente de conciliación.';
+    END IF;
+    UPDATE production_component_guards SET revision=revision+1,order_id=p_order WHERE repuesto_id=v_id;
+  END LOOP;
+  PERFORM set_config('nexora.production_guard_order_id',p_order::text,true);
+EXCEPTION WHEN lock_not_available OR serialization_failure THEN
+  RAISE EXCEPTION USING ERRCODE='NXP01', MESSAGE='Hay cambios de stock o presupuestos en curso. Volvé a intentarlo.';
+END $$;
+
+-- La liberación se hace solo en la misma transacción que persiste la
+-- conciliación documental completa. No invocar al recibir una excepción SDK.
+-- Verifica nuevamente, dentro de PostgreSQL, las dos evidencias persistidas.
+CREATE OR REPLACE FUNCTION movivac_document_verified(p_order BIGINT, p_kind TEXT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+DECLARE d RECORD; bad BOOLEAN; headers INTEGER; line_count INTEGER; unique_lines INTEGER;
+BEGIN
+  SELECT * INTO d FROM production_stock_documents WHERE order_id=p_order AND kind=p_kind;
+  IF NOT FOUND OR d.state<>'confirmado' OR d.sent_at IS NULL OR d.confirmed_at IS NULL OR
+     jsonb_typeof(d.request_payload) IS DISTINCT FROM 'array' OR
+     jsonb_typeof(d.evidence_payload) IS DISTINCT FROM 'array' OR
+     jsonb_typeof(d.stock_before) IS DISTINCT FROM 'array' OR
+     jsonb_typeof(d.stock_after) IS DISTINCT FROM 'array' THEN RETURN FALSE; END IF;
+  IF jsonb_array_length(d.request_payload)=0 OR jsonb_array_length(d.evidence_payload)=0 OR
+     jsonb_array_length(d.stock_before)=0 OR jsonb_array_length(d.stock_after)=0 THEN RETURN FALSE; END IF;
+
+  SELECT EXISTS(SELECT 1 FROM jsonb_array_elements(d.request_payload) AS x
+    WHERE x->>'Comprobante_IdOrigen' IS DISTINCT FROM d.origin
+       OR x->>'Comprobante_Tipo' IS DISTINCT FROM p_kind
+       OR x->>'Comprobante_Numero' IS DISTINCT FROM d.document_number
+       OR UPPER(BTRIM(COALESCE(x->>'Comprobante_CausaEmisión','')))<>'FAB'
+       OR UPPER(BTRIM(COALESCE(x->>'Comprobante_ArtDeposito','')))<>'VAL'
+       OR BTRIM(COALESCE(x->>'Comprobante_Art_CodGen',''))=''
+       OR COALESCE(x->>'Comprobante_CantidadUM1','') !~ '^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'
+       OR COALESCE(x->>'Comprobante_CantidadUM2','') !~ '^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$') INTO bad;
+  IF bad THEN RETURN FALSE; END IF;
+  SELECT EXISTS(SELECT 1 FROM jsonb_array_elements(d.request_payload) x
+    WHERE (x->>'Comprobante_CantidadUM1')::NUMERIC<>(x->>'Comprobante_CantidadUM2')::NUMERIC
+       OR (p_kind='SAL' AND (x->>'Comprobante_CantidadUM1')::NUMERIC>=0)
+       OR (p_kind='ENT' AND (x->>'Comprobante_CantidadUM1')::NUMERIC<=0)) INTO bad;
+  IF bad THEN RETURN FALSE; END IF;
+  -- La evidencia también debe corresponder a la orden, no solo coincidir
+  -- con un payload que podría contener otro artículo o una serie ajena.
+  IF p_kind='SAL' THEN
+    WITH expected AS (
+      SELECT UPPER(BTRIM(codigo)) code, SUM(requerido) amount
+        FROM production_order_components WHERE order_id=p_order AND controla_stock IS TRUE GROUP BY 1
+    ), requested AS (
+      SELECT UPPER(BTRIM(x->>'Comprobante_Art_CodGen')) code,
+             -SUM((x->>'Comprobante_CantidadUM1')::NUMERIC) amount
+        FROM jsonb_array_elements(d.request_payload) x GROUP BY 1
+    ) SELECT EXISTS(SELECT 1 FROM expected FULL JOIN requested USING(code)
+        WHERE expected.code IS NULL OR requested.code IS NULL OR expected.amount<>requested.amount) INTO bad;
+    IF bad THEN RETURN FALSE; END IF;
+  ELSIF p_kind='ENT' THEN
+    IF jsonb_typeof(d.response_payload) IS DISTINCT FROM 'object' OR
+       d.response_payload -> 'registrar_ficha_nexora' IS DISTINCT FROM 'false'::JSONB OR
+       d.response_payload #>> '{valuacion,tipo}' IS DISTINCT FROM 'costo_cero_provisional' OR
+       d.response_payload #>> '{valuacion,costo_unitario_moneda_local}' IS DISTINCT FROM '0.00' OR
+       d.response_payload #>> '{valuacion,motivo}' IS DISTINCT FROM 'pendiente_calculo_costo_real_componentes' THEN RETURN FALSE; END IF;
+    IF NOT EXISTS(SELECT 1 FROM production_orders o WHERE o.id=p_order
+       AND o.product_code IN ('1101003','1101005')
+       AND o.quantity=jsonb_array_length(d.request_payload)
+       AND o.quantity=(SELECT COUNT(*) FROM production_finished_units u WHERE u.order_id=p_order)
+       AND NOT EXISTS(SELECT 1 FROM production_finished_units u WHERE u.order_id=p_order
+                      AND UPPER(BTRIM(u.product_code)) IS DISTINCT FROM UPPER(BTRIM(o.product_code)))) THEN RETURN FALSE; END IF;
+    SELECT EXISTS(SELECT 1 FROM jsonb_array_elements(d.request_payload) x
+       JOIN production_orders o ON o.id=p_order
+       WHERE UPPER(BTRIM(x->>'Comprobante_Art_CodGen'))<>UPPER(BTRIM(o.product_code))
+          OR (x->>'Comprobante_CantidadUM1')::NUMERIC<>1
+          OR (x->>'Comprobante_CantidadUM2')::NUMERIC<>1
+          OR COALESCE(x->>'Comprobante_PrecioTotalMonLocal','') !~ '^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'
+          OR (x->>'Comprobante_PrecioTotalMonLocal')::NUMERIC<>0) INTO bad;
+    IF bad THEN RETURN FALSE; END IF;
+    IF EXISTS((SELECT BTRIM(serial) FROM production_finished_units WHERE order_id=p_order
+               EXCEPT SELECT BTRIM(COALESCE(x->>'Comprobante_ArtPartida','')) FROM jsonb_array_elements(d.request_payload) x)
+              UNION ALL
+              (SELECT BTRIM(COALESCE(x->>'Comprobante_ArtPartida','')) FROM jsonb_array_elements(d.request_payload) x
+               EXCEPT SELECT BTRIM(serial) FROM production_finished_units WHERE order_id=p_order)) OR
+       (SELECT COUNT(DISTINCT BTRIM(COALESCE(x->>'Comprobante_ArtPartida',''))) FROM jsonb_array_elements(d.request_payload) x)
+         <>jsonb_array_length(d.request_payload) THEN RETURN FALSE; END IF;
+  ELSE
+    RETURN FALSE;
+  END IF;
+  SELECT EXISTS(SELECT 1 FROM jsonb_array_elements(d.evidence_payload) AS x
+    WHERE x->>'origin' IS DISTINCT FROM d.origin OR x->>'document_type' IS DISTINCT FROM p_kind
+       OR BTRIM(COALESCE(x->>'document_number','')) IS DISTINCT FROM BTRIM(d.document_number)
+       OR UPPER(BTRIM(COALESCE(x->>'circuit',''))) NOT IN ('STOCK','S')
+       OR UPPER(BTRIM(COALESCE(x->>'cause','')))<>'FAB'
+       OR UPPER(BTRIM(COALESCE(x->>'deposit_code','')))<>'VAL'
+       OR BTRIM(COALESCE(x->>'article_code',''))=''
+       OR BTRIM(COALESCE(x->>'remote_company',''))=''
+       OR BTRIM(COALESCE(x->>'remote_document_id',''))=''
+       OR BTRIM(COALESCE(x->>'remote_line_id',''))=''
+       OR COALESCE(x->>'quantity','') !~ '^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$'
+       OR COALESCE(x->>'quantity_um2','') !~ '^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$') INTO bad;
+  IF bad THEN RETURN FALSE; END IF;
+  SELECT count(DISTINCT ROW(x->>'remote_company',COALESCE(x->>'remote_branch',''),x->>'remote_document_id')),
+         count(*), count(DISTINCT x->>'remote_line_id')
+    INTO headers,line_count,unique_lines FROM jsonb_array_elements(d.evidence_payload) AS x;
+  IF headers<>1 OR line_count<>unique_lines THEN RETURN FALSE; END IF;
+  SELECT EXISTS(SELECT 1 FROM (SELECT x FROM jsonb_array_elements(d.stock_before) x
+                               UNION ALL SELECT x FROM jsonb_array_elements(d.stock_after) x) snapshots
+    WHERE BTRIM(COALESCE(x->>'codigo',''))='' OR
+          COALESCE(x->>'stock_real','') !~ '^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$' OR
+          COALESCE(x->>'stock_real_um2','') !~ '^[+-]?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$') INTO bad;
+  IF bad THEN RETURN FALSE; END IF;
+  -- Los saldos deben ser únicos por artículo y partida; se cotejan todos los
+  -- renglones y ambas unidades, sin aceptar faltantes ni duplicados.
+  WITH p AS (
+    SELECT UPPER(BTRIM(x->>'Comprobante_Art_CodGen')) code,
+           BTRIM(COALESCE(x->>'Comprobante_ArtPartida','')) part,
+           SUM((x->>'Comprobante_CantidadUM1')::NUMERIC) q1,
+           SUM((x->>'Comprobante_CantidadUM2')::NUMERIC) q2
+      FROM jsonb_array_elements(d.request_payload) x GROUP BY 1,2
+  ), e AS (
+    SELECT UPPER(BTRIM(x->>'article_code')) code, BTRIM(COALESCE(x->>'partida','')) part,
+           SUM((x->>'quantity')::NUMERIC) q1, SUM((x->>'quantity_um2')::NUMERIC) q2
+      FROM jsonb_array_elements(d.evidence_payload) x GROUP BY 1,2
+  ), b AS (
+    SELECT UPPER(BTRIM(x->>'codigo')) code, BTRIM(COALESCE(x->>'partida','')) part,
+           MIN((x->>'stock_real')::NUMERIC) amount, MIN((x->>'stock_real_um2')::NUMERIC) amount_um2, COUNT(*) n
+      FROM jsonb_array_elements(d.stock_before) x GROUP BY 1,2
+  ), a AS (
+    SELECT UPPER(BTRIM(x->>'codigo')) code, BTRIM(COALESCE(x->>'partida','')) part,
+           MIN((x->>'stock_real')::NUMERIC) amount, MIN((x->>'stock_real_um2')::NUMERIC) amount_um2, COUNT(*) n
+      FROM jsonb_array_elements(d.stock_after) x GROUP BY 1,2
+  )
+  SELECT EXISTS(SELECT 1 FROM p FULL JOIN e USING(code,part)
+      FULL JOIN b USING(code,part) FULL JOIN a USING(code,part)
+    WHERE p.code IS NULL OR e.code IS NULL OR b.code IS NULL OR a.code IS NULL
+       OR b.n<>1 OR a.n<>1 OR b.amount<0 OR a.amount<0 OR b.amount_um2<0 OR a.amount_um2<0
+       OR p.q1<>e.q1 OR p.q2<>e.q2 OR p.q1<>p.q2
+       OR a.amount<>b.amount+p.q1 OR a.amount_um2<>b.amount_um2+p.q2
+       OR (p_kind='SAL' AND p.q1>=0)
+       OR (p_kind='ENT' AND p.q1<=0)) INTO bad;
+  RETURN NOT bad;
+EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN RETURN FALSE;
+END $$;
+
+CREATE OR REPLACE FUNCTION movivac_guard_release(p_order BIGINT) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_exclusive BOOLEAN; v_status TEXT;
+BEGIN
+  SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'
+    AND classid=0 AND objid=726498302 AND objsubid=1 AND mode='ExclusiveLock' AND granted) INTO v_exclusive;
+  IF NOT v_exclusive OR current_setting('nexora.production_guard_order_id',true) IS DISTINCT FROM p_order::text THEN
+    RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='No se posee la barrera de esta orden.';
+  END IF;
+  SELECT status INTO v_status FROM production_orders WHERE id=p_order FOR UPDATE NOWAIT;
+  -- Impide modificar o borrar las pruebas y series entre verificación y commit.
+  -- El lock de la orden además impide insertar filas nuevas por sus FK.
+  PERFORM 1 FROM production_stock_documents WHERE order_id=p_order FOR SHARE NOWAIT;
+  PERFORM 1 FROM production_finished_units WHERE order_id=p_order FOR SHARE NOWAIT;
+  IF v_status IS DISTINCT FROM 'confirmada' OR
+     EXISTS((SELECT repuesto_id FROM production_order_components WHERE order_id=p_order AND controla_stock IS TRUE
+             EXCEPT SELECT repuesto_id FROM production_component_guards WHERE order_id=p_order)
+            UNION ALL
+            (SELECT repuesto_id FROM production_component_guards WHERE order_id=p_order
+             EXCEPT SELECT repuesto_id FROM production_order_components WHERE order_id=p_order AND controla_stock IS TRUE)) OR
+     NOT movivac_document_verified(p_order, 'SAL') OR
+     NOT movivac_document_verified(p_order, 'ENT') THEN
+    RAISE EXCEPTION USING ERRCODE='NXP02', MESSAGE='La orden requiere evidencias verificadas de salida e ingreso antes de liberar los repuestos.';
+  END IF;
+  PERFORM revision FROM production_guard_epoch WHERE id=1 FOR UPDATE NOWAIT;
+  UPDATE production_guard_epoch SET revision=revision+1 WHERE id=1;
+  UPDATE production_component_guards SET revision=revision+1,order_id=NULL WHERE order_id=p_order;
+EXCEPTION WHEN lock_not_available OR serialization_failure THEN
+  RAISE EXCEPTION USING ERRCODE='NXP01', MESSAGE='Hay cambios de stock o presupuestos en curso. Volvé a intentarlo.';
+END $$;
+
+-- Unidades terminadas y evidencia independiente para salida e ingreso.
+-- La confirmación persiste salida e ingreso por separado y exige conciliación.
+CREATE TABLE IF NOT EXISTS production_finished_units (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    order_id BIGINT NOT NULL REFERENCES production_orders(id) ON DELETE RESTRICT,
+    product_code TEXT NOT NULL CONSTRAINT chk_production_finished_product_code CHECK (product_code IN ('1101003','1101005')),
+    position INTEGER NOT NULL CHECK (position > 0),
+    serial TEXT NOT NULL CHECK (length(btrim(serial)) > 0),
+    serial_key TEXT NOT NULL CHECK (length(btrim(serial_key)) > 0),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(order_id, position), UNIQUE(order_id, serial_key)
+);
+ALTER TABLE production_finished_units ADD COLUMN IF NOT EXISTS product_code TEXT;
+UPDATE production_finished_units u SET product_code=o.product_code FROM production_orders o
+ WHERE u.order_id=o.id AND u.product_code IS NULL;
+ALTER TABLE production_finished_units ALTER COLUMN product_code SET NOT NULL;
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='production_finished_units'::regclass
+                   AND conname='chk_production_finished_product_code') THEN
+        ALTER TABLE production_finished_units ADD CONSTRAINT chk_production_finished_product_code
+            CHECK (product_code IN ('1101003','1101005'));
+    END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_production_finished_article_serial
+    ON production_finished_units(product_code, serial_key);
+CREATE INDEX IF NOT EXISTS idx_production_finished_units_serial_key
+    ON production_finished_units(serial_key);
+
+CREATE TABLE IF NOT EXISTS production_stock_documents (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    order_id BIGINT NOT NULL REFERENCES production_orders(id) ON DELETE RESTRICT,
+    kind TEXT NOT NULL CHECK (kind IN ('SAL','ENT')),
+    state TEXT NOT NULL DEFAULT 'preparado'
+        CHECK (state IN ('preparado','enviando','confirmado','requiere_revision')),
+    origin TEXT NOT NULL UNIQUE CHECK (length(origin) BETWEEN 1 AND 50),
+    document_number TEXT NOT NULL CHECK (document_number ~ '^[0-9]{8}$'),
+    request_payload JSONB NOT NULL CHECK (jsonb_typeof(request_payload)='array'),
+    stock_before JSONB NOT NULL DEFAULT '[]'::jsonb,
+    stock_after JSONB,
+    response_payload JSONB,
+    evidence_payload JSONB,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sent_at TIMESTAMPTZ,
+    confirmed_at TIMESTAMPTZ,
+    UNIQUE(order_id, kind), UNIQUE(kind, document_number)
+);
+CREATE INDEX IF NOT EXISTS idx_production_stock_documents_state
+    ON production_stock_documents(state, order_id);

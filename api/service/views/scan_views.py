@@ -12,6 +12,7 @@ from ..mg_codes import normalize_mg_code, sql_mg_key
 from ..bejerman_companies import company_for_key
 from ..ingreso_duplicados import (
     INGRESO_ESTADOS_NO_BLOQUEAN_ALTA,
+    bloqueo_por_os_abierta,
     ingreso_es_de_hoy,
     ingreso_esta_abierto,
 )
@@ -30,15 +31,23 @@ def _ingreso_en_curso(row: dict | None) -> bool:
     return ingreso_esta_abierto(row)
 
 
-def _normalize_ingreso_summary(row: dict | None, ingreso_en_curso: bool | None = None):
+def _normalize_ingreso_summary(
+    row: dict | None,
+    ingreso_en_curso: bool | None = None,
+    fecha_ingreso_nueva=None,
+):
     if not row:
         return row
     if row.get("fecha_ingreso") is None and row.get("fecha_creacion") is not None:
         row["fecha_ingreso"] = row.get("fecha_creacion")
     row["ingreso_en_curso"] = _ingreso_en_curso(row) if ingreso_en_curso is None else bool(ingreso_en_curso)
-    # Con esto el autocompletado puede frenar al operador antes de que cargue el equipo por
-    # segunda vez: una OS abierta de hoy sobre el mismo equipo es el remito cargado dos veces.
     row["ingreso_hoy"] = ingreso_es_de_hoy(row)
+    # Con esto el autocompletado frena al operador antes de que cargue el equipo por segunda
+    # vez: la OS abierta es de la misma entrada o sigue viva en el taller. Es la misma regla
+    # que aplican la validación del remito y el alta (`bloqueo_por_os_abierta`).
+    row["reingreso_bloqueo"] = (
+        (bloqueo_por_os_abierta(row, fecha_ingreso_nueva) or "") if row["ingreso_en_curso"] else ""
+    )
     row["os"] = os_label(row.get("id"))
     row.pop("fecha_creacion", None)
     return row
@@ -301,7 +310,7 @@ def _device_candidate_summary(row: dict, selected_id) -> dict:
     }
 
 
-def _fetch_ingreso_en_curso(device_id: int):
+def _fetch_ingreso_en_curso(device_id: int, fecha_ingreso_nueva=None):
     # Un ingreso 'liberado' entra por acá, así que desde el escaneo del equipo también se
     # entrega: necesita los mismos datos del cambio y del dueño que el escaneo de la OS.
     from .ingresos_views import _owner_list_select_sql, _swap_list_select_sql
@@ -320,6 +329,7 @@ def _fetch_ingreso_en_curso(device_id: int):
           COALESCE(t.fecha_ingreso, t.fecha_creacion) AS fecha_ingreso,
           t.fecha_creacion,
           t.fecha_entrega,
+          (SELECT MAX(e.ts) FROM ingreso_events e WHERE e.ingreso_id = t.id) AS ultimo_movimiento,
           COALESCE(t.equipo_variante,'') AS equipo_variante,
           COALESCE(c.razon_social,'') AS razon_social,
           COALESCE(d.numero_serie,'') AS numero_serie,
@@ -339,7 +349,7 @@ def _fetch_ingreso_en_curso(device_id: int):
         """,
         [device_id],
         one=True,
-    ), ingreso_en_curso=True)
+    ), ingreso_en_curso=True, fecha_ingreso_nueva=fecha_ingreso_nueva)
 
 
 def _fetch_last_ingreso(device_id: int):
@@ -499,7 +509,11 @@ class ScanLookupView(APIView):
                 "bejerman_lookup_error": (sale_payload or {}).get("lookup_error") if isinstance(sale_payload, dict) else None,
             })
 
-        ingreso_en_curso = _fetch_ingreso_en_curso(device["id"])
+        # La fecha que el operador puso al ingreso nuevo: la OS abierta del mismo día (o
+        # posterior) es la misma entrada. Sin fecha, cuenta hoy.
+        ingreso_en_curso = _fetch_ingreso_en_curso(
+            device["id"], fecha_ingreso_nueva=(request.GET.get("fecha_ingreso") or "").strip() or None
+        )
         last_ingreso = ingreso_en_curso or _fetch_last_ingreso(device["id"])
 
         mg_owner = q(

@@ -252,6 +252,30 @@ class PendientesPresupuestoTests(TestCase):
         self.assertEqual(item["ubicacion_nombre"], "Estantería de Alquiler")
         self.assertEqual(item["motivo"], "reparación alquiler")
 
+    def test_presupuestados_distingue_el_equipo_propio_del_de_cliente(self):
+        """Al aprobar un reparado el front ofrece la orden de salida, y un equipo propio no
+        se libera: sin el dato de propiedad en la fila, la ofrecía igual."""
+        propio_id = self._crear_equipo_e_ingreso(
+            numero_interno="MG 9907",
+            motivo="reparación",
+            estado="reparado",
+            presupuesto_estado="presupuestado",
+            ubicacion_nombre="Estantería de Alquiler",
+        )
+        cliente_id = self._crear_equipo_e_ingreso(
+            numero_interno="",
+            motivo="reparación",
+            estado="reparado",
+            presupuesto_estado="presupuestado",
+            ubicacion_nombre="Taller",
+        )
+
+        res_pres = self.client.get("/api/ingresos/presupuestados/", HTTP_HOST="localhost")
+        self.assertEqual(res_pres.status_code, 200)
+        por_id = {r["id"]: r for r in res_pres.data}
+        self.assertTrue(por_id[propio_id]["es_propietario_mg"])
+        self.assertFalse(por_id[cliente_id]["es_propietario_mg"])
+
     def test_equipo_propio_dado_de_baja_sigue_pendiente_de_presupuesto(self):
         """La baja no salda el presupuesto por los daños: sale de la cola cuando Comercial
         lo resuelve, por ejemplo con "no aplica"."""

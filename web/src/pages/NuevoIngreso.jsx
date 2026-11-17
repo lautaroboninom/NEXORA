@@ -1,4 +1,4 @@
-// web/src/pages/NuevoIngreso.jsx (UTF-8 authoring; will be re-encoded to Windows-1252)
+// web/src/pages/NuevoIngreso.jsx (UTF-8)
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -32,6 +32,17 @@ import {
   equipmentKeyOf,
   findDuplicateEquipmentIndex,
   findStagedEquipmentIndex,
+  withReingresoConfirmado,
+  normalizeEquipmentIdentifier,
+  normalizeEquipmentType,
+  existingEquipmentContext,
+  withoutExistingEquipment,
+  withEquipmentIdentifier,
+  equipmentTypeForIngreso,
+  equipmentPayloadForIngreso,
+  equipmentTypeOptions,
+  equipmentLookupMatches,
+  equipmentTypeResetMode,
 } from "@/lib/ingreso-equipos";
 import {
   openRisPrintablePdf,
@@ -48,7 +59,8 @@ import RisProgressModal, {
   waitForRisProgressMinimum,
   waitForRisProgressPaint,
 } from "@/components/RisProgressModal";
-import RisPreflightPanel from "@/components/RisPreflightPanel";
+import RisPreflightPanel, { DeviceIdentityConflict } from "@/components/RisPreflightPanel";
+import VarianteInput from "@/components/VarianteInput";
 import BejermanPurchaseEntries from "./BejermanPurchaseEntries.jsx";
 
 const FIELD_BASE_CLASS =
@@ -68,12 +80,12 @@ const TextArea = ({ className = "", ...p }) => (
   <textarea {...p} className={`${FIELD_BASE_CLASS} ${className}`} />
 );
 
-const CollapsibleSection = ({ title, open, onToggle, incomplete = false, children }) => (
+const CollapsibleSection = ({ title, summary, open, onToggle, incomplete = false, children }) => (
   <fieldset className="border rounded p-0">
     <legend className="ml-2 px-0">
       <button
         type="button"
-        className="flex items-center gap-2 px-2 py-1 text-left font-semibold text-gray-900 hover:text-blue-700"
+        className="flex flex-wrap items-center gap-2 px-2 py-1 text-left font-semibold text-gray-900 hover:text-blue-700"
         onClick={onToggle}
         aria-expanded={open}
       >
@@ -91,6 +103,7 @@ const CollapsibleSection = ({ title, open, onToggle, incomplete = false, childre
         )}
       </button>
     </legend>
+    {!open && summary && <div className="px-3 pb-3 text-sm text-gray-600 break-words">{summary}</div>}
     {open && <div className="p-3 pt-1">{children}</div>}
   </fieldset>
 );
@@ -111,6 +124,10 @@ const RENTAL_RETURN_MOTIVOS = new Set([
   MOTIVO.OTROS,
 ]);
 const MG_OWNED_BLOCKED_MOTIVOS = new Set([MOTIVO.REPARACION, MOTIVO.COTIZACION_EQUIPO]);
+
+function focusIngresoField(id) {
+  window.requestAnimationFrame(() => document.getElementById(id)?.focus());
+}
 
 function scrollPageTop() {
   try {
@@ -250,7 +267,7 @@ export default function NuevoIngreso() {
   const prefillAppliedRef = useRef(false);
   const prefillModelAppliedRef = useRef(false);
   const prefillClienteAppliedRef = useRef(false);
-  const prefillSkipTipoResetRef = useRef(false);
+  const prefillTipoTargetRef = useRef(null);
   const prefillTipoAppliedRef = useRef(false);
 
   // Catálogos base
@@ -300,6 +317,7 @@ export default function NuevoIngreso() {
   const [accesCatalogo, setAccesCatalogo] = useState([]);
   const [nuevoAcc, setNuevoAcc] = useState({ descripcion: "", referencia: "" });
   const [accItems, setAccItems] = useState([]);
+  const [accessoryError, setAccessoryError] = useState("");
   const [batchItems, setBatchItems] = useState([]);
   const [editingBatchItemId, setEditingBatchItemId] = useState(null);
   useEffect(() => {
@@ -360,20 +378,30 @@ export default function NuevoIngreso() {
   });
   const [mgLookup, setMgLookup] = useState({ loading: false, notFound: false, checkedNs: "" });
   const [mgInactiveInfo, setMgInactiveInfo] = useState(null);
-  // El equipo que devolvió el autocompletado ya tiene una OS abierta de hoy: es el remito
-  // cargado por segunda vez. Se guarda con la clave del equipo (serie + tipo) para que el
-  // bloqueo se suelte solo apenas el operador cambie alguno de los dos.
-  const [ingresoDeHoy, setIngresoDeHoy] = useState(null);
+  // El equipo que devolvió el autocompletado está en una OS abierta de la misma entrada (o que
+  // sigue viva en el taller): es el equipo cargado por segunda vez. Se guarda con la clave del
+  // equipo (serie + tipo) para que el bloqueo se suelte solo apenas el operador cambie alguno de
+  // los dos.
+  const [ingresoDuplicado, setIngresoDuplicado] = useState(null);
+  // Equipos con una OS vieja abierta que el operador confirmó como "salió y volvió", por clave
+  // de equipo (serie + tipo) -> número de la OS abierta. Viaja en cada equipo del remito como
+  // `equipo.reingreso_os_abierta_confirmada`; sin eso el backend no deja emitir.
+  const [reingresosConfirmados, setReingresosConfirmados] = useState({});
   const [nsAutofillInfo, setNsAutofillInfo] = useState("");
   const [nsAutofillClienteWarning, setNsAutofillClienteWarning] = useState("");
   // Aviso de "esto es otro equipo con el mismo número": qué equipo tenía la base con ese
   // número y qué le queda por completar al operador.
   const [otroEquipoMismoNs, setOtroEquipoMismoNs] = useState(null);
+  const [deviceIdentityConflict, setDeviceIdentityConflict] = useState(null);
   const mgLookupSeqRef = useRef(0);
   const lookupRequestSeqRef = useRef(0);
   const nsAutofillSnapshotRef = useRef(null);
   const nsAutoDesiredBrandRef = useRef(null);
   const nsAutoDesiredModelRef = useRef(null);
+  const lookupIdentityRef = useRef(null);
+  lookupIdentityRef.current = { source: autofillBy, equipo: form.equipo };
+  const lookupCatalogsRef = useRef(null);
+  lookupCatalogsRef.current = { clientes, marcas, modelos };
   // El último código ya resuelto y el código para el que el operador declaró carga manual.
   // Sin esto, cada vez que el foco pasaba por el campo de N/S se repetía la búsqueda y el
   // autocompletado volvía a pisar lo que el operador acababa de corregir: era imposible
@@ -391,10 +419,7 @@ export default function NuevoIngreso() {
   });
   const collapseDataSections = () =>
     setExpandedSections({ cliente: false, equipo: false, ingreso: false });
-  // Tras un autocompletado (N/S, MG, escaneo o venta Bejerman) se abren los tres
-  // bloques: el operador tiene que revisar lo que se cargó y completar lo que falta.
-  const expandAllSections = () =>
-    setExpandedSections({ cliente: true, equipo: true, ingreso: true });
+  // Los resúmenes permiten revisar el autocompletado sin desplazar la carga principal.
   const expandSection = (section) => {
     setExpandedSections((prev) => (prev[section] ? prev : { ...prev, [section]: true }));
   };
@@ -423,7 +448,6 @@ export default function NuevoIngreso() {
 
   function syncClienteFromInputs(rsVal, codVal) {
     const c = resolveCliente(rsVal, codVal);
-    if (rsVal || codVal) expandSection("cliente");
     setForm((f0) => {
       const f = clone(f0);
       f.cliente = {
@@ -561,6 +585,7 @@ export default function NuevoIngreso() {
 
   const clearNsAutofillFields = () => {
     const snap = nsAutofillSnapshotRef.current;
+    setForm((prev) => ({ ...prev, equipo: withoutExistingEquipment(prev.equipo) }));
     if (!snap) {
       setNsAutofillInfo("");
       setNsAutofillClienteWarning("");
@@ -620,6 +645,8 @@ export default function NuevoIngreso() {
     if (source !== autofillBy) return;
     const code = String(rawValue || "").trim();
     if (!code) {
+      mgLookupSeqRef.current += 1;
+      setLookupRequest({ nonce: 0, source, code: "" });
       setMgLookup({ loading: false, notFound: false, checkedNs: "" });
       setMgInactiveInfo(null);
       clearNsAutofillFields();
@@ -727,6 +754,7 @@ export default function NuevoIngreso() {
 
     setForm((prev) => {
       const next = clone(prev);
+      next.equipo = withoutExistingEquipment(next.equipo);
       next.equipo.marca_id = "";
       next.equipo.modelo_id = "";
       next.equipo.garantia = false;
@@ -737,7 +765,7 @@ export default function NuevoIngreso() {
       }
       return next;
     });
-    prefillSkipTipoResetRef.current = false;
+    prefillTipoTargetRef.current = null;
     setTipoSel(tipo || "");
     setMarcaId(null);
     setMarcaTxt("");
@@ -747,7 +775,7 @@ export default function NuevoIngreso() {
     setTecnicoId(null);
     setMgLookup({ loading: false, notFound: false, checkedNs: "" });
     setMgInactiveInfo(null);
-    setIngresoDeHoy(null);
+    setIngresoDuplicado(null);
     setBejermanSuggestion(null);
     setAppliedBejermanSale(null);
     setEquipoAlquiladoOrigen(false);
@@ -790,7 +818,41 @@ export default function NuevoIngreso() {
     return s;
   };
 
+  const clearPendingAccessoryError = () => {
+    setAccessoryError("");
+    setErr((current) => current === "Agregue el accesorio a la lista o borre sus datos antes de continuar." ? "" : current);
+  };
+  const updateAccessory = (field, value) => {
+    setNuevoAcc((current) => ({ ...current, [field]: value }));
+    clearPendingAccessoryError();
+  };
+  const addAccessory = () => {
+    const description = (nuevoAcc.descripcion || "").trim().toLowerCase();
+    const accessory = (accesCatalogo || []).find((item) => (item.nombre || "").trim().toLowerCase() === description);
+    if (!accessory) {
+      setAccessoryError("Elija un accesorio de la lista de sugerencias.");
+      focusIngresoField("ingreso-accesorio");
+      return;
+    }
+    setAccItems((items) => [...items, {
+      accesorio_id: accessory.id, referencia: (nuevoAcc.referencia || "").trim(), accesorio_nombre: accessory.nombre,
+    }]);
+    setNuevoAcc({ descripcion: "", referencia: "" });
+    clearPendingAccessoryError();
+    focusIngresoField("ingreso-accesorio");
+  };
+  const onAccessoryKeyDown = (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    addAccessory();
+  };
+
   const resetFormFields = () => {
+    prefillTipoTargetRef.current = null;
+    mgLookupSeqRef.current += 1;
+    lookupRequestSeqRef.current += 1;
+    setLookupRequest({ nonce: 0, source: autofillBy, code: "" });
+    closeDeviceChoice();
     setMarcaTxt("");
     setMarcaId(null);
     setModelos([]);
@@ -808,6 +870,8 @@ export default function NuevoIngreso() {
       fecha_ingreso: "",
     });
     setAccItems([]);
+    setAccessoryError("");
+    setNuevoAcc({ descripcion: "", referencia: "" });
     setBatchItems([]);
     setEditingBatchItemId(null);
     setTipoIngreso(TIPO_INGRESO.CLIENTE);
@@ -817,7 +881,8 @@ export default function NuevoIngreso() {
     setVarianteTxt("");
     setMgLookup({ loading: false, notFound: false, checkedNs: "" });
     setMgInactiveInfo(null);
-    setIngresoDeHoy(null);
+    setIngresoDuplicado(null);
+    setReingresosConfirmados({});
     setBejermanSuggestion(null);
     setAppliedBejermanSale(null);
     setRisPreflight(null);
@@ -857,7 +922,7 @@ export default function NuevoIngreso() {
     prefillAppliedRef.current = true;
     prefillModelAppliedRef.current = false;
     prefillClienteAppliedRef.current = false;
-    prefillSkipTipoResetRef.current = true;
+    prefillTipoTargetRef.current = String(prefill.tipo_equipo || "");
     prefillTipoAppliedRef.current = false;
     prefillRef.current = prefill;
     nsAutoDesiredBrandRef.current = prefill.marca_id || null;
@@ -869,6 +934,9 @@ export default function NuevoIngreso() {
       if (prefill.numero_interno && !prefill.mg_inactivo_venta) f.equipo.numero_interno = prefill.numero_interno;
       if (prefill.marca_id) f.equipo.marca_id = String(prefill.marca_id);
       if (prefill.model_id) f.equipo.modelo_id = String(prefill.model_id);
+      Object.assign(f.equipo, existingEquipmentContext(prefill, {
+        numero_interno: prefill.mg_inactivo_venta ? "" : prefill.numero_interno || "",
+      }));
       return f;
     });
     setEquipoAlquiladoOrigen(
@@ -877,13 +945,13 @@ export default function NuevoIngreso() {
     if (prefill.marca_id) setMarcaId(prefill.marca_id);
     if (prefill.marca) setMarcaTxt(prefill.marca);
     if (prefill.tipo_equipo) {
-      prefillSkipTipoResetRef.current = true;
+      prefillTipoTargetRef.current = prefill.tipo_equipo;
       prefillTipoAppliedRef.current = true;
       setTipoSel(prefill.tipo_equipo);
     }
     const variantePrefill = prefill.variante || prefill.equipo_variante || "";
     if (variantePrefill) setVarianteTxt(variantePrefill);
-    expandAllSections();
+    collapseDataSections();
     const prefillRentalCustomer = rentalReturnCustomerFromPayload(prefill);
     const prefillAlquilerA = prefill.alquilado ? cleanText(prefill.alquiler_a) : "";
     const prefillClienteNombre = prefillRentalCustomer?.name || prefillAlquilerA || prefill.customer_nombre || "";
@@ -940,11 +1008,11 @@ export default function NuevoIngreso() {
     if (prefillModelAppliedRef.current) return;
     const prefill = prefillRef.current;
     if (!prefill || !prefill.model_id) return;
+    if (!nsAutoDesiredModelRef.current) return;
     if (!modelos || modelos.length === 0) return;
     const exists = modelos.some((m) => String(m.id) === String(prefill.model_id));
     if (!exists) return;
     setForm((f0) => ({ ...f0, equipo: { ...f0.equipo, modelo_id: String(prefill.model_id) } }));
-    expandSection("equipo");
     prefillModelAppliedRef.current = true;
     nsAutoDesiredModelRef.current = null;
   }, [modelos]);
@@ -967,6 +1035,11 @@ export default function NuevoIngreso() {
     syncClienteFromInputs(rsVal, codVal);
     prefillClienteAppliedRef.current = true;
   }, [clientes]);
+  useEffect(() => {
+    if (nsAutofillClienteWarning && resolveCliente(clienteRsInput, clienteCodInput)) {
+      setNsAutofillClienteWarning("");
+    }
+  }, [clientes, clienteRsInput, clienteCodInput, nsAutofillClienteWarning]);
   // Lookup manual por N/S o número interno (Enter o blur/Tab)
   useEffect(() => {
     if (!lookupRequest?.nonce) return;
@@ -976,17 +1049,21 @@ export default function NuevoIngreso() {
     const lookupLabel = lookupByInterno ? "número interno" : "N/S";
     setMgLookup((s) => (s.notFound || s.loading ? { ...s, notFound: false, loading: false } : s));
     const seq = ++mgLookupSeqRef.current;
+    const isCurrentLookup = () => mgLookupSeqRef.current === seq
+      && equipmentLookupMatches(lookupRequest, lookupIdentityRef.current);
     (async () => {
       setMgLookup((s) => ({ ...s, loading: true, notFound: false, checkedNs: lookupCode }));
-      // El aviso de "ya ingresado hoy" lo vuelve a decidir esta búsqueda: arrastrar el de la
+      // El aviso de "ya ingresado" lo vuelve a decidir esta búsqueda: arrastrar el de la
       // anterior dejaría trabado un equipo que no es.
-      setIngresoDeHoy(null);
+      setIngresoDuplicado(null);
       try {
         const res = await lookupScan(lookupCode, {
           company_key: lookupCompanyKey,
           device_id: lookupRequest.device_id || "",
+          fecha_ingreso: normalizeFechaIngreso(form.fecha_ingreso) || "",
         });
-        if (mgLookupSeqRef.current !== seq) return;
+        if (!isCurrentLookup()) return;
+        const { clientes, marcas, modelos } = lookupCatalogsRef.current;
 
         // Si el código responde a más de un equipo, no se adivina: se corta acá y se
         // pregunta cuál. Autocompletar con el equivocado es peor que no autocompletar.
@@ -1035,11 +1112,13 @@ export default function NuevoIngreso() {
           if (localCustomerId && !(clientes || []).some((c) => Number(c.id) === Number(localCustomerId))) {
             try {
               const rows = await getClientes();
+              if (!isCurrentLookup()) return;
               setClientes(rows || []);
             } catch {
               /* no bloquear el autocompletado */
             }
           }
+          if (!isCurrentLookup()) return;
           applyBejermanSuggestionPayload(suggestion, { auto: true });
           setMgLookup({ loading: false, notFound: false, checkedNs: lookupCode });
           return;
@@ -1076,10 +1155,13 @@ export default function NuevoIngreso() {
         const varianteFromDevice = String(device.variante || "").trim();
         const mgFromDevice = String(device.numero_interno || "").trim();
         // Éste es el freno que el operador necesita en el momento de tipear el número, y no
-        // cuando ya cargó los seis equipos y le da a emitir: si el equipo tiene una OS abierta
-        // de hoy, el remito que está por hacer ya salió.
-        if (ingreso?.ingreso_en_curso && ingreso?.ingreso_hoy && ingreso?.id) {
-          setIngresoDeHoy({
+        // cuando ya cargó los seis equipos y le da a emitir: si el equipo está en una OS abierta
+        // de la misma entrada, o que se movió en los últimos días, ya está en el taller. El
+        // backend decide con la misma regla con la que después valida el remito.
+        if (ingreso?.ingreso_en_curso && ingreso?.reingreso_bloqueo && ingreso?.id) {
+          setIngresoDuplicado({
+            motivo: ingreso.reingreso_bloqueo,
+            estado: String(ingreso.estado || "").replace(/_/g, " "),
             key: equipmentKeyOf({
               numero_serie: lookupByInterno ? nsFromDevice : nsFromDevice || lookupCode,
               numero_interno: lookupByInterno ? mgFromDevice || lookupCode : mgFromDevice,
@@ -1124,8 +1206,9 @@ export default function NuevoIngreso() {
         const byId = rentalCustomer?.id
           ? (clientes || []).find((c) => Number(c.id) === Number(rentalCustomer.id))
           : null;
-        const byRs = clienteRawRs ? findClienteByRS(clienteRawRs) : null;
-        const byCod = clienteRawCod ? findClienteByCod(clienteRawCod) : null;
+        const byRs = clienteRawRs ? clientes.find((c) => clienteKey(c.razon_social) === clienteKey(clienteRawRs)
+          || clienteKey(c.alias_interno) === clienteKey(clienteRawRs)) : null;
+        const byCod = clienteRawCod ? clientes.find((c) => clienteKey(c.cod_empresa) === clienteKey(clienteRawCod)) : null;
         let clienteMatch = byId || byCod || byRs || null;
         if (byRs && byCod && byRs.id !== byCod.id) {
           clienteMatch = byRs;
@@ -1174,6 +1257,7 @@ export default function NuevoIngreso() {
           }
           next.equipo.marca_id = marcaIdFromDevice ? String(marcaIdFromDevice) : "";
           next.equipo.modelo_id = modelInCurrentList?.id ? String(modelInCurrentList.id) : "";
+          Object.assign(next.equipo, existingEquipmentContext(device, next.equipo));
           if (shouldAutofillCliente) {
             next.cliente = {
               id: clienteMatch?.id || null,
@@ -1189,7 +1273,7 @@ export default function NuevoIngreso() {
         setEquipoAlquiladoOrigen(alquilerOrigen);
         setEsEquipoPropioMg(propioMg);
 
-        prefillSkipTipoResetRef.current = true;
+        prefillTipoTargetRef.current = tipoFromDevice || "";
         setTipoSel(tipoFromDevice || "");
         setMarcaId(marcaIdFromDevice);
         setMarcaTxt(marcaNombre);
@@ -1224,7 +1308,7 @@ export default function NuevoIngreso() {
         }
 
         nsAutoDesiredBrandRef.current = marcaIdFromDevice;
-        nsAutoDesiredModelRef.current = modelInCurrentList?.id ? null : modelIdFromDevice;
+        nsAutoDesiredModelRef.current = modelIdFromDevice;
         nsAutofillSnapshotRef.current = {
           auto_ns: lookupByInterno && !!nsFromDevice,
           auto_mg: !lookupByInterno && !mgInactiveBySale && !!mgFromDevice,
@@ -1251,7 +1335,7 @@ export default function NuevoIngreso() {
           mgInactiveBySale
         );
         if (hasAutofillData) {
-          expandAllSections();
+          collapseDataSections();
         }
         setNsAutofillInfo(
           hasAutofillData
@@ -1261,11 +1345,15 @@ export default function NuevoIngreso() {
         setNsAutofillClienteWarning(clienteWarning);
         setMgLookup({ loading: false, notFound: false, checkedNs: lookupCode });
       } catch {
-        if (mgLookupSeqRef.current !== seq) return;
+        if (!isCurrentLookup()) return;
+        lastLookupRef.current = { key: "" };
         setMgLookup((s) => ({ ...s, loading: false }));
       }
     })();
-  }, [lookupRequest, clientes.length, marcas.length, modelos.length]);
+    return () => {
+      if (mgLookupSeqRef.current === seq) mgLookupSeqRef.current += 1;
+    };
+  }, [lookupRequest]);
 
   // Si el modelo llega despues del lookup (carga asincronica), aplicarlo cuando exista en la lista.
   useEffect(() => {
@@ -1286,7 +1374,6 @@ export default function NuevoIngreso() {
 
     const tecnicoFromModel = toIntOrNull(match?.tecnico_id);
     if (tecnicoFromModel) setTecnicoId(tecnicoFromModel);
-    expandSection("equipo");
     nsAutoDesiredModelRef.current = null;
   }, [modelos, marcaId]);
 
@@ -1363,7 +1450,7 @@ export default function NuevoIngreso() {
       return;
     }
     if (!tipoEquipoSel) return;
-    prefillSkipTipoResetRef.current = true;
+    prefillTipoTargetRef.current = tipoEquipoSel;
     prefillTipoAppliedRef.current = true;
     setTipoSel(tipoEquipoSel);
   }, [tipoEquipoSel, tipoSel]);
@@ -1445,21 +1532,28 @@ export default function NuevoIngreso() {
 
   // Cambio de marca / tipo
   useEffect(() => {
+    let active = true;
+    // El primer efecto puede recibir la marca anterior al estado programado por
+    // el QR. No debe vaciar la variante ni el modelo mientras llega esa marca.
+    const desiredBrand = nsAutoDesiredBrandRef.current;
+    if (desiredBrand && Number(marcaId || 0) !== Number(desiredBrand)) {
+      return () => { active = false; };
+    }
     setForm((f) => ({ ...f, equipo: { ...f.equipo, marca_id: marcaId || "", modelo_id: "" } }));
 
     if (!marcaId) {
       setModelos([]);
       setVarianteTxt("");
       setVarianteSugeridas([]);
-      return;
+      return () => { active = false; };
     }
     getModelosByBrand(marcaId)
       .then((rows) => {
+        if (!active) return;
         const list = rows || [];
         const desiredModel = nsAutoDesiredModelRef.current;
         if (tipoSel) {
-          const norm = (s) => (s || "").toString().trim().toUpperCase();
-          const filtered = list.filter((m) => norm(m.tipo_equipo) === norm(tipoSel));
+          const filtered = list.filter((m) => normalizeEquipmentType(m.tipo_equipo) === normalizeEquipmentType(tipoSel));
           const desiredExistsInList = desiredModel
             ? list.some((m) => String(m.id) === String(desiredModel))
             : false;
@@ -1468,15 +1562,15 @@ export default function NuevoIngreso() {
             : false;
           const nextModelos = desiredExistsInList && !desiredExistsInFiltered ? list : filtered;
           setModelos(nextModelos);
-          const currentId = (form?.equipo?.modelo_id ?? "").toString();
-          const exists = nextModelos.some((x) => String(x.id) === currentId);
-          if (!exists) setForm((f) => ({ ...f, equipo: { ...f.equipo, modelo_id: "" } }));
+          setForm((f) => !f.equipo.modelo_id || nextModelos.some((x) => String(x.id) === String(f.equipo.modelo_id))
+            ? f : { ...f, equipo: { ...f.equipo, modelo_id: "" } });
         } else {
           setModelos(list);
         }
         setVarianteSugeridas([]);
       })
-      .catch((e) => setErr(e?.message || "Error cargando modelos"));
+      .catch((e) => { if (active) setErr(e?.message || "Error cargando modelos"); });
+    return () => { active = false; };
   }, [marcaId, tipoSel]);
 
   // Variantes desde catálogo según modelo interno seleccionado
@@ -1484,7 +1578,6 @@ export default function NuevoIngreso() {
     const modeloId = form.equipo.modelo_id;
     if (!modeloId) {
       setVarianteSugeridas([]);
-      if (!varianteTxt) setVarianteTxt("");
       return;
     }
     let active = true;
@@ -1533,6 +1626,13 @@ export default function NuevoIngreso() {
 
   const onChange = (path) => (e) => {
     const v = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+    if (path === "motivo" && v) {
+      setErr((current) => current === "Seleccione un motivo." ? "" : current);
+    }
+    if (path === "equipo.modelo_id") {
+      nsAutoDesiredModelRef.current = null;
+      prefillModelAppliedRef.current = true;
+    }
     setForm((prev) => {
       const copy = clone(prev);
       const parts = path.split(".");
@@ -1551,6 +1651,26 @@ export default function NuevoIngreso() {
     setOtroEquipoMismoNs(null);
   };
 
+  const updateEquipmentIdentifier = (field, value) => {
+    const equipment = lookupIdentityRef.current?.equipo || form.equipo;
+    if (normalizeEquipmentIdentifier(equipment[field]) !== normalizeEquipmentIdentifier(value)) {
+      mgLookupSeqRef.current += 1;
+      lookupRequestSeqRef.current += 1;
+      setLookupRequest({ nonce: 0, source: autofillBy, code: "" });
+      closeDeviceChoice();
+      forgetLookupMemory();
+      nsAutoDesiredBrandRef.current = null;
+      nsAutoDesiredModelRef.current = null;
+      nsAutofillSnapshotRef.current = null;
+      setIngresoDuplicado(null);
+      setNsAutofillInfo("");
+      setNsAutofillClienteWarning("");
+    }
+    const nextEquipment = withEquipmentIdentifier(equipment, field, value);
+    lookupIdentityRef.current = { source: autofillBy, equipo: nextEquipment };
+    setForm((prev) => ({ ...prev, equipo: withEquipmentIdentifier(prev.equipo, field, value) }));
+  };
+
   const onNumeroSerieChange = (e) => {
     forgetOtroEquipoIfCodeChanged("serie", e.target.value);
     setMgLookup((s) => (s.notFound || s.loading ? { ...s, notFound: false, loading: false } : s));
@@ -1558,7 +1678,7 @@ export default function NuevoIngreso() {
     setAppliedBejermanSale(null);
     setEquipoAlquiladoOrigen(false);
     setEsEquipoPropioMg(false);
-    onChange("equipo.numero_serie")(e);
+    updateEquipmentIdentifier("numero_serie", e.target.value);
   };
 
   const onNumeroInternoChange = (e) => {
@@ -1571,7 +1691,7 @@ export default function NuevoIngreso() {
     setAppliedBejermanSale(null);
     setEquipoAlquiladoOrigen(false);
     setEsEquipoPropioMg(false);
-    onChange("equipo.numero_interno")({ target: { value } });
+    updateEquipmentIdentifier("numero_interno", value);
   };
 
   const onLookupFieldBlur = (source) => (e) => {
@@ -1579,16 +1699,19 @@ export default function NuevoIngreso() {
     if (source === "interno") {
       // Al salir del campo queda como lo va a guardar NEXORA: "MG7359" -> "MG 7359".
       const normalized = normalizeMgInput(code);
-      if (normalized !== code) onChange("equipo.numero_interno")({ target: { value: normalized } });
+      if (normalized !== code) updateEquipmentIdentifier("numero_interno", normalized);
       code = normalized;
     }
     triggerLookupRequest(source, code);
   };
 
   const onLookupFieldKeyDown = (source) => (e) => {
-    if (e.key !== "Enter") return;
+    const continueToMotivo = source === autofillBy && e.currentTarget.value.trim()
+      && (source !== "interno" || isInternalLookupReady(e.currentTarget.value));
+    if (e.key !== "Enter" && !(e.key === "Tab" && !e.shiftKey && continueToMotivo)) return;
     e.preventDefault();
     triggerLookupRequest(source, e.currentTarget.value);
+    if (continueToMotivo) focusIngresoField("ingreso-motivo");
   };
 
   // Cambiar el tipo sobre datos autocompletados sólo puede significar una cosa: el equipo que
@@ -1597,8 +1720,9 @@ export default function NuevoIngreso() {
   // solo en cuanto se elegía la marca, así que el CPAP se recargaba una y otra vez.
   const onTipoSelChange = (value) => {
     const next = value || "";
-    if (next === tipoSel) return;
-    if (nsAutofillSnapshotRef.current && next) {
+    if (normalizeEquipmentType(next) === normalizeEquipmentType(tipoSel)) return;
+    prefillTipoTargetRef.current = null;
+    if ((nsAutofillSnapshotRef.current || form.equipo.device_id) && next) {
       declararOtroEquipoMismoNs({ tipo: next, equipoPrevio: equipoDescripcionActual() });
       return;
     }
@@ -1612,32 +1736,36 @@ export default function NuevoIngreso() {
   // así que acá se usa el mismo y el selector queda sólo como respaldo para los modelos del
   // catálogo que todavía no tienen tipo cargado.
   const tipoEquipoActual = () => {
-    const modelo = (modelos || []).find((m) => String(m.id) === String(form.equipo.modelo_id));
-    return String(modelo?.tipo_equipo || tipoSel || "").trim();
+    return equipmentTypeForIngreso(form.equipo, modelos, tipoSel);
   };
 
   // El aviso vale mientras en pantalla siga estando el equipo que lo disparó. Si el operador
   // corrige la serie o el tipo, ya está hablando de otro equipo y el bloqueo se cae solo.
-  const ingresoDeHoyBloqueo = (() => {
-    if (!ingresoDeHoy?.key) return null;
+  const ingresoDuplicadoBloqueo = (() => {
+    if (!ingresoDuplicado?.key) return null;
     const actual = equipmentKeyOf({
       numero_serie: form.equipo.numero_serie,
       numero_interno: form.equipo.numero_interno,
       tipo_equipo: tipoEquipoActual(),
     });
     if (!actual) return null;
-    if (actual === ingresoDeHoy.key) return ingresoDeHoy;
+    if (actual === ingresoDuplicado.key) return ingresoDuplicado;
     // Los equipos viejos pueden no tener el tipo cargado. Ahí alcanza con que sea el mismo
     // número: si no, el aviso se caería justo al elegir el modelo, que es el que le pone tipo.
     const [idActual] = actual.split("|");
-    const [idBloqueo, tipoBloqueo] = ingresoDeHoy.key.split("|");
-    return !tipoBloqueo && idActual === idBloqueo ? ingresoDeHoy : null;
+    const [idBloqueo, tipoBloqueo] = ingresoDuplicado.key.split("|");
+    return !tipoBloqueo && idActual === idBloqueo ? ingresoDuplicado : null;
   })();
-  const ingresoDeHoyMensaje = ingresoDeHoyBloqueo
-    ? `Este equipo ya se ingresó hoy en la OS ${ingresoDeHoyBloqueo.os}` +
-      `${ingresoDeHoyBloqueo.identificador ? ` (${ingresoDeHoyBloqueo.identificador})` : ""}. ` +
-      "No se puede ingresar dos veces el mismo día: abrí esa orden, o dala de baja si quedó " +
-      "mal cargada, antes de emitir un remito nuevo."
+  // Por qué es la misma entrada y no un reingreso. Los dos motivos los decide el backend
+  // (`ingreso_duplicados.bloqueo_por_os_abierta`).
+  const ingresoDuplicadoPorque =
+    ingresoDuplicadoBloqueo?.motivo === "en_taller"
+      ? "esa orden tuvo movimiento en los últimos días, así que el equipo sigue en el taller"
+      : "ingresó el mismo día que este ingreso, y un equipo no puede volver a entrar sin haber salido";
+  const ingresoDuplicadoMensaje = ingresoDuplicadoBloqueo
+    ? `Este equipo${ingresoDuplicadoBloqueo.identificador ? ` (${ingresoDuplicadoBloqueo.identificador})` : ""} ` +
+      `ya está en la OS ${ingresoDuplicadoBloqueo.os}, que sigue abierta: ${ingresoDuplicadoPorque}. ` +
+      "Abrí esa orden en vez de cargarlo de nuevo, o dala de baja si quedó mal cargada."
     : "";
 
   // Cómo se lee el equipo que está cargado en la pantalla. Sirve para el renglón de la lista
@@ -1651,44 +1779,39 @@ export default function NuevoIngreso() {
     setMarcaTxt(val);
     const pool = tipoSel ? (marcasPorTipo.length ? marcasPorTipo : marcas) : marcas;
     const match = (pool || []).find((m) => (m.nombre || "").toLowerCase() === String(val || "").trim().toLowerCase());
+    if (Number(match?.id || 0) !== Number(marcaId || 0)) {
+      nsAutoDesiredBrandRef.current = null;
+      nsAutoDesiredModelRef.current = null;
+      prefillModelAppliedRef.current = true;
+    }
     setMarcaId(match ? match.id : null);
   }
 
   // Cambio de tipo => filtra marcas
   useEffect(() => {
-    if (prefillSkipTipoResetRef.current) {
-      prefillSkipTipoResetRef.current = false;
-      if (!tipoSel) {
-        setMarcasPorTipo([]);
-        return;
-      }
-      (async () => {
-        try {
-          const rows = await getMarcasPorTipo(tipoSel);
-          setMarcasPorTipo(rows || []);
-        } catch {
-          setMarcasPorTipo([]);
-        }
-      })();
-      return;
+    let active = true;
+    const resetMode = equipmentTypeResetMode(tipoSel, prefillTipoTargetRef.current);
+    if (resetMode === "wait") return () => { active = false; };
+    if (resetMode === "reset") {
+      setMarcaTxt("");
+      setMarcaId(null);
+      setModelos([]);
+      setVarianteTxt("");
+      setVarianteSugeridas([]);
     }
-    setMarcaTxt("");
-    setMarcaId(null);
-    setModelos([]);
-    setVarianteTxt("");
-    setVarianteSugeridas([]);
     if (!tipoSel) {
       setMarcasPorTipo([]);
-      return;
+      return () => { active = false; };
     }
     (async () => {
       try {
         const rows = await getMarcasPorTipo(tipoSel);
-        setMarcasPorTipo(rows || []);
+        if (active) setMarcasPorTipo(rows || []);
       } catch {
-        setMarcasPorTipo([]);
+        if (active) setMarcasPorTipo([]);
       }
     })();
+    return () => { active = false; };
   }, [tipoSel]);
 
   // Handlers cliente
@@ -1757,7 +1880,7 @@ export default function NuevoIngreso() {
     });
 
     if ((!auto || highConfidence) && equipment.tipo_equipo) {
-      prefillSkipTipoResetRef.current = true;
+      prefillTipoTargetRef.current = equipment.tipo_equipo;
       setTipoSel(equipment.tipo_equipo);
     }
     if ((!auto || highConfidence) && suggestedMarcaId) {
@@ -1770,7 +1893,7 @@ export default function NuevoIngreso() {
       nsAutoDesiredModelRef.current = modelInCurrentList?.id ? null : suggestedModeloId;
     }
     const customerApplied = applyBejermanCustomerPayload(s);
-    expandAllSections();
+    collapseDataSections();
     const resolutionStatus = s?.customer?.resolution?.status || "";
     if (auto) {
       setNsAutofillInfo(
@@ -1842,10 +1965,14 @@ export default function NuevoIngreso() {
   };
 
   const validateCurrentEquipmentForSubmit = () => {
-    if (ingresoDeHoyBloqueo) return ingresoDeHoyMensaje;
+    if (mgLookup.loading) return "Espere a que termine la consulta del equipo antes de continuar.";
+    if (ingresoDuplicadoBloqueo) return ingresoDuplicadoMensaje;
     if (!form.equipo.marca_id) return "Seleccione una marca válida de la lista.";
     if (!form.equipo.modelo_id) return "Seleccione un modelo.";
     if (!form.motivo) return "Seleccione un motivo.";
+    if ((nuevoAcc.descripcion || "").trim() || (nuevoAcc.referencia || "").trim()) {
+      return "Agregue el accesorio a la lista o borre sus datos antes de continuar.";
+    }
     if (equipoAlquiladoOrigen && !RENTAL_RETURN_MOTIVOS.has(String(form.motivo || "").trim())) {
       return "Para equipos alquilados, seleccione Baja alquiler, Reparación alquiler u Otros.";
     }
@@ -1883,18 +2010,7 @@ export default function NuevoIngreso() {
   const buildIngresoPayload = (c, propietarioPayload, { includeShared = true } = {}) => {
     const fechaIngresoNorm = normalizeFechaIngreso(form.fecha_ingreso);
     const payload = {
-      equipo: {
-        marca_id: Number(form.equipo.marca_id),
-        modelo_id: Number(form.equipo.modelo_id),
-        numero_serie: (form.equipo.numero_serie || "").trim(),
-        garantia: !!form.equipo.garantia,
-        numero_interno: (form.equipo.numero_interno || "").trim(),
-        tipo_equipo: tipoEquipoActual(),
-        // El operador declaró que este equipo comparte el número con otro que ya está en la
-        // base (el humidificador que entra con la serie del CPAP): que el backend cree uno
-        // nuevo en vez de adoptar el que ya existe con ese número.
-        ...(otroEquipoMismoNs ? { otro_equipo_mismo_ns: true } : {}),
-      },
+      equipo: equipmentPayloadForIngreso(form.equipo, modelos, tipoSel, !!otroEquipoMismoNs),
       equipo_variante: (varianteTxt || "").trim() || null,
       motivo: form.motivo,
       informe_preliminar: form.informe_preliminar,
@@ -1920,7 +2036,7 @@ export default function NuevoIngreso() {
     };
   };
 
-  const buildRisPreflightPayload = (items = batchItems) => {
+  const buildRisPreflightPayload = (items = batchItems, confirmados = reingresosConfirmados) => {
     const shared = validateSharedForSubmit();
     if (!shared.ok) throw new Error(shared.error);
     const sourceItems = Array.isArray(items) ? items : [];
@@ -1936,15 +2052,19 @@ export default function NuevoIngreso() {
       ris_mode: risMode,
       manual_remito_number: risMode === "register" ? manualRemitoNumber.trim() : "",
       ...(fechaIngresoNorm ? { fecha_ingreso: fechaIngresoNorm } : {}),
-      items: sourceItems.map((item) => item.payload),
+      items: sourceItems.map((item) => withReingresoConfirmado(item.payload, confirmados)),
     };
   };
 
-  const runRisPreflight = async ({ silent = false, items = batchItems } = {}) => {
+  const runRisPreflight = async ({
+    silent = false,
+    items = batchItems,
+    confirmados = reingresosConfirmados,
+  } = {}) => {
     setRisPreflightLoading(true);
     setRisPreflightError("");
     try {
-      const payload = buildRisPreflightPayload(items);
+      const payload = buildRisPreflightPayload(items, confirmados);
       const result = await postRisPreflight(payload);
       setRisPreflight(result);
       if (result?.can_emit) {
@@ -2009,6 +2129,29 @@ export default function NuevoIngreso() {
     }
   };
 
+  // El operador confirmó que el equipo de la OS vieja abierta salió y volvió. Se anota por
+  // equipo y se vuelve a validar con la confirmación puesta: sin ella el backend no crea la OS.
+  const handleConfirmReingreso = async (fix) => {
+    const key = equipmentKeyOf({
+      numero_serie: fix?.numero_serie,
+      numero_interno: fix?.numero_interno,
+      tipo_equipo: fix?.tipo_equipo,
+    });
+    const osId = Number(fix?.conflicting_ingreso_id);
+    if (!key || !osId) return;
+    const next = { ...reingresosConfirmados, [key]: osId };
+    setReingresosConfirmados(next);
+    setNotice(`Reingreso confirmado: el equipo salió y volvió (OS ${fix?.conflicting_os || osId}).`);
+    if (!batchItems.length) {
+      // El equipo todavía no está en la lista (se agrega solo al emitir): la confirmación queda
+      // anotada y se valida junto con él.
+      setRisPreflight(null);
+      setErr("");
+      return;
+    }
+    await runRisPreflight({ silent: true, confirmados: next });
+  };
+
   const handleEditPreflightItem = (itemIndex) => {
     const item = batchItems[itemIndex];
     if (!item) return;
@@ -2029,6 +2172,7 @@ export default function NuevoIngreso() {
   };
 
   const clearCurrentEquipmentFields = () => {
+    prefillTipoTargetRef.current = null;
     mgLookupSeqRef.current += 1;
     lookupRequestSeqRef.current += 1;
     setMarcaTxt("");
@@ -2048,13 +2192,14 @@ export default function NuevoIngreso() {
       garantia_reparacion: false,
     }));
     setAccItems([]);
+    setAccessoryError("");
     setNuevoAcc({ descripcion: "", referencia: "" });
     setTipoSel("");
     setTecnicoId(null);
     setVarianteTxt("");
     setMgLookup({ loading: false, notFound: false, checkedNs: "" });
     setMgInactiveInfo(null);
-    setIngresoDeHoy(null);
+    setIngresoDuplicado(null);
     setBejermanSuggestion(null);
     setAppliedBejermanSale(null);
     setNsAutofillInfo("");
@@ -2079,6 +2224,8 @@ export default function NuevoIngreso() {
       form.motivo,
       form.informe_preliminar,
       form.comentarios,
+      nuevoAcc.descripcion,
+      nuevoAcc.referencia,
     ];
     return (
       textValues.some((value) => String(value || "").trim()) ||
@@ -2101,9 +2248,17 @@ export default function NuevoIngreso() {
     const equipmentError = validateCurrentEquipmentForSubmit();
     if (equipmentError) {
       setErr(equipmentError);
-      // Abrir el bloque donde está el dato que falta: si está plegado, el error
-      // solo se ve arriba y no queda claro qué campo hay que completar.
-      expandSection(!form.equipo.marca_id || !form.equipo.modelo_id ? "equipo" : "ingreso");
+      if (!mgLookup.loading && !ingresoDuplicadoBloqueo) {
+        if (!form.equipo.marca_id || !form.equipo.modelo_id) {
+          expandSection("equipo");
+          focusIngresoField(!form.equipo.marca_id ? "ingreso-marca" : "ingreso-modelo");
+        } else if (!form.motivo) {
+          focusIngresoField("ingreso-motivo");
+        } else if ((nuevoAcc.descripcion || "").trim() || (nuevoAcc.referencia || "").trim()) {
+          setAccessoryError(equipmentError);
+          focusIngresoField("ingreso-accesorio");
+        }
+      }
       return { ok: false, error: equipmentError, items: batchItems, preflight: null };
     }
     const shared = validateSharedForSubmit();
@@ -2196,7 +2351,11 @@ export default function NuevoIngreso() {
   const addCurrentEquipmentToBatch = async () => {
     if (loading || risPreflightLoading) return;
     scrollPageTop();
-    await stageCurrentEquipment();
+    const result = await stageCurrentEquipment();
+    if (result.ok) {
+      collapseDataSections();
+      focusIngresoField(autofillBy === "interno" ? "ingreso-interno" : "ingreso-serie");
+    }
   };
 
   const removeBatchItem = (itemId) => {
@@ -2212,6 +2371,10 @@ export default function NuevoIngreso() {
   const editBatchItem = (itemId) => {
     const item = batchItems.find((entry) => entry.id === itemId);
     if (!item) return;
+    mgLookupSeqRef.current += 1;
+    setLookupRequest({ nonce: 0, source: autofillBy, code: "" });
+    nsAutofillSnapshotRef.current = null;
+    forgetLookupMemory();
     const editor = item.editor || {};
     const editorEquipo = editor.form?.equipo || {};
     const editorMarcaId = toIntOrNull(editor.marcaId ?? editorEquipo.marca_id);
@@ -2221,7 +2384,7 @@ export default function NuevoIngreso() {
     // marca", que limpian marca y modelo recien restaurados. Se reusa el mismo
     // mecanismo del prefill: saltear el reset por tipo y dejar anotado el modelo
     // deseado para reaplicarlo cuando termine de cargar la lista de modelos.
-    if (editorTipoSel !== tipoSel) prefillSkipTipoResetRef.current = true;
+    prefillTipoTargetRef.current = editorTipoSel;
     nsAutoDesiredBrandRef.current = editorMarcaId;
     nsAutoDesiredModelRef.current = editorModeloId;
     setForm((prev) => ({
@@ -2236,6 +2399,8 @@ export default function NuevoIngreso() {
     setTipoSel(editorTipoSel);
     setVarianteTxt(editor.varianteTxt || "");
     setAccItems((editor.accItems || []).map((it) => ({ ...it })));
+    setNuevoAcc({ descripcion: "", referencia: "" });
+    setAccessoryError("");
     setTecnicoId(editor.tecnicoId || null);
     setBejermanSuggestion(editor.bejermanSuggestion || null);
     setAppliedBejermanSale(editor.appliedBejermanSale || null);
@@ -2256,8 +2421,8 @@ export default function NuevoIngreso() {
     setEditingBatchItemId(itemId);
     setRisPreflight(null);
     setRisPreflightError("");
-    expandSection("equipo");
-    expandSection("ingreso");
+    collapseDataSections();
+    focusIngresoField("ingreso-motivo");
     setNotice("Editando equipo de la lista. Guarde los cambios para actualizarlo.");
   };
 
@@ -2485,7 +2650,7 @@ export default function NuevoIngreso() {
           ris_mode: risMode,
           manual_remito_number: isRegisterMode ? manualRemitoNumber.trim() : "",
           ...(fechaIngresoNorm ? { fecha_ingreso: fechaIngresoNorm } : {}),
-          items: effectiveBatchItems.map((item) => item.payload),
+          items: effectiveBatchItems.map((item) => withReingresoConfirmado(item.payload, reingresosConfirmados)),
         };
         const risProgressStartedAt = Date.now();
         avisarEtapa(isRegisterMode ? "Creando ingresos y registrando remito..." : "Creando ingresos...", {
@@ -2572,13 +2737,7 @@ export default function NuevoIngreso() {
       const fechaIngresoNorm = normalizeFechaIngreso(form.fecha_ingreso);
       const payload = {
         cliente: { id: c.id },
-        equipo: {
-          marca_id: Number(form.equipo.marca_id),
-          modelo_id: Number(form.equipo.modelo_id),
-          numero_serie: (form.equipo.numero_serie || "").trim(),
-          garantia: !!form.equipo.garantia,
-          numero_interno: (form.equipo.numero_interno || "").trim(),
-        },
+        equipo: equipmentPayloadForIngreso(form.equipo, modelos, tipoSel, !!otroEquipoMismoNs),
         equipo_variante: (varianteTxt || "").trim() || null,
         motivo: form.motivo,
         informe_preliminar: form.informe_preliminar,
@@ -2670,6 +2829,11 @@ export default function NuevoIngreso() {
       setNotice(risNotice);
       if (r?.ingreso_id && canAutoOpenCreatedIngreso) navigate(`/ingresos/${r.ingreso_id}`);
     } catch (e2) {
+      if (["DEVICE_DATA_MISMATCH", "DEVICE_IDENTITY_AMBIGUOUS"].includes(e2?.data?.conflict_type)) {
+        setDeviceIdentityConflict({ ...e2.data, ...e2.data.payload, conflict_type: e2.data.conflict_type });
+        setErr(e2.data.detail || "Los datos del ingreso no coinciden con la ficha del equipo. Revise la ficha antes de continuar.");
+        return;
+      }
       if (e2?.data?.conflict_type === "MG_INACTIVO_VENTA") {
         setMgInactiveInfo({
           numero_interno: e2?.data?.payload?.numero_interno || (form.equipo.numero_interno || "").trim(),
@@ -2762,13 +2926,22 @@ export default function NuevoIngreso() {
     (form.equipo.numero_serie || "").trim() ||
     (form.equipo.numero_interno || "").trim() ||
     currentEquipmentDraft ||
-    editingBatchItem ||
-    batchItems.length > 0
+    editingBatchItem
   );
   const clienteIncompleto = ingresoIniciado && !canSubmitCliente;
   const equipoIncompleto =
     ingresoIniciado && (!form.equipo.marca_id || !form.equipo.modelo_id);
-  const ingresoIncompleto = ingresoIniciado && !form.motivo;
+  const equipmentPendingMessage = mgLookup.loading
+    ? "Consultando los datos del equipo…"
+    : !currentEquipmentDraft && batchItems.length > 0
+      ? "Identifique el próximo equipo o emita el remito con los equipos de la lista."
+      : !form.motivo
+      ? "Seleccione el motivo para continuar. Los accesorios son opcionales."
+      : !canSubmitCliente
+        ? "Complete los datos del cliente en el panel de abajo."
+        : !form.equipo.marca_id || !form.equipo.modelo_id
+          ? "Complete la marca y el modelo en el panel Equipo."
+          : "Revise los accesorios y agregue el equipo a la lista.";
   const submitDisabled =
     loading ||
     risPreflightLoading ||
@@ -2776,13 +2949,13 @@ export default function NuevoIngreso() {
     !!editingBatchItem ||
     // El equipo que está en pantalla se agrega solo al emitir, así que un bloqueo activo
     // frena todo el remito hasta que se corrija o se borre el número.
-    !!ingresoDeHoyBloqueo ||
+    !!ingresoDuplicadoBloqueo ||
     !manualRemitoReady ||
     !canSubmitRemito;
   const submitButtonText = loading
     ? submitStage || "Guardando..."
-    : ingresoDeHoyBloqueo
-      ? `Equipo ya ingresado hoy (OS ${ingresoDeHoyBloqueo.os})`
+    : ingresoDuplicadoBloqueo
+      ? `Equipo ya ingresado (OS ${ingresoDuplicadoBloqueo.os})`
     : editingBatchItem
       ? "Guarde los cambios del equipo"
     : currentEquipmentDraft
@@ -2990,6 +3163,16 @@ export default function NuevoIngreso() {
       {err && (
         <div className="bg-red-100 border border-red-300 text-red-700 p-2 rounded">{err}</div>
       )}
+      {err && deviceIdentityConflict && (
+        <DeviceIdentityConflict
+          fix={deviceIdentityConflict}
+          onReload={() => {
+            setDeviceIdentityConflict(null);
+            setErr("");
+            triggerLookupRequest(autofillBy, form.equipo[autofillBy === "interno" ? "numero_interno" : "numero_serie"], { force: true });
+          }}
+        />
+      )}
       {manualRisPrint?.blob && (
         <div className="rounded border border-amber-300 bg-amber-50 p-2 text-amber-900">
           <div className="text-sm">
@@ -3035,23 +3218,27 @@ export default function NuevoIngreso() {
       )}
 
       <form onSubmit={submit} className="grid gap-4 2xl:grid-cols-[minmax(0,920px)_420px] 2xl:items-start">
-        <div className="min-w-0 space-y-6">
-        {ingresoDeHoyBloqueo && (
+        <div className="min-w-0 space-y-4">
+        {ingresoDuplicadoBloqueo && (
           <div className="rounded border border-red-300 bg-red-50 p-3 text-sm text-red-900">
-            <div className="font-semibold">Este equipo ya se ingresó hoy</div>
+            <div className="font-semibold">Este equipo ya está ingresado</div>
             <div className="mt-1">
-              {ingresoDeHoyBloqueo.identificador ? <b>{ingresoDeHoyBloqueo.identificador}</b> : "El equipo"}
-              {ingresoDeHoyBloqueo.equipo ? ` (${ingresoDeHoyBloqueo.equipo})` : ""} está en la{" "}
-              <b>OS {ingresoDeHoyBloqueo.os}</b>, abierta desde hoy. No se puede ingresar dos veces el
-              mismo día: si el remito anterior no salió bien, reimprimilo desde esa orden; si quedó mal
-              cargada, dala de baja antes de emitir uno nuevo.
+              {ingresoDuplicadoBloqueo.identificador ? <b>{ingresoDuplicadoBloqueo.identificador}</b> : "El equipo"}
+              {ingresoDuplicadoBloqueo.equipo ? ` (${ingresoDuplicadoBloqueo.equipo})` : ""} está en la{" "}
+              <b>OS {ingresoDuplicadoBloqueo.os}</b>, abierta desde el{" "}
+              {formatFechaIngreso(ingresoDuplicadoBloqueo.fechaIngreso)}
+              {ingresoDuplicadoBloqueo.estado ? ` (${ingresoDuplicadoBloqueo.estado})` : ""}:{" "}
+              {ingresoDuplicadoPorque}. No se puede cargar de nuevo: si el remito anterior no salió
+              bien, reimprimilo desde esa orden; si quedó mal cargada, dala de baja antes de emitir
+              uno nuevo. Si el equipo salió y la entrega no quedó registrada, primero registrá esa
+              salida.
             </div>
             {canViewCreatedIngreso && (
               <Link
-                to={`/ingresos/${ingresoDeHoyBloqueo.ingresoId}`}
+                to={`/ingresos/${ingresoDuplicadoBloqueo.ingresoId}`}
                 className="mt-2 inline-block font-semibold underline underline-offset-2 hover:text-red-950"
               >
-                Abrir la OS {ingresoDeHoyBloqueo.os}
+                Abrir la OS {ingresoDuplicadoBloqueo.os}
               </Link>
             )}
           </div>
@@ -3162,7 +3349,7 @@ export default function NuevoIngreso() {
         {/* Equipo - datos de identificación y garantías */}
         <fieldset className="border rounded p-3">
           <div className="mb-3 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
-            <h3 className="font-semibold">Equipo - Identificación</h3>
+            <h3 className="font-semibold">1. Identificá el equipo</h3>
             <div className="flex items-center gap-2">
               <label className="text-xs text-gray-700">Autocompletado por:</label>
               <Select
@@ -3171,6 +3358,11 @@ export default function NuevoIngreso() {
                 onChange={(e) => {
                   const mode = e.target.value === "interno" ? "interno" : "serie";
                   setAutofillBy(mode);
+                  focusIngresoField(mode === "interno" ? "ingreso-interno" : "ingreso-serie");
+                  mgLookupSeqRef.current += 1;
+                  setLookupRequest({ nonce: 0, source: mode, code: "" });
+                  lookupIdentityRef.current = { source: mode, equipo: form.equipo };
+                  forgetLookupMemory();
                   setMgInactiveInfo(null);
                   setMgLookup({ loading: false, notFound: false, checkedNs: "" });
                 }}
@@ -3182,9 +3374,10 @@ export default function NuevoIngreso() {
           </div>
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
             <div className={`md:col-span-7 ${autofillBy === "serie" ? "md:order-1" : "md:order-2"}`}>
-              <label className={FIELD_LABEL_CLASS}>Número de serie</label>
+              <label htmlFor="ingreso-serie" className={FIELD_LABEL_CLASS}>Número de serie</label>
               <div className="flex gap-2">
                 <Input
+                  id="ingreso-serie"
                   value={form.equipo.numero_serie}
                   onChange={onNumeroSerieChange}
                   onBlur={onLookupFieldBlur("serie")}
@@ -3204,7 +3397,7 @@ export default function NuevoIngreso() {
 
             <div className={`md:col-span-5 ${autofillBy === "serie" ? "md:order-2" : "md:order-1"}`}>
               <div className="flex items-center justify-between gap-2">
-                <label className={FIELD_LABEL_CLASS}>Número interno</label>
+                <label htmlFor="ingreso-interno" className={FIELD_LABEL_CLASS}>Número interno</label>
                 {mgLookup.notFound && (
                   <span className="text-xs text-amber-600">
                     Equipo no encontrado por {autofillBy === "serie" ? "N/S" : "número interno"}
@@ -3212,6 +3405,7 @@ export default function NuevoIngreso() {
                 )}
               </div>
               <Input
+                id="ingreso-interno"
                 value={form.equipo.numero_interno}
                 onChange={onNumeroInternoChange}
                 onBlur={onLookupFieldBlur("interno")}
@@ -3232,8 +3426,8 @@ export default function NuevoIngreso() {
             </div>
             <div className="md:col-span-12 md:order-3 text-[11px] text-gray-500 mt-1">
               {autofillBy === "serie"
-                ? "Para autocompletar por N/S, presione Enter o Tab."
-                : "Para autocompletar por número interno, presione Enter o Tab."}
+                ? "Presione Enter o Tab para autocompletar por N/S y continuar con el motivo."
+                : "Presione Enter o Tab para autocompletar por número interno y continuar con el motivo."}
             </div>
 
             <div className="flex items-center gap-2 md:col-span-4 md:order-4">
@@ -3257,9 +3451,111 @@ export default function NuevoIngreso() {
           </div>
         </fieldset>
 
+        {/* Datos que se completan en cada ingreso: siempre visibles. */}
+        <section aria-labelledby="ingreso-carga-title" className="rounded-lg border border-blue-200 bg-blue-50/50 p-4">
+          <div className="mb-3">
+            <h3 id="ingreso-carga-title" className="font-semibold text-gray-900">2. Completá el ingreso</h3>
+            <p className="mt-1 text-xs text-gray-600" role="status">{equipmentPendingMessage}</p>
+          </div>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            <div className="lg:col-span-4">
+              <label htmlFor="ingreso-motivo" className={FIELD_LABEL_CLASS}>Motivo del ingreso <span className="ml-1 text-blue-700">Obligatorio</span></label>
+              <Select id="ingreso-motivo" value={form.motivo} onChange={onChange("motivo")} aria-required="true" className={!form.motivo ? "border-blue-400 ring-1 ring-blue-100" : ""}>
+                <option value="">Seleccione un motivo</option>
+                {motivosIngreso.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+              </Select>
+              {equipoAlquiladoOrigen && <p className="mt-1 text-xs text-gray-600">Devolución de alquiler: Baja alquiler, Reparación alquiler u Otros.</p>}
+            </div>
+            <div className="min-w-0 lg:col-span-8">
+              <div className="mb-1 flex flex-wrap items-center justify-between gap-1">
+                <label htmlFor="ingreso-accesorio" className={FIELD_LABEL_CLASS}>Accesorios <span className="font-normal">(opcional)</span></label>
+                <span className="text-xs text-gray-500">{accItems.length ? accItems.length + (accItems.length === 1 ? " agregado" : " agregados") : "Sin accesorios agregados"}</span>
+              </div>
+              <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.7fr)_auto]">
+                <div className="min-w-0">
+                  <Input id="ingreso-accesorio" list="accesorios_catalogo" value={nuevoAcc.descripcion}
+                    onChange={(e) => updateAccessory("descripcion", e.target.value)}
+                    onKeyDown={onAccessoryKeyDown} placeholder="Escriba y elija un accesorio"
+                    aria-invalid={!!accessoryError} aria-describedby={accessoryError ? "ingreso-accesorio-error" : "ingreso-accesorio-ayuda"} />
+                  <datalist id="accesorios_catalogo">{(Array.isArray(accesCatalogo) ? accesCatalogo : []).map((item) => <option key={item.id} value={item.nombre} />)}</datalist>
+                </div>
+                <Input aria-label="Número de referencia del accesorio (opcional)" value={nuevoAcc.referencia}
+                  onChange={(e) => updateAccessory("referencia", e.target.value)}
+                  onKeyDown={onAccessoryKeyDown} placeholder="Referencia (opcional)" />
+                <button type="button" onClick={addAccessory} className="rounded border border-blue-300 bg-white px-3 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-100">Agregar accesorio</button>
+              </div>
+              {accessoryError
+                ? <p id="ingreso-accesorio-error" role="alert" className="mt-1 text-xs text-red-700">{accessoryError}</p>
+                : <p id="ingreso-accesorio-ayuda" className="mt-1 text-xs text-gray-500">Elegí de la lista y presioná Enter o «Agregar accesorio». Si no trae, dejalo vacío.</p>}
+              {accItems.length > 0 && (
+                <ul aria-label="Accesorios agregados" className="mt-2 flex flex-wrap gap-2">
+                  {accItems.map((item, index) => (
+                    <li key={index} className="inline-flex max-w-full items-center gap-2 rounded border border-blue-200 bg-white py-1 pl-2 pr-1 text-xs text-gray-800">
+                      <span className="break-words">{item.accesorio_nombre}{item.referencia ? " (ref.: " + item.referencia + ")" : ""}</span>
+                      <button type="button" aria-label={"Quitar " + item.accesorio_nombre + (item.referencia ? " (ref.: " + item.referencia + ")" : "")}
+                        className="shrink-0 rounded px-2 py-1 text-sm text-gray-500 hover:bg-red-50 hover:text-red-700"
+                        onClick={() => setAccItems((items) => items.filter((_, itemIndex) => itemIndex !== index))}>×</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+          <div className="mt-4">
+            <div className="flex flex-col gap-3 border-t border-blue-100 pt-3 md:flex-row md:items-center md:justify-between">
+              <div className="max-w-lg text-xs text-gray-600">
+                {editingBatchItem
+                  ? "Editando un equipo ya cargado. Los demás equipos se mantienen en la lista."
+                  : currentEquipmentDraft
+                  ? "Hay datos de un equipo sin agregar. Si emite ahora, se agregará automáticamente a la lista."
+                  : batchItems.length > 0
+                  ? `${batchItems.length} ${batchItems.length === 1 ? "equipo cargado" : "equipos cargados"} para ${isRegisterMode ? "registrar en un solo remito" : `emitir en un solo ${documentLabel}`}.`
+                  : `Puede cargar varios equipos antes de ${isRegisterMode ? "registrar el remito" : `emitir el ${documentLabel}`}.`}
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                {editingBatchItem && (
+                  <button
+                    type="button"
+                    disabled={loading || risPreflightLoading}
+                    className={`px-4 py-2 rounded border text-sm font-semibold ${
+                      loading || risPreflightLoading
+                        ? "border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed"
+                        : "border-gray-300 text-gray-700 hover:bg-gray-50"
+                    }`}
+                    onClick={cancelBatchItemEdit}
+                  >
+                    Cancelar edición
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={loading || risPreflightLoading || !currentEquipmentDraft || !canSubmitCliente || !!ingresoDuplicadoBloqueo}
+                  className={`px-4 py-2 rounded border text-sm font-semibold ${
+                    loading || risPreflightLoading || !currentEquipmentDraft || !canSubmitCliente || ingresoDuplicadoBloqueo
+                      ? "border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed"
+                      : "border-blue-600 bg-blue-600 text-white hover:bg-blue-700"
+                  }`}
+                  onClick={addCurrentEquipmentToBatch}
+                >
+                  {ingresoDuplicadoBloqueo
+                    ? "Ya ingresado"
+                    : risPreflightLoading
+                    ? `Validando ${documentLabel}...`
+                    : editingBatchItem
+                      ? "Guardar cambios"
+                      : "Agregar equipo"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Cliente */}
         <CollapsibleSection
           title="Cliente"
+          summary={isParticularIngreso
+            ? [clienteRsInput || "Particular", propietario.nombre, propietario.doc].filter(Boolean).join(" · ")
+            : [clienteRsInput || "Seleccione un cliente", clienteCodInput].filter(Boolean).join(" · ")}
           open={expandedSections.cliente}
           onToggle={() => toggleSection("cliente")}
           incomplete={clienteIncompleto}
@@ -3400,6 +3696,7 @@ export default function NuevoIngreso() {
         {/* Equipo */}
         <CollapsibleSection
           title="Equipo"
+          summary={equipoDescripcionActual() || "Tipo, marca y modelo del equipo"}
           open={expandedSections.equipo}
           onToggle={() => toggleSection("equipo")}
           incomplete={equipoIncompleto}
@@ -3410,7 +3707,7 @@ export default function NuevoIngreso() {
               <label className={FIELD_LABEL_CLASS}>Tipo de equipo</label>
               <Select value={tipoSel} onChange={(e) => onTipoSelChange(e.target.value)}>
                 <option value="">-- Seleccionar --</option>
-                {(Array.isArray(tiposEquipo) ? tiposEquipo : []).map((t, i) => (
+                {equipmentTypeOptions(tiposEquipo, tipoSel).map((t, i) => (
                   <option key={i} value={t}>
                     {t}
                   </option>
@@ -3420,8 +3717,8 @@ export default function NuevoIngreso() {
 
             {/* Marca (filtrada por tipo) */}
             <div className="md:col-span-3">
-              <label className={FIELD_LABEL_CLASS}>Marca</label>
-              <Input list="marcas-list" value={marcaTxt} placeholder="Marca" onChange={(e) => onMarcaInput(e.target.value)} />
+              <label htmlFor="ingreso-marca" className={FIELD_LABEL_CLASS}>Marca</label>
+              <Input id="ingreso-marca" list="marcas-list" value={marcaTxt} placeholder="Marca" onChange={(e) => onMarcaInput(e.target.value)} />
               <datalist id="marcas-list">
                 {(tipoSel && marcasPorTipo.length ? marcasPorTipo : marcas).map((m) => (
                   <option key={m.id} value={m.nombre} />
@@ -3434,8 +3731,8 @@ export default function NuevoIngreso() {
 
             {/* Modelo */}
             <div className="md:col-span-3">
-              <label className={FIELD_LABEL_CLASS}>Modelo</label>
-              <Select value={form.equipo.modelo_id} onChange={onChange("equipo.modelo_id")} disabled={!marcaId || !modelos.length}>
+              <label htmlFor="ingreso-modelo" className={FIELD_LABEL_CLASS}>Modelo</label>
+              <Select id="ingreso-modelo" value={form.equipo.modelo_id} onChange={onChange("equipo.modelo_id")} disabled={!marcaId || !modelos.length}>
                 <option value="">{!marcaId ? "Elija una marca primero" : "Seleccione modelo"}</option>
                 {modelos.map((m) => (
                   <option key={m.id} value={m.id}>
@@ -3448,12 +3745,13 @@ export default function NuevoIngreso() {
             {/* Variante (opcional) */}
             <div className="md:col-span-12 md:order-5">
               <label className={FIELD_LABEL_CLASS}>Variante (opcional)</label>
-              <Input list="variantes_sugeridas" value={varianteTxt} onChange={(e) => setVarianteTxt(e.target.value)} placeholder="Ej: 25, 25T, V30BT, etc." />
-              <datalist id="variantes_sugeridas">
-                {(varianteSugeridas || []).map((v, i) => (
-                  <option key={i} value={v} />
-                ))}
-              </datalist>
+              <VarianteInput
+                inputClassName={FIELD_BASE_CLASS}
+                value={varianteTxt}
+                onChange={setVarianteTxt}
+                options={varianteSugeridas}
+                placeholder="Ej: 25, 25T, V30BT, etc."
+              />
             </div>
 
             {/* Técnico asignado */}
@@ -3473,28 +3771,16 @@ export default function NuevoIngreso() {
 
         {/* Ingreso */}
         <CollapsibleSection
-          title="Ingreso"
+          title="Más datos del ingreso"
+          summary={[form.fecha_ingreso ? "Fecha: " + form.fecha_ingreso : "Fecha de hoy", form.informe_preliminar && "Con informe preliminar", form.comentarios && "Con comentarios"].filter(Boolean).join(" · ")}
           open={expandedSections.ingreso}
           onToggle={() => toggleSection("ingreso")}
-          incomplete={ingresoIncompleto}
         >
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
             <div className="md:col-span-3">
               <label className={FIELD_LABEL_CLASS}>Fecha de ingreso</label>
               <Input type="date" value={form.fecha_ingreso} onChange={onChange("fecha_ingreso")} />
               <div className="text-xs text-gray-500 mt-1">Si se deja vacío, se usa la fecha de hoy.</div>
-            </div>
-            <div className="md:col-span-3">
-              <label className={FIELD_LABEL_CLASS}>Motivo</label>
-              <Select value={form.motivo} onChange={onChange("motivo")}>
-                <option value="">Seleccione motivo</option>
-                {motivosIngreso.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))}
-              </Select>
-              {!form.motivo && <div className="text-xs text-gray-600 mt-1">Seleccione un motivo</div>}
             </div>
             <div className="md:col-span-3 text-sm text-gray-600 self-end">
               Ubicación inicial: <b>Taller</b> (se puede modificar desde la hoja de servicio)
@@ -3508,96 +3794,8 @@ export default function NuevoIngreso() {
               <TextArea rows={3} value={form.comentarios} onChange={onChange("comentarios")} placeholder="Notas internas u observaciones del ingreso" />
             </div>
 
-            {/* Accesorios */}
-            <div className="md:col-span-12">
-              <label className="block text-xs font-semibold tracking-wide text-gray-600 mb-1">Accesorios</label>
-              <div className="grid grid-cols-1 md:grid-cols-12 items-end gap-3 mb-2">
-                <div className="md:col-span-6">
-                  <label className={FIELD_LABEL_CLASS}>Descripción</label>
-                  <Input list="accesorios_catalogo" value={nuevoAcc.descripcion} onChange={(e) => setNuevoAcc((s) => ({ ...s, descripcion: e.target.value }))} placeholder="Escriba y elija de la lista" />
-                  <datalist id="accesorios_catalogo">
-                    {(Array.isArray(accesCatalogo) ? accesCatalogo : []).map((a) => (
-                      <option key={a.id} value={a.nombre} />
-                    ))}
-                  </datalist>
-                </div>
-                <div className="md:col-span-4">
-                  <label className={FIELD_LABEL_CLASS}>Número de referencia</label>
-                  <Input value={nuevoAcc.referencia} onChange={(e) => setNuevoAcc((s) => ({ ...s, referencia: e.target.value }))} placeholder="Opcional" />
-                </div>
-                <div className="md:col-span-2">
-                  <button type="button" className="bg-blue-600 text-white px-3 py-2 rounded w-full" onClick={() => {
-                  const d = (nuevoAcc.descripcion || "").trim().toLowerCase();
-                  if (!d) return;
-                  const acc = (accesCatalogo || []).find((a) => (a.nombre || "").trim().toLowerCase() === d);
-                  if (!acc) {
-                    setErr("Elija una descripción válida de la lista");
-                    return;
-                  }
-                  setAccItems((list) => [
-                    ...list,
-                    { accesorio_id: acc.id, referencia: (nuevoAcc.referencia || "").trim(), accesorio_nombre: acc.nombre },
-                  ]);
-                  setNuevoAcc({ descripcion: "", referencia: "" });
-                  }}>Agregar</button>
-                </div>
-              </div>
-              {accItems.length > 0 && (
-                <ul className="list-disc pl-5 text-sm text-gray-700">
-                  {accItems.map((it, i) => (
-                    <li key={i}>{it.accesorio_nombre}{it.referencia ? ` (ref: ${it.referencia})` : ""}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
           </div>
         </CollapsibleSection>
-
-        <div className="flex flex-col gap-3 border-t pt-4 md:flex-row md:items-center md:justify-between">
-          <div className="text-sm text-gray-600">
-            {editingBatchItem
-              ? "Editando un equipo ya cargado. Los demás equipos se mantienen en la lista."
-              : currentEquipmentDraft
-              ? "Hay datos de un equipo sin agregar. Si emite ahora, se agregará automáticamente a la lista."
-              : batchItems.length > 0
-              ? `${batchItems.length} ${batchItems.length === 1 ? "equipo cargado" : "equipos cargados"} para ${isRegisterMode ? "registrar en un solo remito" : `emitir en un solo ${documentLabel}`}.`
-              : `Puede cargar varios equipos antes de ${isRegisterMode ? "registrar el remito" : `emitir el ${documentLabel}`}.`}
-          </div>
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            {editingBatchItem && (
-              <button
-                type="button"
-                disabled={loading || risPreflightLoading}
-                className={`px-4 py-2 rounded border text-sm font-semibold ${
-                  loading || risPreflightLoading
-                    ? "border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed"
-                    : "border-gray-300 text-gray-700 hover:bg-gray-50"
-                }`}
-                onClick={cancelBatchItemEdit}
-              >
-                Cancelar edición
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={loading || risPreflightLoading || !canSubmitCliente || !!ingresoDeHoyBloqueo}
-              className={`px-4 py-2 rounded border text-sm font-semibold ${
-                loading || risPreflightLoading || !canSubmitCliente || ingresoDeHoyBloqueo
-                  ? "border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed"
-                  : "border-blue-600 text-blue-700 hover:bg-blue-50"
-              }`}
-              onClick={addCurrentEquipmentToBatch}
-            >
-              {ingresoDeHoyBloqueo
-                ? "Ya ingresado hoy"
-                : risPreflightLoading
-                ? `Validando ${documentLabel}...`
-                : editingBatchItem
-                  ? "Guardar cambios"
-                  : "Agregar equipo"}
-            </button>
-          </div>
-        </div>
         </div>
 
         <aside className="space-y-3 rounded border border-gray-200 bg-white p-3 shadow-sm 2xl:sticky 2xl:top-4">
@@ -3720,6 +3918,7 @@ export default function NuevoIngreso() {
             onApplyArticle={handleApplyRisArticle}
             onEditItem={handleEditPreflightItem}
             onConflictResolved={() => runRisPreflight({ silent: true })}
+            onConfirmReingreso={handleConfirmReingreso}
             disabled={loading || batchItems.length === 0}
             documentLabel={documentLabel}
             actionLabel={documentActionLabel}

@@ -1,4 +1,4 @@
-"""Avisos patrimoniales por correo (baja, alta, alta MG y venta MG).
+"""Avisos patrimoniales por correo (baja, alta, alta MG, venta MG y alta de equipos propios).
 
 Todos los avisos se encolan en la cola durable de correos, de manera que la
 operación queda registrada aunque el SMTP esté caído y el estado real de cada
@@ -16,6 +16,7 @@ from django.core.mail import send_mail
 from django.db import connection
 from django.utils import timezone
 
+from . import alta_propios_aviso
 from .notification_email_outbox import (
     queue_notification_email,
     summarize_email_deliveries,
@@ -489,6 +490,99 @@ def notify_patrimonial_email(
         evento_norm,
         ingreso_id,
         device_id,
+        result.get("status"),
+        recipients,
+        delivery_ids,
+    )
+    return result
+
+
+XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def notify_alta_propios_email(request, *, alta: dict[str, Any]) -> dict[str, Any]:
+    """Aviso patrimonial del alta de equipos propios (uno o un lote) con el resultado real del envío.
+
+    No cuelga de una OS: el detalle llega armado desde el alta (ver `alta_propios_aviso`). Usa la
+    misma clave que las altas (`alta_patrimonial`), así respeta el toggle "Mail" de quien ya las
+    recibe. Desde dos equipos lleva la planilla adjunta para copiar las columnas de N/S y MG.
+    """
+    evento = "alta_propios"
+    notification_key = NOTIFICATION_KEY_BY_EVENT["alta"]
+    base = {"event": evento, "notificationKey": notification_key}
+    recipients = filter_email_recipients_by_preference(notification_key, patrimonial_recipients())
+    if not recipients:
+        logger.warning("patrimonial_email_sin_destinatarios", extra={"evento": evento, "lote_id": alta.get("lote_id")})
+        return {
+            **base,
+            "status": "sin_destinatarios",
+            "detail": (
+                "El aviso de alta de equipos propios no se envió: no hay destinatarios configurados "
+                "en BAJA_NOTIFY_RECIPIENTS."
+            ),
+            "recipients": [],
+            "deliveryIds": [],
+        }
+
+    alta = {
+        **alta,
+        "fecha": alta.get("fecha") or _fecha_txt(),
+        "registrado_por": alta.get("registrado_por") or _actor_line(request),
+        "url_equipos": alta.get("url_equipos") or _frontend_url(request, "/equipos"),
+    }
+    pie = _clean(getattr(settings, "EMAIL_LEGAL_FOOTER", ""))
+    try:
+        subject = alta_propios_aviso.asunto(alta)
+        body = alta_propios_aviso.cuerpo_texto(alta, pie=pie)
+        html_body = alta_propios_aviso.cuerpo_html(alta, pie=pie)
+        planilla = None
+        if alta_propios_aviso.lleva_planilla(alta):
+            planilla = {
+                "filename": alta_propios_aviso.nombre_planilla(alta),
+                "content_type": XLSX_CONTENT_TYPE,
+                "content": alta_propios_aviso.planilla_xlsx(alta),
+            }
+    except Exception as exc:
+        logger.exception("patrimonial_email_build_failed", extra={"evento": evento, "lote_id": alta.get("lote_id")})
+        return {
+            **base,
+            "status": "error",
+            "detail": f"No se pudo preparar el aviso de alta de equipos propios: {type(exc).__name__}: {exc}",
+            "recipients": recipients,
+            "deliveryIds": [],
+        }
+
+    equipos = alta.get("equipos") or []
+    alcance = f"lote:{alta['lote_id']}" if alta.get("lote_id") else "equipos:" + ",".join(
+        str(equipo.get("device_id")) for equipo in equipos
+    )
+    try:
+        queued = queue_notification_email(
+            notification_key=notification_key,
+            dedupe_key=f"alta_propios:{alcance}",
+            recipients=recipients,
+            subject=subject,
+            body=body,
+            html_body=html_body,
+            inline_attachment=planilla,
+        )
+    except Exception as exc:
+        logger.exception("patrimonial_email_queue_failed", extra={"evento": evento, "lote_id": alta.get("lote_id")})
+        # Sin la cola, el último recurso es el texto: trae las columnas separadas por tabulación.
+        direct = _send_direct(subject, body, recipients)
+        direct.update(
+            {**base, "recipients": recipients, "deliveryIds": [], "queueError": f"{type(exc).__name__}: {exc}"}
+        )
+        return direct
+
+    delivery_ids = [int(value) for value in queued.get("delivery_ids") or []]
+    result = summarize_email_deliveries(delivery_ids)
+    result.update({**base, "recipients": recipients, "deliveryIds": delivery_ids})
+    logger.info(
+        "patrimonial_email evento=%s lote_id=%s equipos=%s status=%s recipients=%s delivery_ids=%s",
+        evento,
+        alta.get("lote_id"),
+        len(equipos),
         result.get("status"),
         recipients,
         delivery_ids,
