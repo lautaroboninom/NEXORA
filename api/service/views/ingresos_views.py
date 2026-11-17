@@ -61,6 +61,7 @@ from ..device_identity import (
     resolve_ingreso_device,
 )
 from ..release_gate import sql_presupuesto_bloquea_salida
+from ..entrega_rss_gate import verificar_rss_de_entrega
 from ..rejected_budget import (
     ensure_rejected_budget_charge_schema,
     get_rejected_quote_summary,
@@ -2708,6 +2709,22 @@ class EntregarIngresoView(APIView):
         estado_to = deteccion["estado_to"]
         set_alquilado = deteccion["set_alquilado"]
         clear_alquilado = deteccion["clear_alquilado"]
+        # Devolverle su equipo al cliente saca la unidad de STC sólo si hay un RSS. Con el
+        # número de la OS o un remito de papel la OS se cerraba igual y la partida quedaba
+        # en STC (59 OS al 15/10/2026). Ver entrega_rss_gate.
+        if (
+            not es_cambio_de_equipo
+            and estado_to == "entregado"
+            and not ingreso_targets_rental_stock(ingreso_id)
+            and not ingreso_is_demo_return(ingreso_id)
+        ):
+            verificacion = verificar_rss_de_entrega(ingreso_id, remito)
+            if not verificacion["ok"]:
+                return Response(
+                    {"detail": verificacion["detail"], "code": verificacion["code"]},
+                    status=verificacion["status"],
+                )
+            remito = verificacion.get("remitoNumber") or remito
         comentarios_update = None
         if retira_persona:
             try:
