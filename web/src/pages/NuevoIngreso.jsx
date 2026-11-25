@@ -3166,6 +3166,7 @@ export default function NuevoIngreso() {
       {err && deviceIdentityConflict && (
         <DeviceIdentityConflict
           fix={deviceIdentityConflict}
+          reloadLabel="Cargar los datos de la ficha"
           onReload={() => {
             setDeviceIdentityConflict(null);
             setErr("");

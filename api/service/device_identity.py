@@ -88,6 +88,28 @@ def _conflict(code, detail, rows=(), *, selected=None, fields=None):
     raise DeviceIdentityConflict(payload)
 
 
+def _identity_type_key(row, equipment, type_key):
+    """Tipo con el que se compara la ficha ya elegida.
+
+    Quien llama toma el tipo del modelo del catálogo. Si el ingreso conserva el modelo de la
+    ficha y el tipo que llega es justamente el de ese modelo, nadie lo eligió: manda el tipo
+    guardado en la ficha, que es el que muestra la pantalla. En el catálogo, el «CPAP G1» de
+    BMC figura como calentador humidificador, y desde que se compara el tipo sus CPAP no se
+    podían volver a ingresar (25/11/2026). Declarar otro equipo con la misma serie mantiene la
+    comparación estricta.
+    """
+    stored_type = equipment_type_key(row.get("tipo_equipo_efectivo"))
+    if not stored_type or equipment.get("otro_equipo_mismo_ns"):
+        return type_key
+    stored_model = _positive_id(row.get("model_id"))
+    received_model = _positive_id(equipment.get("modelo_id") or equipment.get("model_id"))
+    if not stored_model or stored_model != received_model:
+        return type_key
+    if type_key != equipment_type_key(row.get("modelo_tipo_equipo")):
+        return type_key
+    return stored_type
+
+
 def _validate_selected(row, equipment, *, serial_key, internal_key, type_key, rows):
     fields = {}
     stored_serial = equipment_serial_key(row.get("numero_serie"))
@@ -103,16 +125,17 @@ def _validate_selected(row, equipment, *, serial_key, internal_key, type_key, ro
     for field, current_key, received_key, current, received in checks:
         if current_key and received_key and current_key != received_key:
             fields[field] = {"current": current, "received": received}
-    # Un modelo heredado también fija la marca, aunque devices.marca_id esté vacío.
+    # Con devices.marca_id vacío, la marca de la ficha es la de su modelo. Si la ficha tiene marca
+    # propia, ya se comparó arriba: que su modelo sea de otra marca en el catálogo es un error de
+    # datos que recepción no puede corregir, y frenaba fichas autocompletadas sin tocar.
     model_brand = _positive_id(row.get("modelo_marca_id"))
     input_brand = _positive_id(equipment.get("marca_id"))
-    if model_brand and input_brand and model_brand != input_brand:
+    if not _positive_id(row.get("marca_id")) and model_brand and input_brand and model_brand != input_brand:
         fields["marca_id"] = {"current": model_brand, "received": input_brand}
     if fields:
         _conflict(
             "DEVICE_DATA_MISMATCH",
-            "Los datos elegidos no coinciden con la ficha existente del equipo. "
-            "Revisá la selección o corregí esa ficha desde Editar equipo antes de ingresarlo.",
+            "Los datos cargados para este equipo no coinciden con su ficha.",
             rows, selected=row, fields=fields,
         )
     return row
@@ -162,6 +185,7 @@ def resolve_ingreso_device(equipment, *, query, tipo_equipo="", allow_control=Fa
         SELECT d.*,
                COALESCE(NULLIF(TRIM(d.tipo_equipo),''), NULLIF(TRIM(m.tipo_equipo),''), '') AS tipo_equipo_efectivo,
                COALESCE(m.nombre,'') AS modelo,
+               COALESCE(m.tipo_equipo,'') AS modelo_tipo_equipo,
                m.marca_id AS modelo_marca_id,
                COALESCE(b.nombre,'') AS marca
           FROM devices d
@@ -190,6 +214,11 @@ def resolve_ingreso_device(equipment, *, query, tipo_equipo="", allow_control=Fa
         selected = internal_rows[0]
     elif serial_rows:
         matches = [row for row in serial_rows if not type_key or equipment_type_key(row.get("tipo_equipo_efectivo")) == type_key]
+        if not matches:
+            # Misma serie y mismo modelo: es el mismo equipo aunque el catálogo le dé otro tipo a
+            # ese modelo (ver _identity_type_key). El 25/11/2026, al sacarle el MG a un CPAP BMC
+            # «CPAP G1», esta búsqueda no lo encontró y creó otra ficha cargada como humidificador.
+            matches = [row for row in serial_rows if _identity_type_key(row, equipment, type_key) != type_key]
         unknown = [row for row in serial_rows if not equipment_type_key(row.get("tipo_equipo_efectivo"))]
         if equipment.get("otro_equipo_mismo_ns") and not matches and (unknown or not type_key):
             _conflict("DEVICE_IDENTITY_AMBIGUOUS", "La serie tiene una ficha sin tipo definido. Seleccioná la ficha existente antes de crear otra.", unknown or serial_rows)
@@ -211,6 +240,7 @@ def resolve_ingreso_device(equipment, *, query, tipo_equipo="", allow_control=Fa
 
     if not selected:
         return None
+    type_key = _identity_type_key(selected, equipment, type_key)
     _validate_selected(selected, equipment, serial_key=serial_key, internal_key=internal_key, type_key=type_key, rows=rows)
     # Completar una serie o MG vacío tampoco puede ocupar la identidad de otra ficha.
     other_matches = [

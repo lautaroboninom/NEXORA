@@ -92,6 +92,17 @@ class DeviceIdentityTests(TestCase):
     def test_no_reescribe_una_marca_conocida(self):
         self.conflict([device()], "DEVICE_DATA_MISMATCH", marca_id=6)
 
+    def test_sin_marca_propia_manda_la_marca_del_modelo(self):
+        payload = self.conflict(
+            [device(marca_id=None)], "DEVICE_DATA_MISMATCH", marca_id=6,
+        )
+        self.assertEqual(payload["fields"]["marca_id"], {"current": 5, "received": 6})
+
+    def test_ficha_con_marca_propia_y_modelo_de_otra_marca_se_puede_ingresar(self):
+        # MG 2782: ficha «Philips» con el modelo «Serie M» de Philips Respironics.
+        row = self.resolve([device(modelo_marca_id=9)], device_id=17095)
+        self.assertEqual(row["id"], 17095)
+
     def test_tipo_heredado_del_modelo_impide_adoptar_el_principal_como_accesorio(self):
         main = device(tipo_equipo=None, tipo_equipo_efectivo="CPAP")
         self.assertIsNone(self.resolve([main], tipo_equipo="Calentador humidificador"))
@@ -162,6 +173,85 @@ class DeviceIdentityTests(TestCase):
     def test_mg_ajeno_no_se_presta_al_accesorio_con_misma_serie(self):
         self.conflict(
             [device()], "DEVICE_DATA_MISMATCH", tipo_equipo="Calentador humidificador",
+            numero_interno="3358", otro_equipo_mismo_ns=True,
+        )
+
+    def test_ficha_cpap_con_modelo_tipado_como_humidificador_se_puede_ingresar(self):
+        # BMC «CPAP G1»: el catálogo dice calentador humidificador y la ficha, CPAP.
+        cpap = device(
+            tipo_equipo="CPAP", tipo_equipo_efectivo="CPAP",
+            modelo_tipo_equipo="Calentador humidificador",
+        )
+        for changes in ({"device_id": 17095}, {"numero_interno": "MG 3358"}):
+            with self.subTest(**changes):
+                row = self.resolve([cpap], tipo_equipo="Calentador humidificador", **changes)
+                self.assertEqual(row["id"], 17095)
+                self.assertIn("modelo_tipo_equipo", self.query.call_args.args[0])
+
+    def test_cambiar_el_modelo_de_la_ficha_sigue_avisando_modelo_y_tipo(self):
+        cpap = device(
+            tipo_equipo="CPAP", tipo_equipo_efectivo="CPAP",
+            modelo_tipo_equipo="Calentador humidificador",
+        )
+        payload = self.conflict(
+            [cpap], "DEVICE_DATA_MISMATCH",
+            device_id=17095, modelo_id=99, tipo_equipo="Calentador humidificador",
+        )
+        self.assertEqual(set(payload["fields"]), {"modelo_id", "tipo_equipo"})
+
+    def test_un_tipo_distinto_al_del_modelo_se_sigue_comparando(self):
+        cpap = device(tipo_equipo="CPAP", tipo_equipo_efectivo="CPAP", modelo_tipo_equipo="CPAP")
+        payload = self.conflict(
+            [cpap], "DEVICE_DATA_MISMATCH", device_id=17095, tipo_equipo="Calentador humidificador",
+        )
+        self.assertIn("tipo_equipo", payload["fields"])
+
+    def test_sin_mg_la_serie_y_el_modelo_encuentran_la_misma_ficha(self):
+        # El 25/11/2026 sacarle el MG al CPAP creó una ficha nueva cargada como humidificador.
+        cpap = device(
+            tipo_equipo="CPAP", tipo_equipo_efectivo="CPAP",
+            modelo_tipo_equipo="Calentador humidificador",
+        )
+        row = self.resolve([cpap], tipo_equipo="Calentador humidificador")
+        self.assertEqual(row["id"], 17095)
+
+    def test_otro_equipo_con_la_serie_del_cpap_sigue_siendo_una_ficha_nueva(self):
+        cpap = device(
+            tipo_equipo="CPAP", tipo_equipo_efectivo="CPAP",
+            modelo_tipo_equipo="Calentador humidificador",
+        )
+        self.assertIsNone(self.resolve(
+            [cpap], tipo_equipo="Calentador humidificador", otro_equipo_mismo_ns=True,
+        ))
+
+    def test_el_humidificador_del_mismo_modelo_se_sigue_eligiendo_por_su_tipo(self):
+        cpap = device(
+            tipo_equipo="CPAP", tipo_equipo_efectivo="CPAP",
+            modelo_tipo_equipo="Calentador humidificador",
+        )
+        humidifier = device(
+            id=29368, numero_interno="", tipo_equipo="Calentador humidificador",
+            tipo_equipo_efectivo="Calentador humidificador",
+            modelo_tipo_equipo="Calentador humidificador",
+        )
+        row = self.resolve([cpap, humidifier], tipo_equipo="Calentador humidificador")
+        self.assertEqual(row["id"], 29368)
+
+    def test_serie_compartida_con_otro_modelo_no_adopta_la_ficha(self):
+        cpap = device(
+            tipo_equipo="CPAP", tipo_equipo_efectivo="CPAP", modelo_tipo_equipo="CPAP",
+        )
+        self.assertIsNone(self.resolve(
+            [cpap], modelo_id=1087, tipo_equipo="Calentador humidificador",
+        ))
+
+    def test_otro_equipo_no_toma_el_mg_ajeno_aunque_coincida_el_modelo(self):
+        cpap = device(
+            tipo_equipo="CPAP", tipo_equipo_efectivo="CPAP",
+            modelo_tipo_equipo="Calentador humidificador",
+        )
+        self.conflict(
+            [cpap], "DEVICE_DATA_MISMATCH", tipo_equipo="Calentador humidificador",
             numero_interno="3358", otro_equipo_mismo_ns=True,
         )
 

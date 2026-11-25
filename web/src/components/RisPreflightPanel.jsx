@@ -5,18 +5,17 @@ import {
   postIngresoConflictoEvidencia,
   postIngresoConflictoResolver,
 } from "@/lib/api";
+import {
+  conflictDevices,
+  deviceConflictGuidance,
+  deviceDescription,
+  deviceMismatchLines,
+  issueScopeLabel,
+} from "@/lib/device-identity-conflict";
 
 const severityClass = (severity) => {
   if (severity === "warning") return "border-amber-200 bg-amber-50 text-amber-900";
   return "border-red-200 bg-red-50 text-red-900";
-};
-
-const issueScopeLabel = (issue) => {
-  const parts = [];
-  if (Number.isInteger(issue?.item_index)) parts.push(`Equipo #${issue.item_index + 1}`);
-  if (issue?.scope) parts.push(issue.scope);
-  if (issue?.field) parts.push(issue.field);
-  return parts.join(" · ");
 };
 
 const candidateLabel = (candidate) =>
@@ -176,17 +175,22 @@ function ArticleSearch({ issue, onApplyArticle }) {
   );
 }
 
-export function DeviceIdentityConflict({ fix = {}, candidates = [], onReload }) {
-  const rows = candidates.length ? candidates : (fix.candidates || fix.device_candidates || []);
-  const devices = rows.length ? rows : fix.device_id ? [{ id: fix.device_id }] : [];
+export function DeviceIdentityConflict({ fix = {}, candidates = [], onReload, reloadLabel = "Volver a validar" }) {
+  const devices = conflictDevices(fix, candidates);
+  const differences = deviceMismatchLines(fix);
   return (
     <div className="mt-3 rounded border border-red-200 bg-white p-3 text-sm text-gray-800">
-      <p>Revise la ficha del equipo para corregir los datos o unificar duplicados. Después vuelva a consultar el equipo en este ingreso.</p>
+      {differences.length > 0 && (
+        <ul className="mb-2 list-disc space-y-1 pl-5">
+          {differences.map((line) => <li key={line}>{line}</li>)}
+        </ul>
+      )}
+      <p>{deviceConflictGuidance(fix)}</p>
       <div className="mt-2 flex flex-wrap gap-2">
         {devices.map((candidate, index) => {
           const deviceId = candidate.device_id || candidate.id;
           if (!deviceId) return null;
-          const description = [candidate.tipo_equipo, candidate.marca, candidate.modelo].filter(Boolean).join(" · ");
+          const description = deviceDescription(candidate);
           return (
             <a
               key={`${deviceId}-${index}`}
@@ -195,7 +199,7 @@ export function DeviceIdentityConflict({ fix = {}, candidates = [], onReload }) 
               target="_blank"
               rel="noopener noreferrer"
             >
-              Revisar equipo #{deviceId}{description ? `: ${description}` : ""}
+              Abrir la ficha{description ? `: ${description}` : ""}
             </a>
           );
         })}
@@ -206,10 +210,10 @@ export function DeviceIdentityConflict({ fix = {}, candidates = [], onReload }) 
             target="_blank"
             rel="noopener noreferrer"
           >
-            Revisar equipos
+            Buscar en Equipos
           </a>
         )}
-        {onReload && <button type="button" className="rounded border border-gray-300 px-3 py-1.5 text-xs font-semibold hover:bg-gray-50" onClick={onReload}>Volver a consultar</button>}
+        {onReload && <button type="button" className="rounded border border-gray-300 px-3 py-1.5 text-xs font-semibold hover:bg-gray-50" onClick={onReload}>{reloadLabel}</button>}
       </div>
     </div>
   );
@@ -389,14 +393,14 @@ function IssueRow({ issue, onApplyCustomer, onApplyArticle, onEditItem, onConfli
   const isDeviceIdentity = issue?.fix?.type === "device_identity_conflict";
   const isCustomer = !isConflict && (issue?.fix?.type === "customer" || issue?.scope === "cliente");
   const isArticle = !isConflict && (issue?.fix?.type === "article_mapping" || issue?.scope === "articulo");
+  const scopeLabel = issueScopeLabel(issue);
   return (
     <div className={`rounded border p-3 ${severityClass(issue?.severity)}`}>
       <div className="flex flex-col gap-2 md:flex-row md:items-start md:justify-between">
         <div>
-          <div className="text-sm font-semibold">{issue?.message || "Problema de validación RIS"}</div>
-          <div className="mt-1 text-xs opacity-80">
-            {issueScopeLabel(issue) || issue?.code || "RIS"}
-          </div>
+          {/* El código queda como ayuda al pasar el mouse, para soporte; en pantalla, sólo el texto. */}
+          <div className="text-sm font-semibold" title={issue?.code || undefined}>{issue?.message || "Problema de validación RIS"}</div>
+          {scopeLabel && <div className="mt-1 text-xs opacity-80">{scopeLabel}</div>}
         </div>
         {Number.isInteger(issue?.item_index) && onEditItem && (
           <button

@@ -2,6 +2,23 @@
 // El mensaje viaja con la versión instalada y se muestra después de iniciar sesión.
 export const RELEASE_NOTES = [
   {
+    id: "2026.11.25.7",
+    date: "2026-11-25",
+    title: "Equipos con ficha que no se podían ingresar",
+    intro: "Algunos equipos que ya tenían ficha no se podían ingresar: la validación del remito decía que los datos no coincidían aunque se hubieran autocompletado. Eso ya no pasa, y cuando algo realmente no coincide, el aviso dice qué es.",
+    sections: [
+      {
+        title: "En Nuevo ingreso",
+        items: [
+          "Un equipo autocompletado desde su ficha se valida sin trabas, aunque su modelo figure en el catálogo con otro tipo de equipo o con otra marca. Pasaba, por ejemplo, con CPAP cuyo modelo está cargado como humidificador.",
+          "Un equipo que ya tiene ficha se reconoce por su número de serie y su modelo aunque se cargue sin número interno, en lugar de crear una ficha repetida.",
+          "Cuando un dato no coincide con la ficha, el aviso muestra cuál es y qué dice la ficha. Por ejemplo: «Modelo: la ficha dice CPAP G1 y en este ingreso se eligió otro modelo».",
+          "El aviso explica cómo seguir, tiene un botón para abrir la ficha del equipo y ya no muestra nombres técnicos.",
+        ],
+      },
+    ],
+  },
+  {
     id: "2026.11.25.6",
     date: "2026-11-25",
     title: "Elegí qué trabajos se cobran en el presupuesto",
