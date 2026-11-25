@@ -1,8 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
+import { normalizeRole } from "../lib/authz";
 import { can, PERMISSION_CODES } from "../lib/permissions";
 import { getTechnicalRates, saveTechnicalRates, getTechnicalWorks, createTechnicalWork, patchTechnicalWork, getTechnicalCatalogRequests, resolveTechnicalCatalogRequest, getTechnicalParts } from "../lib/api";
+import { filtrarRepuestos } from "../lib/repuestos-filtro";
+import RepuestoCreateModal from "./RepuestoCreateModal";
+import ComboInput from "./ComboInput";
+import VarianteInput from "./VarianteInput";
+
+// El código provisional de un repuesto es el subrubro (4 dígitos) más un número (3 dígitos).
+const SUBRUBRO_CODE = /^(\d{4})\d{3}$/;
+const USED_PART = /\busad[oa]s?\b/i;
+// Filas que se dibujan a la vez en la lista de repuestos; el filtro trabaja sobre todas.
+const PART_ROWS_SHOWN = 200;
+const byName = (a, b) => String(a.nombre || "").localeCompare(String(b.nombre || ""), "es", { sensitivity: "base", numeric: true })
+  || String(a.codigo || "").localeCompare(String(b.codigo || ""));
 
 // Alcances de una tarifa, de menor a mayor prioridad: tipo de equipo, marca (en todos sus
 // tipos o en uno), modelo y variante del modelo. Al presupuestar gana la más específica.
@@ -23,6 +36,10 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
   const { user } = useAuth();
   const location = useLocation();
   const allowed = can(user, PERMISSION_CODES.ACTION_PRESUPUESTO_MANAGE);
+  // Las mismas condiciones con las que el servidor deja dar de alta un repuesto.
+  const canCreatePart = can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE) && can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_CREATE)
+    && ["jefe", "jefe_veedor", "jefe_suplente"].includes(normalizeRole(user?.rol));
+  const canEditPartCost = canCreatePart && can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_VIEW_COSTS);
   const [open, setOpen] = useState(false);
   const [data, setData] = useState(null);
   const [works, setWorks] = useState([]);
@@ -36,6 +53,9 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
   const [resolution, setResolution] = useState(null);
   const [search, setSearch] = useState("");
   const [options, setOptions] = useState([]);
+  // Catálogo completo de repuestos activos, cargado una vez por solicitud y filtrado en pantalla.
+  const [parts, setParts] = useState({ loading: false, error: "", rows: [] });
+  const [creatingPart, setCreatingPart] = useState(false);
   const [target, setTarget] = useState("");
   const [reason, setReason] = useState("");
   const [workName, setWorkName] = useState("");
@@ -84,7 +104,7 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
       const row = rows.find((item) => String(item.id) === linkedRequestId);
       handledRequest.current = linkedRequestId;
       if (row?.estado === "pendiente") {
-        setResolution(row); setTarget(""); setSearch(row.nombre); setWorkName(row.nombre); setReason("");
+        setResolution(row); setTarget(""); setSearch(""); setWorkName(row.nombre); setReason("");
       } else {
         setResolution(null);
         setNotice(row ? `La solicitud «${row.nombre}» ya fue ${row.estado}.` : "La solicitud indicada no está disponible en esta lista.");
@@ -98,25 +118,44 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
     return () => window.cancelAnimationFrame(frame);
   }, [open, Boolean(data), resolution?.id, linkedRequestId]);
   useEffect(() => {
-    if (!resolution) return undefined;
-    if (resolution.tipo === "trabajo") {
-      setOptions(works.filter((row) => row.activo));
-      return undefined;
-    }
+    if (resolution?.tipo === "trabajo") setOptions(works.filter((row) => row.activo));
+  }, [resolution, works]);
+  const partsRequestId = resolution?.tipo === "repuesto" ? resolution.id : null;
+  const partsIngresoId = resolution?.ingreso_id;
+  useEffect(() => {
+    if (!partsRequestId) return undefined;
     let alive = true;
-    const timer = setTimeout(() => {
-      getTechnicalParts(resolution.ingreso_id, search).then((rows) => { if (alive) setOptions(rows); }).catch((e) => { if (alive) setError(e.message); });
-    }, 200);
-    return () => { alive = false; clearTimeout(timer); };
-  }, [resolution, search, works]);
+    setParts({ loading: true, error: "", rows: [] });
+    getTechnicalParts(partsIngresoId, "", { todos: true })
+      .then((rows) => { if (alive) setParts({ loading: false, error: "", rows: [...(rows || [])].sort(byName) }); })
+      .catch((e) => { if (alive) setParts({ loading: false, error: e.message || "No se pudieron cargar los repuestos.", rows: [] }); });
+    return () => { alive = false; };
+  }, [partsRequestId, partsIngresoId]);
+  const filteredParts = useMemo(() => filtrarRepuestos(parts.rows, search), [parts.rows, search]);
+  // Subrubro sugerido para el alta: el de un repuesto parecido al nombre de la solicitud.
+  const suggestedFrom = useMemo(() => (resolution?.tipo === "repuesto"
+    ? filtrarRepuestos(parts.rows, resolution.nombre).rows.find((row) => SUBRUBRO_CODE.test(row.codigo || "")) || null
+    : null), [parts.rows, resolution]);
   async function run(task) { setBusy(true); setError(""); setNotice(""); try { await task(); await load(); } catch (e) { setError(e.message); } finally { setBusy(false); } }
-  async function resolve(data) {
+  async function resolve(data, message) {
     const ingresoId = resolution.ingreso_id;
     await resolveTechnicalCatalogRequest(resolution.id, data);
     setResolution(null);
-    setNotice(data.estado === "rechazada" ? "Solicitud rechazada. El técnico puede consultar el motivo en la ficha." : "Solicitud aprobada y agregada a la orden. El técnico ya puede actualizar su carga.");
+    setNotice(message || (data.estado === "rechazada" ? "Solicitud rechazada. El técnico puede consultar el motivo en la ficha." : "Solicitud aprobada y agregada a la orden. El técnico ya puede actualizar su carga."));
     await onUpdated?.(ingresoId);
   }
+  const partLabel = (part) => `${part.codigo ? `${part.codigo} · ` : ""}${part.nombre}`;
+  async function linkPart(part, message) {
+    setCreatingPart(false);
+    // El repuesto ya existe: si falla la vinculación, queda elegido para reintentar con «Vincular».
+    setParts((current) => current.rows.some((row) => row.id === part.id) ? current : { ...current, rows: [...current.rows, part].sort(byName) });
+    setSearch(part.codigo || part.nombre); setTarget(String(part.id));
+    await run(() => resolve({ estado: "aprobada", catalog_id: part.id }, message));
+  }
+  const selectedPart = resolution?.tipo === "repuesto" && target ? parts.rows.find((row) => String(row.id) === target) : null;
+  const shownParts = filteredParts.rows.slice(0, PART_ROWS_SHOWN);
+  const usedRequest = USED_PART.test(resolution?.nombre || "");
+  const createsPart = resolution?.tipo === "repuesto" && canCreatePart;
   if (!allowed) return null;
   return <details className="border rounded-lg bg-white my-4" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
     <summary className="p-3 cursor-pointer font-medium">Trabajos, tarifas y solicitudes de alta{requestsLoaded && <span className={`ml-3 inline-block rounded px-2 py-1 text-sm ${pendingRequests.length ? "bg-amber-100 text-amber-900" : "bg-slate-100 text-slate-600"}`}>{pendingRequests.length} pendientes</span>}</summary>
@@ -126,9 +165,11 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
       {!data ? <p>Cargando configuración...</p> : <>
         <section id="solicitudes-catalogo" ref={requestsSection} aria-label="Solicitudes de alta de catálogo">
           <div className="flex flex-wrap items-center justify-between gap-3 mb-2"><h3 className="font-semibold">Solicitudes pendientes ({pendingRequests.length})</h3><button type="button" disabled={busy || requestsLoading} className="border rounded px-3 py-2 disabled:opacity-50" onClick={() => { setError(""); refreshRequests().catch((e) => setError(e.message)); }}>{requestsLoading ? "Actualizando solicitudes..." : "Recargar solicitudes"}</button></div>
-          <p className="text-sm mb-2">Podés crear un trabajo desde la solicitud o vincular uno existente. Para un repuesto nuevo, <a className="text-blue-700 underline" href="/catalogo/repuestos" target="_blank" rel="noreferrer">abrí el catálogo de repuestos</a>, crealo y luego vinculalo.</p>
+          {canCreatePart
+            ? <p className="text-sm mb-2">Podés vincular un trabajo o repuesto que ya existe, o crearlo desde la misma solicitud.</p>
+            : <p className="text-sm mb-2">Podés crear un trabajo desde la solicitud o vincular uno existente. Para un repuesto nuevo, <a className="text-blue-700 underline" href="/catalogo/repuestos" target="_blank" rel="noreferrer">abrí el catálogo de repuestos</a>, crealo y luego vinculalo.</p>}
           {!pendingRequests.length && <p className="text-sm text-slate-600">No hay solicitudes de alta pendientes.</p>}
-          <ul className="text-sm space-y-2">{pendingRequests.map((row) => <li key={row.id} className="border rounded p-3 flex flex-wrap justify-between gap-2"><span><Link className="text-blue-700 underline" to={`/ingresos/${row.ingreso_id}?tab=diagnostico`}>OS {String(row.ingreso_id).padStart(5, "0")}</Link> · {row.tipo}: {row.nombre}{row.tipo === "repuesto" && Number(row.cantidad) > 1 && ` · cantidad ${row.cantidad}`}{row.solicitante_nombre && <span className="block text-slate-600">Solicitante: {row.solicitante_nombre}</span>}{row.observaciones && <span className="block text-slate-600">{row.observaciones}</span>}</span><button type="button" disabled={busy} className="text-blue-700 underline" onClick={() => { setResolution(row); setTarget(""); setSearch(row.nombre); setWorkName(row.nombre); setReason(""); setNotice(""); }}>Resolver solicitud</button></li>)}</ul>
+          <ul className="text-sm space-y-2">{pendingRequests.map((row) => <li key={row.id} className="border rounded p-3 flex flex-wrap justify-between gap-2"><span><Link className="text-blue-700 underline" to={`/ingresos/${row.ingreso_id}?tab=diagnostico`}>OS {String(row.ingreso_id).padStart(5, "0")}</Link> · {row.tipo}: {row.nombre}{row.tipo === "repuesto" && Number(row.cantidad) > 1 && ` · cantidad ${row.cantidad}`}{row.solicitante_nombre && <span className="block text-slate-600">Solicitante: {row.solicitante_nombre}</span>}{row.observaciones && <span className="block text-slate-600">{row.observaciones}</span>}</span><button type="button" disabled={busy} className="text-blue-700 underline" onClick={() => { setResolution(row); setTarget(""); setSearch(""); setWorkName(row.nombre); setReason(""); setNotice(""); }}>Resolver solicitud</button></li>)}</ul>
           {resolution && <div ref={resolutionForm} className="mt-3 rounded-lg border border-blue-200 bg-blue-50 p-4 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
@@ -138,7 +179,7 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
               <button type="button" disabled={busy} className="border rounded bg-white px-3 py-2 text-sm" onClick={() => setResolution(null)}>Cancelar</button>
             </div>
             <p className="text-sm">Elegí una de estas opciones:</p>
-            <div className={`grid gap-4 ${resolution.tipo === "trabajo" ? "md:grid-cols-2" : ""}`}>
+            <div className={`grid gap-4 ${resolution.tipo === "trabajo" || createsPart ? "md:grid-cols-2" : ""}`}>
               {resolution.tipo === "trabajo" && <form className="rounded border bg-white p-3 flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); run(() => resolve({ estado: "aprobada", crear_trabajo: true, nombre_trabajo: workName.trim() })); }}>
                 <h4 className="font-medium">1. Crear un trabajo nuevo</h4>
                 <label className="text-sm font-medium">Nombre del trabajo<input required maxLength={250} className="block w-full border rounded p-2 mt-1 font-normal" value={workName} onChange={(e) => setWorkName(e.target.value)} disabled={busy} /></label>
@@ -147,35 +188,82 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
               </form>}
               <form className="rounded border bg-white p-3 flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); run(() => resolve({ estado: "aprobada", catalog_id: Number(target) })); }}>
                 <h4 className="font-medium">{resolution.tipo === "trabajo" ? "2. Usar un trabajo que ya existe" : "1. Vincular un repuesto del catálogo"}</h4>
-                {resolution.tipo === "repuesto" && <label className="text-sm font-medium">Buscar repuesto<input className="block w-full border rounded p-2 mt-1 font-normal" value={search} onChange={(e) => { setSearch(e.target.value); setTarget(""); setOptions([]); }} disabled={busy} /></label>}
-                <label className="text-sm font-medium">{resolution.tipo === "trabajo" ? "Trabajo del catálogo" : "Repuesto"}<select required className="block w-full border rounded p-2 mt-1 font-normal" value={target} onChange={(e) => setTarget(e.target.value)} disabled={busy}><option value="">{resolution.tipo === "trabajo" ? "Seleccionar trabajo existente" : "Seleccionar repuesto"}</option>{options.map((row) => <option key={row.id} value={row.id}>{row.codigo ? `${row.codigo} · ` : ""}{row.nombre}</option>)}</select></label>
-                <p className="text-xs text-slate-600">{resolution.tipo === "trabajo" ? "Usalo si el trabajo ya está cargado, aunque tenga otro nombre." : "Si el repuesto no aparece, crealo en el catálogo de repuestos y buscalo de nuevo."}</p>
+                {resolution.tipo === "trabajo" ? <>
+                  <label className="text-sm font-medium">Trabajo del catálogo<select required className="block w-full border rounded p-2 mt-1 font-normal" value={target} onChange={(e) => setTarget(e.target.value)} disabled={busy}><option value="">Seleccionar trabajo existente</option>{options.map((row) => <option key={row.id} value={row.id}>{row.nombre}</option>)}</select></label>
+                  <p className="text-xs text-slate-600">Usalo si el trabajo ya está cargado, aunque tenga otro nombre.</p>
+                </> : <>
+                  <label className="text-sm font-medium">Buscar repuesto
+                    <input type="search" autoComplete="off" className="block w-full border rounded p-2 mt-1 font-normal" value={search} disabled={busy}
+                      placeholder="Escribí parte del código o del nombre"
+                      onChange={(e) => setSearch(e.target.value)}
+                      onKeyDown={(e) => {
+                        // Enter no aprueba: con un solo resultado, lo elige.
+                        if (e.key !== "Enter") return;
+                        e.preventDefault();
+                        if (filteredParts.rows.length === 1) setTarget(String(filteredParts.rows[0].id));
+                      }} />
+                  </label>
+                  {search.trim().toLowerCase() !== resolution.nombre.trim().toLowerCase() && <button type="button" disabled={busy} className="self-start text-xs text-blue-700 underline" onClick={() => setSearch(resolution.nombre)}>Buscar «{resolution.nombre}»</button>}
+                  {parts.error ? <p role="alert" className="text-xs text-red-700">{parts.error}</p>
+                    : parts.loading ? <p className="text-sm text-slate-600">Cargando repuestos...</p>
+                    : <>
+                      {shownParts.length > 0 && <ul aria-label="Repuestos del catálogo" className="max-h-72 overflow-auto rounded border divide-y">
+                        {shownParts.map((row) => {
+                          const selected = target === String(row.id);
+                          return <li key={row.id}><button type="button" aria-pressed={selected} disabled={busy} onClick={() => setTarget(String(row.id))}
+                            className={`block w-full text-left px-3 py-2 text-sm ${selected ? "bg-blue-100 font-medium" : "hover:bg-slate-50"}`}>
+                            {row.codigo && <span className="font-mono">{row.codigo} · </span>}{row.nombre}
+                            {row.tipo_articulo === "usado" && <span className="ml-2 rounded bg-slate-100 px-1 text-xs text-slate-700">usado</span>}
+                            {row.asociado && <span className="ml-2 rounded bg-green-100 px-1 text-xs text-green-800">de este equipo</span>}
+                          </button></li>;
+                        })}
+                      </ul>}
+                      <p role="status" className={`text-xs ${filteredParts.rows.length && !filteredParts.parecidos ? "text-slate-600" : "text-amber-800"}`}>
+                        {!filteredParts.rows.length ? `Ningún repuesto del catálogo coincide con «${search.trim()}». Probá con menos palabras${createsPart ? " o crealo con la opción 2" : ", o crealo en el catálogo de repuestos y buscalo de nuevo"}.`
+                          : filteredParts.parecidos ? `Ninguno tiene todas esas palabras: estos son los ${filteredParts.rows.length} más parecidos. Revisalos antes de crear uno nuevo.`
+                          : `${filteredParts.rows.length === 1 ? "1 repuesto" : `${filteredParts.rows.length} repuestos`}${!search.trim() ? " en el catálogo" : filteredParts.rows.length === 1 ? " coincide" : " coinciden"}${filteredParts.rows.length > PART_ROWS_SHOWN ? `; se ven los primeros ${PART_ROWS_SHOWN}: escribí para acotar` : ""}.`}
+                      </p>
+                    </>}
+                  <p className="text-sm">{selectedPart ? <>Elegido: <strong>{selectedPart.codigo ? `${selectedPart.codigo} · ` : ""}{selectedPart.nombre}</strong></> : <span className="text-slate-600">Tocá un repuesto de la lista para elegirlo.</span>}</p>
+                </>}
                 <button disabled={busy || !target} className="mt-auto self-start bg-blue-700 text-white rounded px-3 py-2 text-sm disabled:opacity-50">Vincular y agregar a la orden</button>
               </form>
+              {createsPart && <div className="rounded border bg-white p-3 flex flex-col gap-3">
+                <h4 className="font-medium">2. Crear un repuesto nuevo</h4>
+                <p className="text-sm">Se abre el alta con el nombre de la solicitud{resolution.equipo ? <>, el equipo <strong>{resolution.equipo}</strong></> : ""}{usedRequest ? " y como artículo usado" : ""}. Elegí el subrubro, o buscá el artículo en Bejerman para que la ficha nazca vinculada; al crearla, queda agregada a la orden.</p>
+                <button type="button" disabled={busy} className="mt-auto self-start bg-blue-700 text-white rounded px-3 py-2 text-sm disabled:opacity-50" onClick={() => setCreatingPart(true)}>Crear repuesto y agregarlo a la orden</button>
+              </div>}
             </div>
             <form className="rounded border border-red-200 bg-white p-3 space-y-2" onSubmit={(e) => { e.preventDefault(); run(() => resolve({ estado: "rechazada", respuesta: reason.trim() })); }}>
-              <h4 className="font-medium text-red-800">{resolution.tipo === "trabajo" ? "3" : "2"}. Rechazar la solicitud</h4>
+              <h4 className="font-medium text-red-800">{resolution.tipo === "trabajo" || createsPart ? "3" : "2"}. Rechazar la solicitud</h4>
               <div className="flex flex-wrap gap-3 items-end">
                 <label className="grow min-w-0 text-sm font-medium">Motivo del rechazo<input required className="block w-full border rounded p-2 mt-1 font-normal" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="El técnico lo verá en la ficha" disabled={busy} /></label>
                 <button disabled={busy || !reason.trim()} className="border border-red-300 text-red-800 bg-white rounded px-3 py-2 text-sm disabled:opacity-50">Rechazar solicitud</button>
               </div>
             </form>
           </div>}
+          {creatingPart && createsPart && <RepuestoCreateModal canManage canEditCost={canEditPartCost}
+            initialName={resolution.nombre} initialTipoArticulo={usedRequest ? "usado" : "nuevo"}
+            initialEquipos={resolution.equipo ? [resolution.equipo] : []}
+            initialSubrubro={suggestedFrom ? SUBRUBRO_CODE.exec(suggestedFrom.codigo)[1] : ""}
+            subrubroHint={suggestedFrom ? `Sugerido según «${suggestedFrom.nombre}» (${suggestedFrom.codigo}), un repuesto parecido. Cambialo si no corresponde.` : ""}
+            submitLabel="Crear y agregar a la orden"
+            onCreated={(part) => linkPart(part, `Repuesto ${partLabel(part)} creado y agregado a la orden. El técnico ya puede actualizar su carga.`)}
+            useExistingLabel="Usar esa ficha en la orden"
+            onUseExisting={(part) => linkPart(part, `Se usó la ficha que ya existía, ${partLabel(part)}, y quedó agregada a la orden. El técnico ya puede actualizar su carga.`)}
+            onClose={() => setCreatingPart(false)} />}
         </section>
         <section><h3 className="font-semibold mb-2">Tarifas de mano de obra</h3><p className="text-sm text-slate-600 mb-3">Importes netos en pesos. Mínimo de una hora; luego se aplica la fracción proporcional del tramo correspondiente. Prioridad, de menor a mayor: tipo de equipo, marca en todos sus tipos, marca en un tipo, modelo y variante. Para cada equipo se usa la más específica.</p>
           <form className="flex flex-wrap gap-3 items-end" onSubmit={(e) => { e.preventDefault(); run(async () => { await saveTechnicalRates(ratePayload(rate)); setRate(newRate); }); }}>
             <label className="text-sm">Alcance<select className="block border rounded p-2" value={rate.nivel} onChange={(e) => setRate({ ...rate, nivel: e.target.value })}>
               <option value="tipo">Tipo de equipo</option><option value="marca">Marca</option><option value="modelo">Modelo o variante</option></select></label>
-            {rate.nivel === "marca" && <label className="text-sm">Marca<input required list="technical-rate-brands" className="block border rounded p-2 w-40" value={rate.marca} onChange={(e) => setRate({ ...rate, marca: e.target.value })} placeholder="Ej.: Inogen" />
-              <datalist id="technical-rate-brands">{(data.marcas || []).map((row) => <option key={row.nombre} value={row.nombre} />)}</datalist></label>}
+            {rate.nivel === "marca" && <label className="text-sm">Marca<ComboInput required className="w-40" inputClassName="block border rounded p-2" value={rate.marca} onChange={(value) => setRate({ ...rate, marca: value })} options={(data.marcas || []).map((row) => row.nombre)} placeholder="Ej.: Inogen" toggleLabel="Ver las marcas" /></label>}
             {rate.nivel === "marca" && <label className="text-sm flex items-center gap-2 pb-2"><input type="checkbox" checked={rate.todos_los_tipos} onChange={(e) => setRate({ ...rate, todos_los_tipos: e.target.checked })} />Vale para todos los tipos de equipo de la marca</label>}
-            {(rate.nivel === "tipo" || (rate.nivel === "marca" && !rate.todos_los_tipos)) && <label className="text-sm">Tipo de equipo<input required list="technical-equipment-types" className="block border rounded p-2" value={rate.tipo_equipo} onChange={(e) => setRate({ ...rate, tipo_equipo: e.target.value })} />
-              <datalist id="technical-equipment-types">{data.tipos_equipo.map((row) => <option key={row.nombre} value={row.nombre} />)}</datalist></label>}
+            {(rate.nivel === "tipo" || (rate.nivel === "marca" && !rate.todos_los_tipos)) && <label className="text-sm">Tipo de equipo<ComboInput required className="w-48" inputClassName="block border rounded p-2" value={rate.tipo_equipo} onChange={(value) => setRate({ ...rate, tipo_equipo: value })} options={data.tipos_equipo.map((row) => row.nombre)} toggleLabel="Ver los tipos de equipo" /></label>}
             {rate.nivel === "modelo" && <label className="text-sm">Modelo<select required className="block border rounded p-2 max-w-xs" value={rate.modelo_id} onChange={(e) => setRate({ ...rate, modelo_id: e.target.value, variante: "" })}>
               <option value="">Elegí el modelo</option>
               {(data.modelos || []).map((row) => <option key={row.id} value={row.id}>{[row.marca, row.nombre].filter(Boolean).join(" ")}{row.tipo_equipo ? ` (${row.tipo_equipo})` : ""}</option>)}</select></label>}
-            {rate.nivel === "modelo" && <label className="text-sm">Variante (opcional)<input list="technical-rate-variants" className="block border rounded p-2 w-40" value={rate.variante} onChange={(e) => setRate({ ...rate, variante: e.target.value })} />
-              <datalist id="technical-rate-variants">{(data.variantes || []).filter((row) => String(row.modelo_id) === String(rate.modelo_id)).map((row) => <option key={row.variante} value={row.variante} />)}</datalist></label>}
+            {rate.nivel === "modelo" && <label className="text-sm">Variante (opcional)<VarianteInput className="w-40" inputClassName="block border rounded p-2" value={rate.variante} onChange={(value) => setRate({ ...rate, variante: value })} options={(data.variantes || []).filter((row) => String(row.modelo_id) === String(rate.modelo_id)).map((row) => row.variante)} /></label>}
             <label className="text-sm">Primera hora<input required type="number" step="0.01" min="0" className="block border rounded p-2 w-36" value={rate.primera_hora} onChange={(e) => setRate({ ...rate, primera_hora: e.target.value })} /></label>
             <label className="text-sm">De la 2.ª a la 6.ª hora<input required type="number" step="0.01" min="0" className="block border rounded p-2 w-36" value={rate.hora_adicional} onChange={(e) => setRate({ ...rate, hora_adicional: e.target.value })} /></label>
             <label className="text-sm">Desde la 7.ª hora<input required type="number" step="0.01" min="0" className="block border rounded p-2 w-36" value={rate.hora_desde_septima} onChange={(e) => setRate({ ...rate, hora_desde_septima: e.target.value })} /></label>

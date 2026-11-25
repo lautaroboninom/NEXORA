@@ -8,10 +8,10 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from django.db import IntegrityError, connection, transaction
+from django.utils import timezone
 
 from .delivery_orders import (
-    CLOSED_STATUSES,
-    DeliveryOrderError,
+    NON_CANCELABLE_STATUSES,
     delivery_order_number,
     delivery_source_reference,
     get_delivery_order,
@@ -148,6 +148,7 @@ def _delivery_order_summary(row: dict[str, Any] | None) -> dict[str, Any] | None
         "customerName": row.get("order_customer_name") or "",
         "status": row.get("order_status") or "",
         "remitoNumber": row.get("order_remito_number") or "",
+        "deliveredAt": _iso(row.get("order_delivered_at")),
         "sourceReference": delivery_source_reference(
             row.get("order_source_reference"),
             row.get("order_delivery_type"),
@@ -568,7 +569,16 @@ def update_route_location(location_id: int, payload: dict[str, Any]) -> dict[str
     return _serialize_location(get_route_location(location_id) or {})
 
 
-def _stop_select_sql(suffix: str = "") -> str:
+def _stop_select_sql(suffix: str = "", *, include_actor_names: bool = False) -> str:
+    actor_names = ""
+    if include_actor_names:
+        actor_names = """
+               , (SELECT json_object_agg(u.id, u.nombre)
+                    FROM users u
+                   WHERE u.id IN (s.created_by_user_id, s.updated_by_user_id,
+                                  s.completed_by_user_id, s.postponed_by_user_id,
+                                  s.cancelled_by_user_id)) AS actor_names
+        """
     return f"""
         SELECT s.*,
                o.id AS order_id,
@@ -576,6 +586,7 @@ def _stop_select_sql(suffix: str = "") -> str:
                o.customer_name AS order_customer_name,
                o.status AS order_status,
                o.remito_number AS order_remito_number,
+               o.delivered_at AS order_delivered_at,
                o.delivery_type AS order_delivery_type,
                o.ingreso_id AS order_ingreso_id,
                o.source_reference AS order_source_reference,
@@ -586,6 +597,7 @@ def _stop_select_sql(suffix: str = "") -> str:
                  WHEN l.customer_id IS NOT NULL THEN 'customer_location'
                  ELSE 'route_location'
                END AS location_source_type
+               {actor_names}
           FROM route_stops s
           LEFT JOIN route_locations l ON l.id = s.location_id
           LEFT JOIN delivery_orders o ON o.id = s.delivery_order_id
@@ -609,19 +621,172 @@ def get_route_stop(stop_id: str, *, for_update: bool = False) -> dict[str, Any]:
 def list_route_stops(filters: dict[str, Any] | None = None) -> dict[str, Any]:
     filters = filters or {}
     route_date = _date_value(filters.get("date") or filters.get("routeDate"), required=True)
+    today = timezone.localdate()
     with connection.cursor() as cur:
         cur.execute(
             _stop_select_sql(
                 """
-                WHERE s.route_date = %s
-                  AND s.status <> 'cancelado'
-                ORDER BY s.sort_order ASC, s.created_at ASC, s.id ASC
+                WHERE (
+                       (s.route_date = %s AND s.status <> 'cancelado')
+                    OR (%s AND s.route_date < %s AND s.status = ANY(%s))
+                )
+                  AND (%s OR o.status IS DISTINCT FROM 'cancelado')
+                ORDER BY s.route_date ASC, s.sort_order ASC, s.created_at ASC, s.id ASC
                 """
             ),
-            [route_date],
+            [route_date, route_date == today, today, sorted(ROUTE_STOP_ACTIVE_STATUSES), route_date < today],
         )
         rows = _rows(cur)
-    return {"items": [_serialize_stop(row) for row in rows], "date": route_date.isoformat()}
+
+    items = []
+    overdue_items = []
+    for row in rows:
+        stop = _serialize_stop(row)
+        if row["route_date"] == route_date:
+            items.append(stop)
+        else:
+            stop["daysOverdue"] = (today - row["route_date"]).days
+            overdue_items.append(stop)
+    return {"items": items, "overdueItems": overdue_items, "date": route_date.isoformat()}
+
+
+def _serialize_history_stop(row: dict[str, Any]) -> dict[str, Any]:
+    stop = _serialize_stop(row)
+    names = _decode_json(row.get("actor_names"), {})
+    for action in ("created", "updated", "completed", "postponed", "cancelled"):
+        stop[f"{action}ByName"] = names.get(str(stop[f"{action}ByUserId"])) or ""
+    return stop
+
+
+def _history_date_filter(value: Any, field: str) -> date | None:
+    text = _clean_text(value)
+    if not text:
+        return None
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        raise RouteSheetError("INVALID_DATE", f"Fecha inválida en {field}")
+    return _date_value(text, field=field)
+
+
+def _history_page_param(value: Any, field: str, *, default: int, maximum: int) -> int:
+    if value in (None, ""):
+        return default
+    number = _optional_int(value)
+    if number is None or not 1 <= number <= maximum:
+        raise RouteSheetError("ROUTE_HISTORY_INVALID_PAGINATION", f"{field} debe ser un entero entre 1 y {maximum}")
+    return number
+
+
+def list_route_stop_history(filters: dict[str, Any] | None = None) -> dict[str, Any]:
+    filters = filters or {}
+    date_from = _history_date_filter(filters.get("dateFrom"), "dateFrom")
+    date_to = _history_date_filter(filters.get("dateTo"), "dateTo")
+    if date_from and date_to and date_from > date_to:
+        raise RouteSheetError("ROUTE_HISTORY_INVALID_DATE_RANGE", "La fecha desde debe ser anterior o igual a la fecha hasta")
+
+    page = _history_page_param(filters.get("page"), "page", default=1, maximum=2_147_483_647)
+    page_size = _history_page_param(filters.get("pageSize"), "pageSize", default=25, maximum=100)
+    query = _clean_text(filters.get("q"))
+    if len(query) > 200:
+        raise RouteSheetError("ROUTE_HISTORY_INVALID_QUERY", "La búsqueda admite hasta 200 caracteres")
+
+    conditions = []
+    params = []
+    if date_from:
+        conditions.append("s.route_date >= %s")
+        params.append(date_from)
+    if date_to:
+        conditions.append("s.route_date <= %s")
+        params.append(date_to)
+
+    status = _clean_text(filters.get("status")).lower()
+    if status == "reprogramada":
+        conditions.append("(s.postponed_at IS NOT NULL OR s.status = 'pospuesto')")
+    elif status:
+        conditions.append("s.status = %s")
+        params.append(_status(status))
+
+    if query:
+        conditions.append(
+            """
+            strpos(
+                lower(concat_ws(' ', s.place_name, s.task, s.address, o.customer_name, o.order_number,
+                                o.source_reference, o.remito_number,
+                                CASE WHEN o.delivery_type = 'service_release' AND o.ingreso_id IS NOT NULL
+                                     THEN 'OS-' || lpad(o.ingreso_id::text, greatest(5, length(o.ingreso_id::text)), '0')
+                                     WHEN o.delivery_type = 'service_release' THEN 'REF-' || o.order_number
+                                END)),
+                lower(%s)
+            ) > 0
+            """
+        )
+        params.append(query)
+
+    where = " AND ".join(conditions) or "TRUE"
+    page_sql = _stop_select_sql("JOIN page ON page.id = s.id", include_actor_names=True)
+    with connection.cursor() as cur:
+        cur.execute(
+            f"""
+            WITH matching AS (
+                SELECT s.id, s.route_date, s.created_at
+                  FROM route_stops s
+                  LEFT JOIN delivery_orders o ON o.id = s.delivery_order_id
+                 WHERE {where}
+            ), page AS (
+                SELECT id
+                  FROM matching
+                 ORDER BY route_date DESC, created_at DESC, id ASC
+                 LIMIT %s OFFSET %s
+            ), page_stops AS ({page_sql})
+            SELECT page_stops.*, counts.total
+              FROM (SELECT COUNT(*) AS total FROM matching) counts
+              LEFT JOIN page_stops ON TRUE
+             ORDER BY page_stops.route_date DESC, page_stops.created_at DESC, page_stops.id ASC
+            """,
+            [*params, page_size, (page - 1) * page_size],
+        )
+        rows = _rows(cur)
+
+    return {
+        "items": [_serialize_history_stop(row) for row in rows if row["id"] is not None],
+        "total": rows[0]["total"],
+        "page": page,
+        "pageSize": page_size,
+    }
+
+
+def get_route_stop_history(stop_id: str) -> dict[str, Any]:
+    stop_sql = _stop_select_sql("WHERE s.id = %s", include_actor_names=True)
+    with connection.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT stop.*,
+                   (SELECT jsonb_agg(
+                               jsonb_build_object(
+                                   'id', e.id,
+                                   'eventType', e.event_type,
+                                   'actorUserId', e.actor_user_id,
+                                   'actorName', COALESCE(u.nombre, ''),
+                                   'createdAt', e.created_at,
+                                   'note', COALESCE(e.note, ''),
+                                   'metadata', jsonb_strip_nulls(jsonb_build_object(
+                                       'fromRouteDate', e.metadata->'fromRouteDate',
+                                       'toRouteDate', e.metadata->'toRouteDate',
+                                       'sortOrder', e.metadata->'sortOrder'
+                                   ))
+                               ) ORDER BY e.created_at, e.id
+                           )
+                      FROM route_stop_events e
+                      LEFT JOIN users u ON u.id = e.actor_user_id
+                     WHERE e.stop_id = stop.id) AS history
+              FROM ({stop_sql}) stop
+            """,
+            [stop_id],
+        )
+        row = _one(cur)
+
+    if not row:
+        raise RouteSheetError("ROUTE_STOP_NOT_FOUND", "Parada de Hoja de ruta no encontrada", status_code=404)
+    return {"stop": _serialize_history_stop(row), "events": _decode_json(row["history"], [])}
 
 
 def _next_sort_order(route_date: date) -> int:
@@ -642,6 +807,28 @@ def _create_event(stop_id: str, actor_user_id: int | None, event_type: str, *, n
             """,
             [stop_id, actor_user_id, event_type, note, _metadata(metadata or {})],
         )
+
+
+def _record_route_stop_postponed(
+    stop_id: str,
+    actor_user_id: int | None,
+    from_date: date,
+    to_date: date,
+    sort_order: int,
+    *,
+    note: str | None = None,
+) -> None:
+    _create_event(
+        stop_id,
+        actor_user_id,
+        "route_stop_postponed",
+        note=note,
+        metadata={
+            "fromRouteDate": from_date.isoformat(),
+            "toRouteDate": to_date.isoformat(),
+            "sortOrder": sort_order,
+        },
+    )
 
 
 def _delivery_order_row(order_id: str) -> dict[str, Any]:
@@ -847,9 +1034,17 @@ def update_route_stop(stop_id: str, payload: dict[str, Any], actor_user_id: int 
     current = get_route_stop(stop_id, for_update=True)
     if current.get("status") in {"completado", "cancelado"}:
         raise RouteSheetError("ROUTE_STOP_CLOSED", "No se puede editar una parada cerrada", status_code=409)
-    fields = _fields_from_payload(payload or {}, current)
+    payload = payload or {}
+    fields = _fields_from_payload(payload, current)
     _ensure_delivery_order_available(fields.get("delivery_order_id"), exclude_stop_id=stop_id)
-    sort_order = fields["sort_order"] if fields["sort_order"] is not None else current.get("sort_order") or 0
+    current_date = current["route_date"]
+    route_date = fields["route_date"]
+    date_changed = route_date != current_date
+    sort_order = fields["sort_order"]
+    if date_changed and (sort_order is None or not {"sortOrder", "sort_order"}.intersection(payload)):
+        sort_order = _next_sort_order(route_date)
+    elif sort_order is None:
+        sort_order = current.get("sort_order") or 0
     try:
         with connection.cursor() as cur:
             cur.execute(
@@ -866,11 +1061,13 @@ def update_route_stop(stop_id: str, payload: dict[str, Any], actor_user_id: int 
                        sort_order = %s,
                        delivery_order_id = %s,
                        metadata = %s::jsonb,
+                       postponed_by_user_id = CASE WHEN %s THEN %s ELSE postponed_by_user_id END,
+                       postponed_at = CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE postponed_at END,
                        updated_by_user_id = %s
                  WHERE id = %s
                 """,
                 [
-                    fields["route_date"],
+                    route_date,
                     fields["requested_date"],
                     fields["requester_name"],
                     fields["time_window"],
@@ -881,6 +1078,9 @@ def update_route_stop(stop_id: str, payload: dict[str, Any], actor_user_id: int 
                     sort_order,
                     fields["delivery_order_id"],
                     _metadata(fields["metadata"]),
+                    date_changed,
+                    actor_user_id,
+                    date_changed,
                     actor_user_id,
                     stop_id,
                 ],
@@ -892,6 +1092,8 @@ def update_route_stop(stop_id: str, payload: dict[str, Any], actor_user_id: int 
             status_code=409,
         ) from exc
     _create_event(stop_id, actor_user_id, "route_stop_updated", metadata={"deliveryOrderId": fields["delivery_order_id"]})
+    if date_changed:
+        _record_route_stop_postponed(stop_id, actor_user_id, current_date, route_date, sort_order)
     return _serialize_stop(get_route_stop(stop_id))
 
 
@@ -908,13 +1110,11 @@ def complete_route_stop(stop_id: str, actor_user_id: int | None, payload: dict[s
     delivery_order_id = _optional_text(current.get("delivery_order_id"))
     if delivery_order_id:
         order = get_delivery_order(delivery_order_id, include_events=False, for_update=True)
-        if order.get("status") == "cancelado":
+        order_status = order.get("status")
+        if order_status == "cancelado":
             raise RouteSheetError("DELIVERY_ORDER_CLOSED", "La orden vinculada está cancelada", status_code=409)
-        if order.get("status") not in CLOSED_STATUSES:
-            try:
-                delivered_order = mark_delivered(delivery_order_id, actor_user_id, payload.get("remitoNumber"))
-            except DeliveryOrderError:
-                raise
+        if order_status not in NON_CANCELABLE_STATUSES and not order.get("deliveredAt"):
+            delivered_order = mark_delivered(delivery_order_id, actor_user_id, payload.get("remitoNumber"))
 
     note = _optional_text(payload.get("note") or payload.get("completedNote"))
     with connection.cursor() as cur:
@@ -982,17 +1182,7 @@ def postpone_route_stop(stop_id: str, actor_user_id: int | None, payload: dict[s
             """,
             [target_date, sort_order, actor_user_id, note, actor_user_id, stop_id],
         )
-    _create_event(
-        stop_id,
-        actor_user_id,
-        "route_stop_postponed",
-        note=note,
-        metadata={
-            "fromRouteDate": current_date.isoformat(),
-            "toRouteDate": target_date.isoformat(),
-            "sortOrder": sort_order,
-        },
-    )
+    _record_route_stop_postponed(stop_id, actor_user_id, current_date, target_date, sort_order, note=note)
     return _serialize_stop(get_route_stop(stop_id))
 
 

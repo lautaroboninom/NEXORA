@@ -475,6 +475,9 @@ export default function RisPreflightPanel({
   const profileType = String(profile?.type || "").trim().toUpperCase();
   const profileDeposit = String(profile?.deposit || "").trim();
   const updatesStock = Boolean(profile?.updateStock);
+  // Un MG que entra por reparación sale con RDN y no con RIS porque es nuestro: sin decirlo,
+  // el comprobante parece no corresponder con el motivo elegido.
+  const ownEquipment = Boolean(profile?.ownEquipment);
   const documentCount = Number(preview?.documentCount || preview?.document_count || 1);
   const documentLineCounts = Array.isArray(preview?.documentLineCounts)
     ? preview.documentLineCounts.map(Number).filter((value) => Number.isFinite(value) && value > 0)
@@ -504,6 +507,7 @@ export default function RisPreflightPanel({
           {profileType && (
             <div className="mt-1 text-xs font-medium text-gray-700">
               Comprobante: {profileType}
+              {ownEquipment ? " (equipo propio de MG BIO)" : ""}
               {profileDeposit ? ` · Depósito: ${profileDeposit}` : ""}
               {updatesStock ? ` · Partida: ${partidaLabel}` : " · Sin movimiento de stock"}
             </div>

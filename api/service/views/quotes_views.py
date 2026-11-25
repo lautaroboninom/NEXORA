@@ -2070,6 +2070,9 @@ class AnularPresupuestoView(APIView):
                 # precio final): recalcularlo desde la carga técnica podía fallar o perder
                 # lo acordado, y en una OS cerrada ya no se puede volver a enviar.
                 technical.copy_quote(qid, replacement_id)
+                # Salvo que el técnico ya haya enviado una carga corregida: esa es la que
+                # se vuelve a presupuestar.
+                technical.take_submitted_load(ingreso_id, replacement_id)
                 _refresh_quote_totals(replacement_id)
             if current_estado == "aprobado":
                 exec_void(

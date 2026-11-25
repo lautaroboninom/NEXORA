@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import {
   confirmApprovalPrintMessage,
   getReleaseFlow,
+  isCompanyOwnedEquipment,
+  isUnsoldDemoReturn,
   offersReleaseOrderOnApproval,
 } from "./release-flow.js";
 import { classifyReleaseSelection } from "./release-bulk.js";
@@ -57,7 +59,8 @@ test("la garantía y el trabajo sin cargo también requieren cerrar el presupues
     { nombre: "equipo propio sin espacio", row: { numero_interno: "MG1234" } },
     { nombre: "equipo propio con ceros adelante", row: { numero_interno: "MG 001678" } },
     { nombre: "reparación de alquiler", row: { motivo: "reparación alquiler" } },
-    { nombre: "devolución de demo", row: { motivo: "devolución demo" } },
+    // La devolución de demo no se libera nunca: tiene su propio corte, antes que el
+    // presupuesto (ver "getReleaseFlow no deja liberar una devolución de demo").
   ];
 
   for (const { nombre, row } of casos) {
@@ -220,6 +223,66 @@ test("offersReleaseOrderOnApproval excluye equipos propios de MG BIO y estados a
   for (const estado of ["ingresado", "diagnosticado", "presupuestado", "reparar", "no_se_repara", "liberado", "", null]) {
     assert.equal(offersReleaseOrderOnApproval({ id: 1, estado }), false, `ofreció orden para estado ${estado}`);
   }
+});
+
+// OS 29918: devolución de demo de RESPIROXS. El equipo es nuestro (la hoja dice «Propiedad:
+// MG BIO»), no tiene código MG y el ingreso sigue mostrando al cliente que lo devolvió. Al
+// marcar «No aplica» el sistema ofrecía liberarlo; vuelve a VAL para otra demo o la venta.
+test("offersReleaseOrderOnApproval no ofrece liberar una devolución de demo", () => {
+  const demo = { id: 29918, numero_serie: "B3C25419012", numero_interno: "", motivo: "devolución demo" };
+  for (const estado of ["reparado", "controlado_sin_defecto"]) {
+    assert.equal(offersReleaseOrderOnApproval({ ...demo, estado }), false);
+    assert.equal(offersReleaseOrderOnApproval({ ...demo, estado, motivo: "Devolucion Demo" }), false);
+    assert.equal(offersReleaseOrderOnApproval({ ...demo, estado, presupuesto_estado: "no_aplica" }), false);
+    // Vendida la demo, el equipo es del comprador y sí se libera.
+    assert.equal(offersReleaseOrderOnApproval({ ...demo, estado, mg_estado: "inactivo_venta" }), true);
+    // Otros motivos de un equipo de cliente no cambian.
+    assert.equal(offersReleaseOrderOnApproval({ ...demo, estado, motivo: "reparación" }), true);
+  }
+});
+
+test("getReleaseFlow no deja liberar una devolución de demo, aunque el presupuesto esté pendiente", () => {
+  const demo = { id: 29918, numero_serie: "B3C25419012", numero_interno: "", motivo: "devolución demo" };
+  for (const estado of ["reparado", "controlado_sin_defecto", "no_se_repara"]) {
+    for (const presupuesto_estado of ["no_aplica", "aprobado", "pendiente", undefined]) {
+      const flow = getReleaseFlow(
+        { ...demo, estado, presupuesto_estado, resolucion: "no_se_encontro_falla" },
+        { canManageResolution: true },
+      );
+      assert.equal(flow.canSubmit, false, `${estado}/${presupuesto_estado}`);
+      assert.match(flow.blockedReason, /no se libera/);
+      assert.match(flow.blockedReason, /VAL/);
+      assert.equal(flow.statusText, flow.blockedReason);
+    }
+  }
+});
+
+test("la demo vendida y la reimpresión no quedan bloqueadas por la demo", () => {
+  const demo = { id: 29918, motivo: "devolución demo", presupuesto_estado: "no_aplica" };
+  assert.equal(isUnsoldDemoReturn({ ...demo, estado: "vendido_pendiente_entrega" }), false);
+  assert.equal(getReleaseFlow({ ...demo, estado: "vendido_pendiente_entrega" }).canSubmit, true);
+  assert.equal(getReleaseFlow({ ...demo, estado: "vendido_entregado" }).canSubmit, true);
+  // Una orden ya emitida sigue pudiéndose reimprimir.
+  const reprint = getReleaseFlow({ ...demo, estado: "liberado", resolucion: "no_se_encontro_falla" });
+  assert.equal(reprint.isReprint, true);
+  assert.equal(reprint.canSubmit, true);
+});
+
+test("el lote deja afuera la devolución de demo", () => {
+  const { ready, blocked } = classifyReleaseSelection([
+    { id: 1, estado: "controlado_sin_defecto", presupuesto_estado: "no_aplica" },
+    { id: 29918, estado: "controlado_sin_defecto", presupuesto_estado: "no_aplica", motivo: "devolución demo" },
+  ]);
+  assert.deepEqual(ready.map((item) => item.id), [1]);
+  assert.deepEqual(blocked.map((item) => item.id), [29918]);
+  assert.match(blocked[0].reason, /no se libera/);
+});
+
+test("isCompanyOwnedEquipment coincide con la etiqueta «Propiedad» de la hoja de servicio", () => {
+  assert.equal(isCompanyOwnedEquipment({ motivo: "devolución demo" }), true);
+  assert.equal(isCompanyOwnedEquipment({ numero_interno: "MG 1234" }), true);
+  assert.equal(isCompanyOwnedEquipment({ motivo: "reparación" }), false);
+  assert.equal(isCompanyOwnedEquipment({}), false);
 });
 
 test("confirmApprovalPrintMessage adapta el texto a reparados, controlados sin defecto y lotes mixtos", () => {

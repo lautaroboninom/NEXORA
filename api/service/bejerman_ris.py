@@ -16,6 +16,7 @@ from django.utils import timezone
 
 from . import bejerman_catalog_cache
 from .device_identity import DeviceIdentityConflict, equipment_type_key, resolve_ingreso_device
+from .ingreso_alquiler_cliente import alquiler_de_otro_cliente
 from .bejerman_article_rename import article_renamed_away_from_model
 from .bejerman_companies import require_company
 from .ingreso_duplicados import (
@@ -83,6 +84,13 @@ from .bejerman_pdf_requests import (
 )
 from .bejerman_partida_observacion import observacion_partida
 from .mg_codes import MG_CODE_RE, is_mg_code, sql_is_mg_code, sql_mg_key
+from .ingreso_remito_tipo import (
+    REMITO_ALQUILER,
+    REMITO_DEVOLUCION_DEMO,
+    REMITO_EQUIPO_PROPIO,
+    figura_alquilado_con_otro_motivo,
+    remito_de_ingreso,
+)
 from .bejerman_remito_pdf_data import comprobante_from_emission
 from .bejerman_sync import (
     BejermanBlockedError,
@@ -325,6 +333,15 @@ def normalize_manual_ris_remito_number(
     letter = _clean(profile.get("letter")) or _clean(getattr(settings, "BEJERMAN_RIS_LETTER", "R")) or "R"
     points = _register_allowed_points_of_sale(profile)
     examples = " o ".join(f"{tipo} {letter} {point}-00004566" for point in points)
+    if profile.get("ownEquipment"):
+        # El tipo no sale del motivo sino de quién es el equipo: decir «para este motivo»
+        # mandaba a revisar algo que estaba bien.
+        mismatch_message = (
+            f"El equipo es propio de MG BIO: con este motivo entra con {tipo} {letter}, nunca con RIS. "
+            "Si vuelve de un alquiler, elegí un motivo de alquiler y cargá el RDA."
+        )
+    else:
+        mismatch_message = f"El remito debe corresponder a {tipo} {letter} para este motivo de ingreso"
     try:
         return parse_bejerman_remito_number(
             text,
@@ -336,7 +353,7 @@ def normalize_manual_ris_remito_number(
             default_point=_expected_register_point_of_sale(profile),
             require_complete=require_complete,
             complete_error_message=f"Debe cargar el remito completo con punto de venta, por ejemplo {examples}",
-            explicit_mismatch_message=f"El remito debe corresponder a {tipo} {letter} para este motivo de ingreso",
+            explicit_mismatch_message=mismatch_message,
         )
     except ValueError as exc:
         raise BejermanRisError(str(exc)) from exc
@@ -527,6 +544,21 @@ def _demo_return_profile(company_key: str = "SEPID") -> dict[str, Any]:
     )
 
 
+def _own_equipment_return_profile(company_key: str = "SEPID") -> dict[str, Any]:
+    """RDN de un equipo nuestro que no vuelve de un alquiler ni de una demo.
+
+    Es el mismo comprobante que la devolución de demo —tipo, operación, depósito y stock salen
+    de la misma configuración—, así que los dos pueden ir en un mismo remito. Cambia el texto, y
+    `ownEquipment` deja dicho que el RDN salió de quién es el equipo y no del motivo.
+    """
+
+    return {
+        **_demo_return_profile(company_key),
+        "reason": "Ingreso de un equipo propio de MG BIO.",
+        "ownEquipment": True,
+    }
+
+
 def _normalize_mg_code(value: Any) -> str | None:
     match = MG_CODE_RE.match(_clean(value).upper())
     if not match:
@@ -623,11 +655,23 @@ def _context_mg_flags(context: dict[str, Any]) -> dict[str, Any]:
 
 
 def _ingress_document_profile(context: dict[str, Any], company_key: str = "SEPID") -> dict[str, Any]:
-    motivo = _normalize_key(context.get("motivo"))
-    if motivo in {"baja alquiler", "reparacion alquiler"}:
+    """Alquiler → RDA, devolución de demo → RDN, equipo nuestro → RDN, cliente → RIS.
+
+    La regla y por qué «nuestro» no se lee del alquiler ni del cliente de la ficha están en
+    `ingreso_remito_tipo`. El cliente que cuenta es el del ingreso: en el alta, el elegido en
+    pantalla; después, el de la ficha, que el alta le pone igual.
+    """
+
+    remito = remito_de_ingreso(
+        context,
+        cliente_es_mg_bio=lambda: _is_mg_owner_customer(context.get("customer_id")),
+    )
+    if remito == REMITO_ALQUILER:
         return _rental_return_profile(company_key)
-    if motivo == "devolucion demo":
+    if remito == REMITO_DEVOLUCION_DEMO:
         return _demo_return_profile(company_key)
+    if remito == REMITO_EQUIPO_PROPIO:
+        return _own_equipment_return_profile(company_key)
     return _normal_ingress_profile(company_key)
 
 
@@ -658,7 +702,10 @@ def _document_profile_item_summary(payload: dict[str, Any], index: int) -> str:
     equipment = payload.get("equipment") if isinstance(payload.get("equipment"), dict) else {}
     identifier = _clean(equipment.get("serial")) or _clean(equipment.get("internalNumber")) or f"#{index + 1}"
     motivo = _clean(equipment.get("repairReason")) or "-"
-    return f"Equipo {index + 1} ({identifier}, motivo {motivo}) -> {profile.get('type')}/{profile.get('operation')}"
+    # Con el mismo motivo, un equipo nuestro sale con RDN y uno de cliente con RIS: sin la
+    # aclaración, el choque parece arbitrario.
+    owner = " (equipo propio)" if profile.get("ownEquipment") else ""
+    return f"Equipo {index + 1} ({identifier}, motivo {motivo}) -> {profile.get('type')}/{profile.get('operation')}{owner}"
 
 
 def _document_profile_mismatch_message(payloads: list[dict[str, Any]]) -> str:
@@ -1437,6 +1484,17 @@ def _ingreso_context(ingreso_id: int) -> dict[str, Any]:
         if _has_table_column("devices", "mg_estado")
         else "'activo' AS mg_estado,"
     )
+    # Los datos de la venta del MG: un MG vendido es del cliente y entra con RIS
+    # (`ingreso_remito_tipo.equipo_vendido`).
+    mg_venta_sql = "".join(
+        f"{expression if _has_table_column('devices', column) else fallback} AS {column},"
+        for column, expression, fallback in (
+            ("mg_venta_fecha", "d.mg_venta_fecha", "NULL"),
+            ("mg_venta_factura_numero", "COALESCE(d.mg_venta_factura_numero, '')", "''"),
+            ("mg_venta_remito_numero", "COALESCE(d.mg_venta_remito_numero, '')", "''"),
+            ("mg_venta_customer_id", "d.mg_venta_customer_id", "NULL"),
+        )
+    )
     alquilado_sql = (
         "COALESCE(d.alquilado, false) AS alquilado,"
         if _has_table_column("devices", "alquilado")
@@ -1471,6 +1529,7 @@ def _ingreso_context(ingreso_id: int) -> dict[str, Any]:
           COALESCE(d.numero_interno, '') AS numero_interno,
           {n_de_control_sql}
           {mg_estado_sql}
+          {mg_venta_sql}
           {alquilado_sql}
           {alquiler_a_sql}
           d.marca_id,
@@ -2581,7 +2640,11 @@ def _context_from_payload(payload: dict[str, Any], *, item_index: int | None = N
     equipment = payload.get("equipo") if isinstance(payload.get("equipo"), dict) else {}
     if not _clean(equipment.get("numero_serie")) and not _clean(equipment.get("numero_interno")):
         company_key = _clean(payload.get("empresa_bejerman") or payload.get("empresa_facturar") or "SEPID")
-        document_profile = _ingress_document_profile({"motivo": _clean(payload.get("motivo"))}, company_key)
+        # Sin serie ni número interno no hay ficha que leer: queda el motivo y el cliente.
+        document_profile = _ingress_document_profile(
+            {"motivo": _clean(payload.get("motivo")), "customer_id": (customer or {}).get("customer_id")},
+            company_key,
+        )
         document_type = _clean_upper(document_profile.get("type") or "RIS")
         check_payload = {"documentProfile": document_profile}
         if _is_stock_ingress_payload(check_payload):
@@ -2637,8 +2700,11 @@ def _context_from_payload(payload: dict[str, Any], *, item_index: int | None = N
     input_serial = _clean(equipment.get("numero_serie"))
     input_internal = _clean(equipment.get("numero_interno"))
     normalized_input_internal = _normalize_mg_code(input_internal)
-    if not normalized_input_internal and re.fullmatch(r"\d{1,4}", input_internal):
-        normalized_input_internal = f"MG {input_internal.zfill(4)}"
+    # Un número suelto es un MG, hasta 6 dígitos y con ceros adelante («001678»), como lo
+    # guarda el alta (`normalize_mg_input`). Con el límite de 4 que había, la validación leía
+    # un equipo de cliente y la emisión uno propio: RIS en pantalla y RDN en Bejerman.
+    if not normalized_input_internal and re.fullmatch(r"\d{1,6}", input_internal):
+        normalized_input_internal = _normalize_mg_code(f"MG {input_internal}")
     context = {
         "id": f"preflight-{(item_index or 0) + 1}",
         "motivo": _clean(payload.get("motivo")),
@@ -2662,6 +2728,12 @@ def _context_from_payload(payload: dict[str, Any], *, item_index: int | None = N
         "numero_interno": normalized_input_internal or input_internal or _clean(device.get("numero_interno")),
         "n_de_control": _clean(device.get("n_de_control")),
         "mg_estado": _clean(device.get("mg_estado")) or "activo",
+        # Igual que en el contexto de un ingreso ya creado, para que
+        # `ingreso_remito_tipo.equipo_vendido` decida lo mismo en el alta y al emitir.
+        "mg_venta_fecha": device.get("mg_venta_fecha"),
+        "mg_venta_factura_numero": device.get("mg_venta_factura_numero") or "",
+        "mg_venta_remito_numero": device.get("mg_venta_remito_numero") or "",
+        "mg_venta_customer_id": device.get("mg_venta_customer_id"),
         "alquilado": bool(device.get("alquilado")),
         "alquiler_a": _clean(device.get("alquiler_a")),
         "marca_id": model.get("marca_id"),
@@ -3396,8 +3468,10 @@ def preflight_ris_for_request_payload(data: dict[str, Any], user_id: int | None 
     # equipo es de una entrada anterior. En una reemisión el ingreso ya está creado y se
     # encontraría a sí mismo.
     _validate_no_open_ingreso(contexts, result.setdefault("issues", []))
+    _validate_rental_customer(contexts, result["issues"])
     if result.get("can_emit") and _has_errors(result["issues"]):
-        # El equipo es el de una OS abierta y no está confirmado como reingreso: no se emite.
+        # El equipo es el de una OS abierta y no está confirmado como reingreso, o vuelve de
+        # un alquiler a nombre de otro cliente: no se emite.
         result["can_emit"] = False
         result["detail"] = "La validación previa del comprobante de ingreso encontró problemas."
     result["document_mode"] = document_mode
@@ -3473,7 +3547,61 @@ def preflight_ris_for_request_payload(data: dict[str, Any], user_id: int | None 
         result.setdefault("preview", {})["remitoNumber"] = manual_document["remitoNumber"]
         if result.get("can_emit"):
             result["detail"] = "Remito validado correctamente para registrar."
+    # Sólo en el alta: al crear el ingreso, `sync_device_snapshot` desmarca el alquiler de la
+    # ficha y el aviso ya no tendría de dónde salir.
+    _warn_rented_equipment_without_rental_motivo(contexts, result.setdefault("issues", []))
     return result
+
+
+def _ingress_document_type_for_context(context: dict[str, Any]) -> str:
+    try:
+        company_key = require_company(
+            context.get("empresa_bejerman") or context.get("empresa_facturar") or "SEPID"
+        ).key
+    except ValueError:
+        company_key = "SEPID"
+    return _clean_upper(_ingress_document_profile(context, company_key).get("type")) or "RIS"
+
+
+def _warn_rented_equipment_without_rental_motivo(
+    contexts: list[dict[str, Any]],
+    issues: list[dict[str, Any]],
+) -> None:
+    """Avisa que un equipo que figura alquilado no entra con RDA.
+
+    MG 4552, MG 2877 y MG 4198 volvían de un alquiler y entraron con «reparación» u «otros»:
+    con la regla de `ingreso_remito_tipo` saldrían con RDN y no con RIS, pero el que corresponde
+    es el RDA, y lo que lo decide es el motivo. No frena: un equipo nuestro que salió prestado o
+    a una demo también puede figurar alquilado, y ahí el RDN está bien.
+    """
+
+    for index, context in enumerate(contexts):
+        if not figura_alquilado_con_otro_motivo(context):
+            continue
+        interno = _clean(context.get("numero_interno"))
+        serial = _clean(context.get("numero_serie"))
+        if interno and serial:
+            equipo = f"{interno} (N/S {serial})"
+        else:
+            equipo = interno or (f"N/S {serial}" if serial else "sin identificar")
+        alquiler_a = _clean(context.get("alquiler_a"))
+        figura = f"figura alquilado a {alquiler_a}" if alquiler_a else "figura alquilado"
+        motivo = _clean(context.get("motivo")) or "sin motivo"
+        document_type = _ingress_document_type_for_context(context)
+        issues.append(
+            _issue(
+                "RENTED_EQUIPMENT_NON_RENTAL_MOTIVO",
+                (
+                    f"El equipo {equipo} {figura}. Si vuelve de ese alquiler, elegí el motivo "
+                    "«reparación alquiler» o «baja alquiler»: así entra con RDA. Con el motivo "
+                    f"«{motivo}» entra con {document_type}."
+                ),
+                scope="ingreso",
+                field="motivo",
+                severity="warning",
+                item_index=index if len(contexts) > 1 else None,
+            )
+        )
 
 
 def _open_ingreso_for_equipment(
@@ -3637,6 +3765,76 @@ def _validate_no_open_ingreso(contexts: list[dict[str, Any]], issues: list[dict[
                     "blocking_reason": motivo_bloqueo or "",
                     "needs_confirmation": not motivo_bloqueo and not confirmado,
                     "confirmed": confirmado,
+                },
+            )
+        )
+
+
+def _customer_reference_names(context: dict[str, Any]) -> list[str]:
+    """Todos los nombres con los que se puede haber anotado al cliente del remito."""
+
+    names = [context.get("customer_name"), context.get("customer_code"), context.get("propietario_nombre")]
+    customer_id = context.get("customer_id")
+    if customer_id:
+        row = q(
+            """
+            SELECT razon_social, alias_interno, cod_empresa, bejerman_cod_empresa, bejerman_nombre_fantasia
+              FROM customers
+             WHERE id = %s
+            """,
+            [customer_id],
+            one=True,
+        ) or {}
+        names.extend(row.values())
+    return [name for name in (_clean(item) for item in names) if name]
+
+
+def _validate_rental_customer(
+    contexts: list[dict[str, Any]],
+    issues: list[dict[str, Any]],
+    *,
+    names_for=None,
+) -> None:
+    """Un equipo que figura alquilado sólo vuelve a nombre del cliente que lo tiene.
+
+    Ver `ingreso_alquiler_cliente`: es el control que faltó el 16/11/2026, cuando el MG 1490
+    alquilado a SIMPLE SALUD salió en un RDA a nombre de SIED. No tiene confirmación: si el
+    alquiler está mal anotado, se corrige primero en la ficha y después se ingresa.
+    """
+
+    names_for = names_for or _customer_reference_names
+    for index, context in enumerate(contexts):
+        if not context.get("alquilado") or not _clean(context.get("alquiler_a")):
+            continue
+        alquiler_a = alquiler_de_otro_cliente(context, names_for(context))
+        if not alquiler_a:
+            continue
+        interno = _clean(context.get("numero_interno"))
+        serial = _clean(context.get("numero_serie"))
+        if interno and serial:
+            equipo = f"{interno} (N/S {serial})"
+        else:
+            equipo = interno or (f"N/S {serial}" if serial else "sin identificar")
+        cliente = _clean(context.get("customer_name")) or "el cliente elegido"
+        issues.append(
+            _issue(
+                "RENTAL_CUSTOMER_MISMATCH",
+                (
+                    f"El equipo {equipo} figura alquilado a {alquiler_a} y el remito es para "
+                    f"{cliente}. Un equipo que vuelve de alquiler entra a nombre del cliente que lo "
+                    "tiene alquilado: cambiá el cliente del remito o cargá este equipo en otro "
+                    "remito. Si el alquiler está mal anotado, corregilo primero desde su última OS "
+                    "(Corrección histórica › Baja de alquiler)."
+                ),
+                scope="cliente",
+                field="cliente",
+                item_index=index if len(contexts) > 1 else None,
+                fix={
+                    "type": "rental_customer_mismatch",
+                    "alquiler_a": alquiler_a,
+                    "cliente": cliente,
+                    "device_id": context.get("device_id"),
+                    "blocking": True,
                 },
             )
         )

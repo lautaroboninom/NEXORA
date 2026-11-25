@@ -1,8 +1,10 @@
 """Consulta del inventario, vínculo ERP y observaciones de conteo."""
 import copy
+import re
 
 from django.conf import settings
 from django.db import transaction
+from django.utils.decorators import method_decorator
 from rest_framework import permissions
 from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.response import Response
@@ -10,12 +12,20 @@ from rest_framework.views import APIView
 
 from .helpers import require_roles
 from ..permissions import MappedPermissionGuard
+from .. import repuestos_alta_bejerman as alta_bejerman
+from .. import repuestos_vinculo as vinculo
+from .. import repuestos_busqueda as busqueda
 from ..repuestos_bejerman_reader import bejerman_environment
-from ..repuestos_bejerman_sync import code_key, factor_conversion, fetch_catalog, truth
+from ..repuestos_bejerman_sync import code_key, factor_conversion, fetch_catalog, truth  # noqa: F401  (los tests las parchean acá)
 from ..repuestos_conteos import descartar_ajuste, registrar_conteo
 from ..repuestos_stock import (
     DEPOSITO_TALLER, DEPOSITOS, TIPOS_ARTICULO, decimal, execute, get_stock_summary, json_value, query, stock_lock,
 )
+
+
+def _sql_compacto(columna):
+    """La columna sin acentos, en minúsculas y sin espacios, guiones ni guiones bajos (para comparar «JAY-10» con «JAY 10»)."""
+    return "regexp_replace(" + busqueda.sql_plano(f"COALESCE({columna},'')") + ", '[ _-]+', '', 'g')"
 
 
 def _require_manage(request):
@@ -29,11 +39,23 @@ def inventory_rows(request):
     from .repuestos_views import _can_view_costs, _serialize_repuesto_cost
     from ..repuestos import get_repuestos_config
 
-    where, params = ['cr.activo'], []
+    estado = str(request.GET.get('estado_ficha') or 'activo').strip().lower()
+    if estado not in ('activo', 'inactivo'):
+        raise ValidationError('Estado de ficha inválido.')
+    where, params = [('cr.activo' if estado == 'activo' else 'NOT cr.activo')], []
     text = str(request.GET.get('q') or '').strip()
-    if text:
-        where.append('(cr.codigo ILIKE %s OR cr.nombre ILIKE %s OR cr.nro_parte ILIKE %s OR cr.bejerman_codigo ILIKE %s)')
-        params.extend(['%' + text + '%'] * 4)
+    for word in text.split()[:10]:
+        # Cada palabra se busca por separado y sin importar guiones, espacios, mayúsculas ni acentos:
+        # «JAY-10» encuentra «JAY 10» y «Compresor JAY-10» encuentra «Compresor LONGFIAN JAY-10».
+        compact = re.sub(r'[\s\-_]+', '', busqueda.plano(word))
+        like = '%' + word + '%'
+        clauses = ['cr.codigo ILIKE %s', 'cr.nombre ILIKE %s', 'cr.nro_parte ILIKE %s', 'cr.bejerman_codigo ILIKE %s']
+        params.extend([like] * 4)
+        if compact:
+            for column in ('cr.codigo', 'cr.nombre', 'cr.nro_parte', 'cr.bejerman_codigo'):
+                clauses.append(f"{_sql_compacto(column)} LIKE %s")
+                params.append('%' + compact + '%')
+        where.append('(' + ' OR '.join(clauses) + ')')
     subrubro = request.GET.get('subrubro') or request.GET.get('subrubro_codigo')
     if subrubro:
         where.append('cr.subrubro_codigo=%s'); params.append(subrubro)
@@ -122,6 +144,7 @@ class RepuestosSincronizacionView(APIView):
         row.update(enabled=getattr(settings, 'BEJERMAN_REPUESTOS_SYNC_ENABLED', True),
                    movements_enabled=getattr(settings, 'BEJERMAN_REPUESTOS_MOVEMENTS_ENABLED', False),
                    conteo_emission_enabled=getattr(settings, 'BEJERMAN_REPUESTOS_CONTEO_EMISSION_ENABLED', False),
+                   alta_enabled=alta_bejerman.alta_habilitada(),
                    causa_conteo=getattr(settings, 'BEJERMAN_REPUESTOS_CAUSA_CONTEO', 'DS'),
                    environment=bejerman_environment(), intervals={
                        'stock': getattr(settings, 'BEJERMAN_REPUESTOS_STOCK_SECONDS', 60),
@@ -137,23 +160,21 @@ class RepuestosSincronizacionView(APIView):
         return Response({'ok': True, 'requested': True})
 
 
+class RepuestosBejermanArticulosView(APIView):
+    """Busca en el maestro de Bejerman el artículo con que se vincula una ficha, nueva o existente."""
+    permission_classes = [permissions.IsAuthenticated, MappedPermissionGuard]
+
+    def get(self, request):
+        _require_manage(request)
+        return Response(vinculo.buscar(request.GET.get('q')))
+
+
 class RepuestoVinculoBejermanView(APIView):
     permission_classes = [permissions.IsAuthenticated, MappedPermissionGuard]
 
     def post(self, request, repuesto_id):
         _require_manage(request)
-        code = code_key(request.data.get('codigo'))
-        if not code:
-            raise ValidationError('Ingrese el código oficial de Bejerman.')
-        articles, subrubros = fetch_catalog()
-        matches = [row for row in articles if code_key(row['codigo']) == code]
-        if len(matches) != 1 or any(str(matches[0].get(field) or '').strip()
-                                    for field in ('elemento1', 'elemento2', 'elemento3')):
-            raise ValidationError('No se encontró un único artículo sin variantes con ese código en SEPID.')
-        article = matches[0]
-        sub = str(article.get('subrubro') or '').strip() or None
-        if sub and not any(str(row.get('codigo') or '').strip() == sub for row in subrubros):
-            raise ValidationError('El subrubro del artículo no está en el maestro; actualice el catálogo y vuelva a intentar.')
+        code, article, subrubros = vinculo.articulo_para_vincular(request.data.get('codigo'))
         with stock_lock(), transaction.atomic():
             current = query('SELECT * FROM catalogo_repuestos WHERE id=%s FOR UPDATE', [repuesto_id], one=True)
             if not current:
@@ -162,28 +183,51 @@ class RepuestoVinculoBejermanView(APIView):
                 raise ValidationError('Los repuestos usados tienen el stock sólo en NEXORA y no se vinculan con Bejerman.')
             if current['bejerman_codigo'] and code_key(current['bejerman_codigo']) != code:
                 raise ValidationError('La ficha ya tiene un vínculo oficial. Revise sus movimientos antes de cambiarlo.')
-            conflict = query('SELECT id FROM catalogo_repuestos WHERE id<>%s AND '
-                             '(UPPER(BTRIM(bejerman_codigo))=%s OR UPPER(BTRIM(codigo))=%s)',
-                             [repuesto_id, code, code], one=True)
-            if conflict:
+            if vinculo.ficha_con_codigo(code, excluir_id=repuesto_id):
                 raise ValidationError('El código corresponde a otra ficha de NEXORA; se requiere revisión, sin fusionar historiales.')
-            sub = str(article.get('subrubro') or '').strip() or None
-            for row in subrubros:
-                if str(row['codigo']).strip() == sub:
-                    execute("""INSERT INTO repuestos_subrubros(codigo,nombre,fuente,sincronizado_at)
-                        VALUES (%s,%s,'bejerman',NOW()) ON CONFLICT(codigo) DO UPDATE
-                        SET nombre=EXCLUDED.nombre,fuente='bejerman',sincronizado_at=NOW()""", [sub, row['nombre']])
-            execute('UPDATE catalogo_repuestos SET bejerman_codigo=%s,bejerman_descripcion=%s,'
-                    'bejerman_controla_stock=%s,bejerman_controla_partida=%s,subrubro_codigo=%s,'
-                    'bejerman_factor_conversion=%s,updated_at=NOW() WHERE id=%s',
-                    [str(article['codigo']).strip(), article['nombre'], truth(article['controla_stock']),
-                     truth(article['controla_partida']), sub, factor_conversion(article.get('factor_conversion')),
-                     repuesto_id])
-            execute("UPDATE repuestos_sync_estado SET requested=TRUE WHERE company_key='SEPID'")
-            execute("INSERT INTO repuestos_conciliaciones(tipo,detalle,created_by) VALUES ('vinculo',%s::jsonb,%s)",
-                    [json_value({'repuesto_id': repuesto_id, 'codigo': article['codigo']}), request.user.id])
+            vinculo.aplicar_vinculo(repuesto_id, article, subrubros, request.user.id)
+            # Un alta dudosa de este mismo código queda resuelta con el vínculo manual.
+            execute("UPDATE repuestos_altas_bejerman SET estado='confirmado',"
+                    "error='Vinculado desde «Ya existe en Bejerman».',updated_at=NOW() "
+                    "WHERE repuesto_id=%s AND estado IN ('enviando','incierto') AND UPPER(BTRIM(codigo))=%s",
+                    [repuesto_id, code])
         from .repuestos_views import _load_repuesto_detail
         return Response(_load_repuesto_detail(repuesto_id, request.user))
+
+
+def _respuesta_alta(request, repuesto_id, estado, mensaje):
+    from .repuestos_views import _load_repuesto_detail
+    status = 201 if estado == 'confirmado' else 202 if estado == 'incierto' else 200
+    return Response({'estado': estado, 'mensaje': mensaje, 'alta': alta_bejerman.ultima_alta(repuesto_id),
+                     'repuesto': _load_repuesto_detail(repuesto_id, request.user)}, status=status)
+
+
+# El intento de alta tiene que quedar guardado antes de llamar a Bejerman: estas vistas no
+# corren dentro de la transacción del pedido.
+@method_decorator(transaction.non_atomic_requests, name='dispatch')
+class RepuestoAltaBejermanView(APIView):
+    """Crea en Bejerman el artículo de una ficha provisoria tomando otro como modelo."""
+    permission_classes = [permissions.IsAuthenticated, MappedPermissionGuard]
+
+    def get(self, request, repuesto_id):
+        _require_manage(request)
+        return Response(alta_bejerman.previsualizar(repuesto_id, request.GET.get('modelo'), request.user.id))
+
+    def post(self, request, repuesto_id):
+        _require_manage(request)
+        estado, mensaje = alta_bejerman.crear(repuesto_id, request.data, request.user.id)
+        return _respuesta_alta(request, repuesto_id, estado, mensaje)
+
+
+@method_decorator(transaction.non_atomic_requests, name='dispatch')
+class RepuestoAltaBejermanVerificarView(APIView):
+    """Resuelve un alta cuya respuesta no llegó leyendo el maestro de Bejerman."""
+    permission_classes = [permissions.IsAuthenticated, MappedPermissionGuard]
+
+    def post(self, request, repuesto_id):
+        _require_manage(request)
+        estado, mensaje = alta_bejerman.verificar(repuesto_id, request.user.id)
+        return _respuesta_alta(request, repuesto_id, estado, mensaje)
 
 
 class RepuestoConteoView(APIView):

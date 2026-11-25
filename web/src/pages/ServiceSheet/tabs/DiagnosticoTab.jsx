@@ -1,5 +1,6 @@
 import TechnicalInterventionEditor from "../../../components/TechnicalInterventionEditor";
 import { useCallback, useEffect, useState } from "react";
+import ComboInput from "../../../components/ComboInput.jsx";
 
 import IngresoPhotos from "../../../components/IngresoPhotos";
 import RejectedBudgetChargeModal from "../../../components/RejectedBudgetChargeModal";
@@ -21,6 +22,7 @@ import {
   postQuitarReparar,
 } from "../../../lib/api";
 import { isSaleTicketState } from "../../../lib/ui-helpers";
+import { isUnsoldDemoReturn } from "../../../lib/release-flow";
 import { describeSwapSummary } from "../../../lib/device-swap.js";
 import GarantiaNotice from "../GarantiaNotice";
 
@@ -193,6 +195,14 @@ export default function DiagnosticoTab({
       setSavingResol(true);
       await postCerrarReparacion(id, payload);
       await refreshIngreso();
+      // La devolución de una demo es nuestra: no se libera, vuelve a VAL. Abrir el modal
+      // sólo mostraba el bloqueo.
+      if (isUnsoldDemoReturn(data)) {
+        setToastMsg?.("Resolución guardada. Devolución de demo: no se libera, vuelve al depósito VAL.");
+        setTimeout(() => setToastMsg?.(""), 3000);
+        setErr("");
+        return true;
+      }
       // Por acá ya no pasa el cambio de equipo: tiene su propio circuito.
       onOpenReleaseModal?.({
         ...data,
@@ -486,18 +496,15 @@ export default function DiagnosticoTab({
             <div className="mt-3 border-t pt-3">
               <div className="text-xs uppercase text-gray-500 mb-2">Agregar accesorio</div>
               <div className="flex flex-wrap items-end gap-2">
-                <input
-                  className="border rounded p-2 min-w-[240px]"
-                  list="accesorios_catalogo"
+                <ComboInput
+                  className="min-w-[240px]"
                   placeholder="Descripción (elija de la lista)"
                   value={nuevoAcc.descripcion}
-                  onChange={(e) => setNuevoAcc((state) => ({ ...state, descripcion: e.target.value }))}
+                  options={accesCatalogo.map((item) => item.nombre)}
+                  onChange={(value) => setNuevoAcc((state) => ({ ...state, descripcion: value }))}
+                  toggleLabel="Ver los accesorios"
+                  emptyText="Ningún accesorio coincide con lo escrito."
                 />
-                <datalist id="accesorios_catalogo">
-                  {accesCatalogo.map((item) => (
-                    <option key={item.id} value={item.nombre} />
-                  ))}
-                </datalist>
                 <input
                   className="border rounded p-2 w-40"
                   placeholder="Nro. de referencia (opcional)"

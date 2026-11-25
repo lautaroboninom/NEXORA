@@ -33,3 +33,11 @@ class TechnicalWorkTextTests(SimpleTestCase):
         ]}
         self.assertIn('Reemplazo de Filtro (cantidad: 2)', work_text(snapshot))
         self.assertEqual(work_text(snapshot, actual=True), '• Reemplazo de Filtro')
+
+    def test_part_traceability_is_included_in_the_work_text(self):
+        snapshot = {'items': [
+            dict(tipo='repuesto', descripcion='Placa principal', cantidad_prevista=1,
+                 cantidad_realizada=1, lote_numero_serie='SN-5400-18249', observaciones=''),
+        ]}
+        self.assertEqual(work_text(snapshot, actual=True),
+                         '• Reemplazo de Placa principal. Lote o N.º de serie: SN-5400-18249')

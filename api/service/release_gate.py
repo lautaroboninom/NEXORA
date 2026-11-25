@@ -19,9 +19,34 @@ ESTADOS_SALIDA_YA_EMITIDA = frozenset(
 
 ESTADOS_PRESUPUESTO_CERRADO = frozenset({"aprobado", "rechazado", "no_aplica"})
 
+# El enum de motivos convivió con y sin tilde: mismo criterio que `DEMO_RETURN_MOTIVOS` en
+# web/src/lib/ui-helpers.js.
+MOTIVOS_DEVOLUCION_DEMO = frozenset({"devolucion demo", "devolución demo"})
+
+# Una demo vendida es del comprador: su salida sigue el circuito de la venta.
+ESTADOS_VENTA = frozenset({"vendido_pendiente_entrega", "vendido_entregado"})
+
+MOTIVO_BLOQUEO_DEVOLUCION_DEMO = (
+    "Devolución de demo: el equipo es de MG BIO y no se libera. "
+    "Vuelve al depósito VAL para una demo nueva o para la venta."
+)
+
 
 def _texto(value) -> str:
     return str(value or "").strip().lower()
+
+
+def devolucion_demo_bloquea_salida(estado: str | None, motivo: str | None) -> bool:
+    """La devolución de una demo no se libera: el equipo es nuestro.
+
+    Liberarla emitía una orden de entrega con RSS a nombre del cliente que la devolvió y
+    avisaba a Cobranzas para facturar (OS 29918, 17/11/2026). El stock ya vuelve de STR a
+    VAL al marcarla reparada o controlada sin defecto. Ninguna devolución de demo se había
+    liberado nunca en producción: cierran por venta o por alquiler.
+    """
+    if _texto(estado) in ESTADOS_VENTA:
+        return False
+    return _texto(motivo) in MOTIVOS_DEVOLUCION_DEMO
 
 
 def presupuesto_bloquea_salida(

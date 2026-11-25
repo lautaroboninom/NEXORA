@@ -1037,8 +1037,7 @@ export default function DeliveryOrders() {
 
   const openRouteSheetForOrder = (order) => {
     if (!order?.id) return;
-    const today = new Date().toISOString().slice(0, 10);
-    navigate(`/hoja-de-ruta?date=${encodeURIComponent(today)}&orderId=${encodeURIComponent(order.id)}`);
+    navigate(`/hoja-de-ruta?orderId=${encodeURIComponent(order.id)}`);
   };
 
   const toggleSelected = (orderId) => {

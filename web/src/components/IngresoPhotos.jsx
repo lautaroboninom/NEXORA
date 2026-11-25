@@ -292,7 +292,7 @@ export default function IngresoPhotos({ ingresoId, canManage, showFilters = fals
       <div className="flex items-start justify-between gap-4">
         <div>
           <h3 className="text-lg font-semibold">Archivos del ingreso</h3>
-          <p className="text-sm text-gray-600">Sub imgenes, PDF y videos cortos.</p>
+          <p className="text-sm text-gray-600">Subí imágenes, PDF y videos cortos.</p>
         </div>
         {canManage && (
           <button
@@ -320,7 +320,7 @@ export default function IngresoPhotos({ ingresoId, canManage, showFilters = fals
             className="hidden"
             onChange={onFileChange}
           />
-          <p className="font-medium">Arrastr y solt archivos ac o us el botn "Cargar archivos".</p>
+          <p className="font-medium">Arrastrá y soltá archivos acá o usá el botón "Cargar archivos".</p>
           <p className="mt-1 text-xs text-gray-500">Formatos: JPG/PNG, PDF y MP4 (mx. 10 MB c/u, hasta 50 archivos).</p>
         </div>
       )}

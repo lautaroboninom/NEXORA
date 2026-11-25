@@ -392,7 +392,7 @@ NOTIFICATION_CATALOG = [
     {
         "key": "remito_pdf_rdn",
         "label": "PDF remito RDN",
-        "description": "PDF impreso de remitos Bejerman RDN de devolución de demo.",
+        "description": "PDF impreso de remitos Bejerman RDN de devolución de demo o de ingreso de un equipo propio.",
         "group": "Remitos Bejerman",
         "default_roles": REMITO_PDF_INGRESS_DEFAULT_ROLES,
         "allowed_roles": REMITO_PDF_INGRESS_ROLES,

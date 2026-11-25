@@ -4,8 +4,10 @@ from .views.planillas_views import PlanillaXlsLeerView
 from .views.repuestos_unificados_views import (
     RepuestosSincronizacionView, RepuestoVinculoBejermanView, RepuestoConteoView,
     RepuestosOperacionesView, RepuestoOperacionResolverView, RepuestoOperacionVerificarView,
-    RepuestoOperacionDescartarView,
+    RepuestoOperacionDescartarView, RepuestoAltaBejermanView, RepuestoAltaBejermanVerificarView,
+    RepuestosBejermanArticulosView,
 )
+from .views.repuestos_views import RepuestosResponsablesView
 from .views.production_views import (
     ProductionCatalogView, ProductionPreflightView, ProductionOrdersView,
     ProductionOrderDetailView, ProductionOrderConfirmView, ProductionOrderCancelView,
@@ -130,6 +132,7 @@ from .views import (
     RouteSheetLocationDetailView,
 )
 
+from .views.route_sheet_views import RouteSheetHistoryDetailView, RouteSheetHistoryView
 from .views.ingreso_conflicts_views import (
     IngresoConflictoEvidenciaView,
     IngresoConflictoResolverView,
@@ -333,7 +336,9 @@ urlpatterns = [
     path("hoja-ruta/lugares/", RouteSheetLocationsView.as_view()),
     path("hoja-ruta/lugares/<int:location_id>/", RouteSheetLocationDetailView.as_view()),
     path("hoja-ruta/ordenes-sugeridas/", RouteSheetSuggestedDeliveryOrdersView.as_view()),
+    path("hoja-ruta/historial/", RouteSheetHistoryView.as_view()),
     path("hoja-ruta/<str:stop_id>/", RouteSheetDetailView.as_view()),
+    path("hoja-ruta/<str:stop_id>/historial/", RouteSheetHistoryDetailView.as_view()),
     path("hoja-ruta/<str:stop_id>/completar/", RouteSheetCompleteView.as_view()),
     path("hoja-ruta/<str:stop_id>/posponer/", RouteSheetPostponeView.as_view()),
     path("hoja-ruta/<str:stop_id>/cancelar/", RouteSheetCancelView.as_view()),
@@ -472,11 +477,14 @@ urlpatterns = [
     path("catalogos/repuestos/", CatalogoRepuestosView.as_view()),
     path("repuestos/", RepuestosView.as_view()),
     path("repuestos/sincronizacion/", RepuestosSincronizacionView.as_view()),
+    path("repuestos/bejerman/articulos/", RepuestosBejermanArticulosView.as_view()),
     path("repuestos/operaciones/", RepuestosOperacionesView.as_view()),
     path("repuestos/operaciones/<int:operacion_id>/resolver/", RepuestoOperacionResolverView.as_view()),
     path("repuestos/operaciones/<int:operacion_id>/verificar/", RepuestoOperacionVerificarView.as_view()),
     path("repuestos/operaciones/<int:operacion_id>/descartar/", RepuestoOperacionDescartarView.as_view()),
     path("repuestos/<int:repuesto_id>/vinculo-bejerman/", RepuestoVinculoBejermanView.as_view()),
+    path("repuestos/<int:repuesto_id>/alta-bejerman/", RepuestoAltaBejermanView.as_view()),
+    path("repuestos/<int:repuesto_id>/alta-bejerman/verificar/", RepuestoAltaBejermanVerificarView.as_view()),
     path("repuestos/<int:repuesto_id>/conteo/", RepuestoConteoView.as_view()),
     path("repuestos/subrubros/", RepuestosSubrubrosView.as_view()),
     path("repuestos/subrubros/<str:subrubro_codigo>/", RepuestosSubrubroDetailView.as_view()),
@@ -485,6 +493,7 @@ urlpatterns = [
     path("repuestos/movimientos/", RepuestosMovimientosView.as_view()),
     path("repuestos/cambios/", RepuestosCambiosView.as_view()),
     path("repuestos/stock-permisos/", RepuestosStockPermisosView.as_view()),
+    path("repuestos/stock-permisos/responsables/", RepuestosResponsablesView.as_view()),
     path("repuestos/stock-permisos/<int:perm_id>/", RepuestosStockPermisoDetailView.as_view()),
     path("repuestos/<int:repuesto_id>/", RepuestoDetailView.as_view()),
     path("produccion/catalogo/", ProductionCatalogView.as_view()),

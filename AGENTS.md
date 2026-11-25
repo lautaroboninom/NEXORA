@@ -9,6 +9,12 @@
 5. Tenés que trabajar siempre en UTF-8, tenés prohibido introducir mojibakes de caracteres y no podés tener faltas de ortografía. Tiene que estar todo escrito correctamente en español.
 6. Regla obligatoria y sin excepción: cada cambio que afecte DB exige dos acciones en la misma tarea: (a) ejecutar su `apply` y (b) actualizar `sql/schema.sql`.
 
+## Commits al terminar una tarea
+
+- Al terminar una tarea que dejó cambios en el repositorio, preguntar al usuario si quiere commitearlos antes de pasar a otro tema. No commitear sin su respuesta.
+- Al preguntar, mostrar qué archivos entrarían en el commit y el mensaje propuesto. Incluir solamente los cambios de esa tarea: en `main` suele haber trabajo de otros temas sin commitear, que tiene que quedar afuera.
+- Commitear no autoriza a hacer push ni a deployar: cada una de esas acciones requiere un permiso aparte.
+
 ## Novedades de cada actualización
 
 - Cada actualización con cambios visibles para los usuarios debe incluir su mensaje en `web/src/data/release-notes.js`, dentro del mismo trabajo.

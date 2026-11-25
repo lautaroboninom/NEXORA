@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { RefreshCw, Search, X } from "lucide-react";
 import { cantidadRepuesto, getSincronizacionRepuestos, solicitarSincronizacionRepuestos, stockRepuesto } from "../lib/repuestos-api";
 import { esRepuestoUsado, etiquetaDeposito } from "../lib/repuestos-inventario.js";
+import ComboInput from "./ComboInput";
 
 const fecha = (value) => value ? new Date(value).toLocaleString("es-AR") : "Sin sincronizar";
 const inputClass = "mt-1 h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100";
@@ -19,7 +20,7 @@ export function RepuestosFiltros({ q, setQ, tipo, setTipo, equipo, setEquipo, su
       <label className="text-sm font-medium text-slate-700">Depósito<select className={inputClass} value={deposito} onChange={(event) => setDeposito(event.target.value)}><option value="">Todos</option><option value="VAL">VAL</option><option value="SAR">SAR</option><option value="TALLER">Taller (usados)</option></select></label>
       <label className="text-sm font-medium text-slate-700">Disponibilidad<select className={inputClass} value={disponibilidad} onChange={(event) => setDisponibilidad(event.target.value)}><option value="">Todos los repuestos</option><option value="disponible">Con disponibilidad</option><option value="agotado">Sin disponibilidad</option><option value="bajo">Bajo mínimo</option><option value="pendiente">Pendientes de vincular</option><option value="sync">Con sincronización pendiente</option></select></label>
       <label className="text-sm font-medium text-slate-700 sm:col-span-2 xl:col-span-2">Equipo compatible
-        <input className={inputClass} value={equipo} onChange={(event) => setEquipo(event.target.value)} list="repuestos-equipos-filtro" placeholder="Elegí o buscá una marca, modelo o variante" /><datalist id="repuestos-equipos-filtro">{equipos.map((row) => <option key={row} value={row} />)}</datalist>
+        <ComboInput inputClassName={inputClass} value={equipo} onChange={setEquipo} options={equipos} placeholder="Elegí o buscá una marca, modelo o variante" toggleLabel="Ver los equipos" emptyText="Ningún equipo coincide con lo escrito." />
         <span className="mt-1 block text-xs font-normal text-slate-500">Podés buscar solo la marca o el modelo.</span>
       </label>
       <div className="flex flex-wrap items-center gap-2 sm:col-span-2 xl:col-span-2 xl:justify-end"><button type="button" className="rounded-lg border bg-white px-3 py-2 text-sm disabled:opacity-50" onClick={onReload} disabled={loading}><RefreshCw className={`mr-1 inline h-4 w-4 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />Actualizar vista</button><button type="button" className="rounded-lg border bg-white px-3 py-2 text-sm disabled:opacity-50" onClick={onExport} disabled={!count}>Exportar Excel</button></div>
@@ -71,6 +72,7 @@ export function RepuestosSincronizacion({ canManage, refreshKey, onUpdated, onEs
 }
 
 export function RepuestoEstado({ item }) {
+  if (item.activo === false) return <span className="rounded-full bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-800">Inhabilitado en NEXORA</span>;
   if (esRepuestoUsado(item)) return <span className="rounded-full bg-violet-100 px-2 py-0.5 text-xs font-medium text-violet-800">Usado · Taller</span>;
   if (!item.bejerman_vinculado) return <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-900">Pendiente de vincular</span>;
   if (item.controla_stock === false) return <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">Sin control de stock</span>;

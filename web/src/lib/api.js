@@ -1313,6 +1313,14 @@ export const postModelo = (brandId, payloadOrNombre) => {
     return api.get(`/api/hoja-ruta/${qs ? `?${qs}` : ""}`);
   };
 
+  export const getRouteSheetHistory = (params = {}) => {
+    const qs = buildQuery(params);
+    return api.get(`/api/hoja-ruta/historial/${qs ? `?${qs}` : ""}`);
+  };
+
+  export const getRouteStopHistory = (stopId) =>
+    api.get(`/api/hoja-ruta/${encodeURIComponent(stopId)}/historial/`);
+
   export const postRouteStop = (payload = {}) =>
     api.post("/api/hoja-ruta/", payload);
 
@@ -1750,7 +1758,8 @@ export const submitTechnicalIntervention = (id, revision) => api.post(`/api/ingr
 export const getTechnicalWorks = (all = false) => api.get(`/api/catalogo-trabajos/${all ? '?todos=1' : ''}`);
 export const createTechnicalWork = (nombre) => api.post('/api/catalogo-trabajos/', { nombre });
 export const patchTechnicalWork = (id, data) => api.patch(`/api/catalogo-trabajos/${id}/`, data);
-export const getTechnicalParts = (id, query = '') => api.get(`/api/ingresos/${id}/intervencion/repuestos/?${new URLSearchParams({ q: query })}`);
+// Con parecidos, si ningún repuesto tiene todas las palabras, el servidor devuelve los más parecidos.
+export const getTechnicalParts = (id, query = '', { parecidos = false, todos = false } = {}) => api.get(`/api/ingresos/${id}/intervencion/repuestos/?${new URLSearchParams(todos ? { todos: '1' } : { q: query, ...(parecidos ? { parecidos: '1' } : {}) })}`);
 export const getTechnicalInterventionWorks = (id) => api.get(`/api/ingresos/${id}/intervencion/trabajos/`);
 export const requestTechnicalCatalogItem = (data) => api.post('/api/solicitudes-catalogo/', data);
 export const getTechnicalCatalogRequests = () => api.get('/api/solicitudes-catalogo/');

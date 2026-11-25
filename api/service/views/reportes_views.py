@@ -10,6 +10,8 @@ from rest_framework.views import APIView
 from .helpers import _set_audit_user, exec_void, q, require_roles
 from ..release_gate import (
     ESTADOS_SALIDA_YA_EMITIDA,
+    MOTIVO_BLOQUEO_DEVOLUCION_DEMO,
+    devolucion_demo_bloquea_salida,
     motivo_del_bloqueo,
     presupuesto_bloquea_salida,
 )
@@ -108,6 +110,7 @@ class RemitoSalidaPdfView(APIView):
             SELECT i.resolucion,
                    i.estado,
                    COALESCE(i.presupuesto_estado::text, '') AS presupuesto_estado,
+                   COALESCE(i.motivo::text, '') AS motivo,
                    LOWER(COALESCE(to_jsonb(i)->>'cambio_destino_viejo', '')) AS cambio_destino_viejo,
                    COALESCE((to_jsonb(i)->>'cambio_sin_entrega')::boolean, FALSE) AS cambio_sin_entrega,
                    (SELECT o.order_number
@@ -162,6 +165,15 @@ class RemitoSalidaPdfView(APIView):
         )
         if bloqueo_toma:
             return Response({"detail": bloqueo_toma, "code": "DEVICE_SWAP_PENDING"}, status=409)
+
+        # La devolución de una demo es nuestra: no se libera, vuelve a VAL. Va antes que el
+        # presupuesto porque es la respuesta definitiva: con el presupuesto pendiente, el
+        # mensaje de presupuesto empujaba a emitir uno para un equipo que no sale.
+        if devolucion_demo_bloquea_salida(estado_actual, cur_row.get("motivo")):
+            return Response(
+                {"detail": MOTIVO_BLOQUEO_DEVOLUCION_DEMO, "code": "devolucion_demo"},
+                status=409,
+            )
 
         # Este es el único punto por el que pasan todas las liberaciones -el lote delega
         # en esta misma vista-, así que el corte del presupuesto sin aprobar va acá y no

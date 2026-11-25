@@ -6086,8 +6086,12 @@ class BejermanDeliveryRemitoPayloadTests(SimpleTestCase):
         self.assertEqual(article["Item_ImporteIVAInscrip"], 21)
         self.assertEqual(built["comprobante"]["Comprobante_ImporteTotal"], 121)
 
-    def test_delivery_rt_exento_y_monotributo_conservan_iva_y_descuentos_en_ars_y_usd(self):
+    def test_delivery_rt_consumidor_final_exento_y_monotributo_conservan_iva_y_descuentos_en_ars_y_usd(self):
+        # OE-00821 / PABLO BRITO (Consumidor Final, Cliente_SitIVA=3): con el precio neto,
+        # Bejerman rechazó el RT por «Máximo para Ajustar diferencias».
         for sitiva, currency, quantity, discount, net, iva, gross in (
+            ("3", "ARS", 1, 0, 40, 8.4, 48.4),
+            ("3", "ARS", 2, 10, 72, 15.12, 87.12),
             ("5", "ARS", 1, 0, 40, 8.4, 48.4),
             ("5", "ARS", 2, 10, 72, 15.12, 87.12),
             ("6", "ARS", 1, 0, 40, 8.4, 48.4),

@@ -170,8 +170,14 @@ def _check_stock(items, readings, deposit, *, protect_production=False):
             total_key = (code, '')
             total = (stock[total_key] if total_key in stock else
                      sum((qty for (article, part), qty in stock.items() if article == code and part), Decimal(0)))
-            if total - reserved.get((rid, deposit), Decimal(0)) < quantity:
-                raise ValueError(f'El stock de {code} en {deposit} está reservado para producción; el consumo permanece pendiente.')
+            # Sin saldo suficiente el motivo es la falta de stock, haya o no reservas:
+            # culpar a producción mandaba a buscar una orden que no existe.
+            if total < quantity:
+                raise ValueError(f'Stock insuficiente de {code} en {deposit}. El movimiento permanece pendiente.')
+            reserved_qty = reserved.get((rid, deposit), Decimal(0))
+            if total - reserved_qty < quantity:
+                raise ValueError(f'El stock de {code} en {deposit} está reservado para producción '
+                                 f'({reserved_qty.normalize():f} de {total.normalize():f}); el consumo permanece pendiente.')
     for (code, partida), quantity in demand.items():
         available = stock[(code, partida)]
         if not partida and not available:

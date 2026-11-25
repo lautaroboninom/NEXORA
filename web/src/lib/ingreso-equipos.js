@@ -187,3 +187,62 @@ export function findStagedEquipmentIndex(items, device, { skipItemId = null } = 
   // El índice tiene que servir para decir "ya está como #N" sobre la lista original.
   return (items || []).indexOf(pool[index]);
 }
+
+const clienteNombreKey = (value) => String(value || "").trim().normalize("NFD")
+  .replace(/[̀-ͯ]/g, "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+const clienteTieneDatos = (cliente) =>
+  !!(Number(cliente?.id || 0) || clienteNombreKey(cliente?.razon_social) || clienteNombreKey(cliente?.cod_empresa));
+
+/**
+ * ¿El remito ya tiene un cliente que el autocompletado no debe tocar?
+ *
+ * El cliente es uno solo para todo el remito. Mientras no hay equipos en la lista, el
+ * autocompletado lo propone desde el equipo que se busca. Con equipos ya cargados, el cliente
+ * es el de esos equipos: buscar otro equipo no lo puede cambiar ni borrar. El 16/11/2026 lo
+ * cambió en silencio: el MG 1490, alquilado a SIMPLE SALUD, salió en un RDA a nombre de SIED
+ * porque el segundo equipo del remito tenía la ficha a nombre de SIED.
+ * `editingItemId` deja afuera el renglón que se está editando.
+ */
+export function clienteDelRemitoFijo(items, cliente, { editingItemId = null } = {}) {
+  const otros = (items || []).filter((item) => item && item.id !== editingItemId);
+  return otros.length > 0 && clienteTieneDatos(cliente);
+}
+
+export function mismoCliente(a, b) {
+  const idA = Number(a?.id || 0);
+  const idB = Number(b?.id || 0);
+  if (idA && idB) return idA === idB;
+  const nombreA = clienteNombreKey(a?.razon_social);
+  const nombreB = clienteNombreKey(b?.razon_social);
+  if (nombreA && nombreB) return nombreA === nombreB;
+  const codA = clienteNombreKey(a?.cod_empresa);
+  const codB = clienteNombreKey(b?.cod_empresa);
+  return !!codA && codA === codB;
+}
+
+/**
+ * El aviso para el operador cuando el equipo que busca es de otro cliente que el del remito.
+ *
+ * Devuelve "" si no hay nada que avisar. No cambia nada: quien llama deja el cliente del remito
+ * como está. Si el equipo figura alquilado a otro cliente, además el backend no deja emitir.
+ */
+export function avisoClienteDistintoDelRemito(clienteRemito, clienteEquipo, { alquilado = false } = {}) {
+  if (!clienteTieneDatos(clienteRemito) || !clienteTieneDatos(clienteEquipo)) return "";
+  if (mismoCliente(clienteRemito, clienteEquipo)) return "";
+  const remito = String(clienteRemito.razon_social || clienteRemito.cod_empresa || "").trim() || "otro cliente";
+  const equipo = String(clienteEquipo.razon_social || clienteEquipo.cod_empresa || "").trim() || "otro cliente";
+  if (alquilado) {
+    return (
+      `Este equipo figura alquilado a ${equipo}, pero el remito que estás armando es para ${remito}. `
+      + "El cliente del remito no se cambió. Un equipo que vuelve de alquiler entra a nombre de quien lo "
+      + "tiene alquilado: emití este remito y cargá este equipo en otro, a nombre de "
+      + `${equipo}. Si el alquiler está mal anotado, hay que corregirlo antes en su última OS.`
+    );
+  }
+  return (
+    `La ficha de este equipo está a nombre de ${equipo}, pero el remito que estás armando es para `
+    + `${remito}. El cliente del remito no se cambió: si este equipo lo trae ${remito}, seguí; si es de `
+    + `${equipo}, sacalo y cargalo en otro remito.`
+  );
+}

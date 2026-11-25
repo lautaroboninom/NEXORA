@@ -3270,8 +3270,8 @@ export default function ServiceSheet() {
         <HistorialTab hErr={hErr} hLoading={hLoading} hist={hist} />
       )}
 
-      {/* Botón flotante para edición básica */}
-      {canEditBasics && (
+      {/* Botón flotante para edición básica: sólo en Principal, que es donde se editan esos datos. */}
+      {canEditBasics && activeTab === "principal" && (
         <div className="fixed bottom-3 left-3 right-3 z-20 flex justify-end gap-2 sm:left-auto sm:right-4">
           {!editBasics ? (
             <button className="text-xs px-3 py-2 rounded shadow bg-neutral-800 text-white hover:bg-neutral-700" onClick={startEditBasics} type="button" title="Habilitar edición de datos">

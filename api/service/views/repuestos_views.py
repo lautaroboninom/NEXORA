@@ -1,4 +1,5 @@
 import datetime as dt
+import re
 import unicodedata
 from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation
@@ -223,13 +224,40 @@ def _match_equipo_filter(filter_raw, estado_raw):
     return any(_match_equipo_entry(filter_txt, entry) for entry in entries)
 
 
+def _same_equipo_parts(short_parts, long_parts):
+    """Las partes de la línea más corta coinciden, palabra por palabra y completas, con el comienzo de la otra."""
+    if len(short_parts) > len(long_parts):
+        return False
+    return all(_normalize_equipo_token(a) == _normalize_equipo_token(b) for a, b in zip(short_parts, long_parts))
+
+
+def _match_equipo_hint(hint_raw, estado_raw):
+    """Una pista que sale de la orden (marca | modelo | variante) cubre una línea de equipos asociados si
+    coinciden modelos completos: «JAY-5» no coincide con «JAY-5Q». La marca sola abarca todos sus modelos,
+    y un modelo sin marca coincide con cualquiera de sus partes. El filtro que se escribe a mano sigue
+    comparando por prefijo (_match_equipo_filter)."""
+    hint_parts = _split_equipo_parts(hint_raw)
+    if not hint_parts:
+        return False
+    for entry in _parse_equipo_lines(estado_raw):
+        entry_parts = _split_equipo_parts(entry)
+        if not entry_parts:
+            continue
+        if len(hint_parts) == 1:
+            if any(_normalize_equipo_token(part) == _normalize_equipo_token(hint_parts[0]) for part in entry_parts):
+                return True
+        elif _same_equipo_parts(hint_parts, entry_parts) or _same_equipo_parts(entry_parts, hint_parts):
+            return True
+    return False
+
+
 def _equipo_hint_rank(equipo_hints, estado_raw):
     best = 0
     for idx, hint in enumerate(equipo_hints or []):
         hint_txt = str(hint or "").strip()
         if not hint_txt:
             continue
-        if not _match_equipo_filter(hint_txt, estado_raw):
+        if not _match_equipo_hint(hint_txt, estado_raw):
             continue
         parts = _split_equipo_parts(hint_txt)
         score = ((len(equipo_hints) - idx) * 10) + len(parts)
@@ -319,7 +347,27 @@ def _lock_subrubro(code: str):
     )
 
 
-def _get_next_subrubro_num(code: str):
+def _numeros_bejerman(code: str):
+    """Números del subrubro que ya usa Bejerman SEPID, estén o no importados en NEXORA.
+
+    La sincronización sólo trae los artículos de rubro 15 y los que coinciden con una ficha,
+    así que NEXORA no conoce todos los códigos: sin esta lectura, una ficha nueva tomaba el
+    número de otro artículo de Bejerman y la sincronización después las unía por código.
+    Si el maestro no se puede leer, el alta se niega (ValidationError) en lugar de arriesgar
+    un código repetido.
+    """
+    from .. import repuestos_vinculo as vinculo
+
+    articles, _ = vinculo.maestro_reciente()
+    numeros = set()
+    for row in articles:
+        codigo = str(row.get("codigo") or "").strip().upper()
+        if re.fullmatch(r"[0-9]{7}", codigo) and codigo[:4] == code:
+            numeros.add(int(codigo[4:]))
+    return sorted(numeros)
+
+
+def _get_next_subrubro_num(code: str, ocupados_bejerman=()):
     row = q(
         """
         WITH used AS (
@@ -327,6 +375,8 @@ def _get_next_subrubro_num(code: str):
           FROM catalogo_repuestos, LATERAL (VALUES (codigo), (bejerman_codigo)) AS codes(code)
           WHERE code ~ '^[0-9]{7}$'
             AND LEFT(code,4) = %s
+          UNION
+          SELECT UNNEST(%s::int[])
         )
         SELECT gs AS num
         FROM generate_series(1,999) gs
@@ -335,7 +385,7 @@ def _get_next_subrubro_num(code: str):
         ORDER BY gs
         LIMIT 1
         """,
-        [code],
+        [code, list(ocupados_bejerman or [])],
         one=True,
     )
     return row.get("num") if row else None
@@ -847,7 +897,8 @@ class CatalogoRepuestosView(APIView):
         where_sql = " WHERE " + " AND ".join(where) if where else ""
         rows = q(
             f"""
-            SELECT id, codigo, nombre, costo_neto, costo_usd, costo_moneda, multiplicador, estado
+            SELECT id, codigo, nombre, costo_neto, costo_usd, costo_moneda, multiplicador, estado,
+                   COALESCE(tipo_articulo, 'nuevo') AS tipo_articulo
             FROM catalogo_repuestos
             {where_sql}
             ORDER BY codigo DESC
@@ -898,7 +949,9 @@ class RepuestosView(APIView):
             raise PermissionDenied("No autorizado")
         if _clean_text(d.get("codigo")):
             raise ValidationError("código no permitido; use subrubro_codigo")
-        subrubro_codigo = _parse_subrubro_codigo(d.get("subrubro_codigo"))
+        # Con un artículo de Bejerman la ficha nace vinculada: toma su código y su subrubro.
+        bejerman_codigo = _clean_text(d.get("bejerman_codigo"))
+        subrubro_codigo = None if bejerman_codigo else _parse_subrubro_codigo(d.get("subrubro_codigo"))
         nombre = _clean_text(d.get("nombre"))
         if not nombre:
             raise ValidationError("nombre requerido")
@@ -951,14 +1004,35 @@ class RepuestosView(APIView):
         text_values = {field: _clean_text(d.get(field)) for field in detail_text_fields}
         date_values = {field: _parse_date_field(d.get(field), field) for field in detail_date_fields}
 
+        articulo = None
+        ocupados_bejerman = []
+        if bejerman_codigo:
+            from .. import repuestos_vinculo as vinculo
+            if tipo_articulo == "usado":
+                raise ValidationError("Los repuestos usados tienen el stock sólo en NEXORA y no se vinculan con Bejerman.")
+            # El maestro se lee antes de bloquear el stock: la lectura tarda unos segundos.
+            _, articulo, subrubros_bejerman = vinculo.articulo_para_vincular(bejerman_codigo)
+        else:
+            # El código provisorio no puede repetir uno de Bejerman, aunque NEXORA no tenga esa ficha.
+            ocupados_bejerman = _numeros_bejerman(subrubro_codigo)
+
         with stock_lock(), transaction.atomic():
-            subrubro = _lock_subrubro(subrubro_codigo)
-            if not subrubro:
-                raise ValidationError("subrubro inválido")
-            numero = _get_next_subrubro_num(subrubro_codigo)
-            if numero is None:
-                raise ValidationError("No quedan códigos disponibles para este subrubro.")
-            codigo = f"{subrubro_codigo}{numero:03d}"
+            if articulo:
+                codigo = str(articulo["codigo"]).strip()
+                existente = vinculo.ficha_con_codigo(codigo)
+                if existente:
+                    raise ValidationError(
+                        f"El artículo {codigo} de Bejerman ya tiene la ficha «{existente['nombre']}» en NEXORA"
+                        f"{'' if existente['activo'] else ' (inhabilitada)'}: usá esa ficha en lugar de crear otra."
+                    )
+            else:
+                subrubro = _lock_subrubro(subrubro_codigo)
+                if not subrubro:
+                    raise ValidationError("subrubro inválido")
+                numero = _get_next_subrubro_num(subrubro_codigo, ocupados_bejerman)
+                if numero is None:
+                    raise ValidationError("No quedan códigos disponibles para este subrubro.")
+                codigo = f"{subrubro_codigo}{numero:03d}"
             new_id = exec_returning(
                 """
                 INSERT INTO catalogo_repuestos
@@ -988,11 +1062,18 @@ class RepuestosView(APIView):
                     date_values.get("fecha_ultima_compra"),
                 ],
             )
-            exec_void("UPDATE catalogo_repuestos SET subrubro_codigo=%s WHERE id=%s", [subrubro_codigo, new_id])
-            _log_repuesto_cambio(
-                new_id, codigo, "alta_provisoria", None, nombre, request.user.id,
-                nota="Código local provisional; requiere vinculación explícita con Bejerman.",
-            )
+            if articulo:
+                vinculo.aplicar_vinculo(new_id, articulo, subrubros_bejerman, request.user.id)
+                _log_repuesto_cambio(
+                    new_id, codigo, "alta", None, nombre, request.user.id,
+                    nota=f"Alta vinculada con el artículo {codigo} de Bejerman.",
+                )
+            else:
+                exec_void("UPDATE catalogo_repuestos SET subrubro_codigo=%s WHERE id=%s", [subrubro_codigo, new_id])
+                _log_repuesto_cambio(
+                    new_id, codigo, "alta_provisoria", None, nombre, request.user.id,
+                    nota="Código local provisional; requiere vinculación explícita con Bejerman.",
+                )
             if tipo_articulo == "usado":
                 # El stock del usado arranca en 0 y se carga con un conteo en el taller.
                 exec_void(
@@ -1020,6 +1101,21 @@ class RepuestoDetailView(APIView):
         require_roles(request, ["jefe", "jefe_veedor", "tecnico"])
         d = request.data or {}
         can_manage = _can_manage_repuestos(request.user)
+        if 'activo' in d:
+            if not can_manage:
+                raise PermissionDenied("No autorizado para habilitar repuestos")
+            if set(d) != {'activo'} or d['activo'] is not True:
+                raise ValidationError("La habilitación debe enviarse por separado.")
+            with transaction.atomic():
+                row = q("SELECT id,codigo,nombre,activo,bejerman_codigo FROM catalogo_repuestos WHERE id=%s FOR UPDATE", [repuesto_id], one=True)
+                if not row:
+                    raise ValidationError("Repuesto no encontrado")
+                if row.get("bejerman_codigo"):
+                    raise ValidationError("La ficha está vinculada con Bejerman. Revisá su estado en Bejerman antes de habilitarla.")
+                if not row['activo']:
+                    exec_void("UPDATE catalogo_repuestos SET activo=TRUE,updated_at=NOW() WHERE id=%s", [repuesto_id])
+                    _log_repuesto_cambio(repuesto_id, row['codigo'], 'reactivacion', row['nombre'], row['nombre'], getattr(request.user, 'id', None))
+            return Response(_load_repuesto_detail(repuesto_id, request.user))
         sets = []
         params = []
         nota = _clean_text(d.get("nota"))
@@ -1479,6 +1575,29 @@ class RepuestosStockPermisoDetailView(APIView):
             [getattr(request.user, "id", None), perm_id],
         )
         return Response({"ok": True})
+
+
+class RepuestosResponsablesView(APIView):
+    """Técnicos con el permiso sin vencimiento: gestionan Repuestos sin renovar las 24 h."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        if not user_has_permission(request.user, "action.spare_parts.manage_24h_permissions"):
+            raise PermissionDenied("No autorizado")
+        rows = q(
+            """
+            SELECT u.id, COALESCE(u.nombre, '') AS nombre, COALESCE(u.email, '') AS email
+              FROM users u
+              JOIN user_permission_overrides o ON o.user_id = u.id
+             WHERE o.permission_code = 'action.spare_parts.manage_permanent'
+               AND LOWER(BTRIM(o.effect)) = 'allow'
+               AND u.activo
+               AND LOWER(BTRIM(u.rol)) = 'tecnico'
+             ORDER BY u.nombre, u.id
+            """,
+            [],
+        ) or []
+        return Response(rows)
 
 
 class RepuestosCompraMovimientoView(APIView):

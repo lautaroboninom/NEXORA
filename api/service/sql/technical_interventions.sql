@@ -1,3 +1,6 @@
+-- El indicador de partida define si la identificación del repuesto instalado es obligatoria.
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS bejerman_controla_partida BOOLEAN;
+
 CREATE TABLE IF NOT EXISTS technical_work_catalog (
   id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   nombre TEXT NOT NULL CHECK (BTRIM(nombre) <> ''),
@@ -61,10 +64,12 @@ CREATE TABLE IF NOT EXISTS technical_intervention_items (
   repuesto_id INTEGER NULL REFERENCES catalogo_repuestos(id),
   cantidad_prevista NUMERIC(10,2) NOT NULL CHECK (cantidad_prevista > 0),
   cantidad_realizada NUMERIC(10,2) NOT NULL DEFAULT 0 CHECK (cantidad_realizada >= 0),
+  lote_numero_serie TEXT NOT NULL DEFAULT '',
   observaciones TEXT NOT NULL DEFAULT '',
   CHECK ((tipo='trabajo' AND trabajo_id IS NOT NULL AND repuesto_id IS NULL)
       OR (tipo='repuesto' AND repuesto_id IS NOT NULL AND trabajo_id IS NULL))
 );
+ALTER TABLE technical_intervention_items ADD COLUMN IF NOT EXISTS lote_numero_serie TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_technical_items_ingreso ON technical_intervention_items(ingreso_id);
 -- Lo que la migración desde los textos anteriores dejó para revisar; no se imprime en documentos.
 ALTER TABLE technical_interventions ADD COLUMN IF NOT EXISTS notas_migracion TEXT NOT NULL DEFAULT '';

@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import ComboInput from "../components/ComboInput";
 import { useAuth } from "../context/AuthContext";
 import { normalizeRole } from "../lib/authz";
 import { can, PERMISSION_CODES } from "../lib/permissions";
@@ -33,7 +34,8 @@ import RepuestoGestionModal from "../components/RepuestoGestionModal.jsx";
 import RepuestosOperaciones from "../components/RepuestosOperaciones.jsx";
 import RepuestosMovimientosTabla from "../components/RepuestosMovimientosTabla.jsx";
 import { RepuestosFiltros, RepuestosSincronizacion, RepuestoEstado, RepuestoStockResumen } from "../components/RepuestosInventario.jsx";
-import { cantidadRepuesto, getInventarioRepuestos, stockRepuesto } from "../lib/repuestos-api";
+import { cantidadRepuesto, getInventarioRepuestos, getRepuestosResponsables, stockRepuesto } from "../lib/repuestos-api";
+import { equiposSinCubrir, hayEquiposYaAgregados, motivoEquipoCubierto } from "../lib/repuestos-equipos";
 import {
   codigoOficialRepuesto,
   cumpleDepositoRepuesto,
@@ -205,11 +207,42 @@ const COST_CURRENCY_OPTIONS = [
  *   return <Repuestos />;
  * }
  */
+function numeroOpcional(value) {
+  if (value == null || String(value).trim() === "") return null;
+  const n = Number(String(value).replace(",", "."));
+  return Number.isFinite(n) ? n : null;
+}
+
+// Calcula costo en ARS, multiplicador y precio de venta con lo que se está editando,
+// con la misma cuenta que el backend, para verlos sin tener que guardar.
+function previsualizarPrecio({ draft, data, config, usarDraftCosto, usarDraftMult }) {
+  const moneda = (usarDraftCosto ? draft?.costo_moneda : data?.costo_moneda) || "USD";
+  const valor = numeroOpcional(usarDraftCosto ? draft?.costo_valor : data?.costo_valor);
+  let costoArs = numeroOpcional(data?.costo_ars);
+  if (usarDraftCosto) {
+    if (valor == null) costoArs = null;
+    else if (moneda === "ARS") costoArs = valor;
+    else {
+      const dolar = numeroOpcional(config?.dolar_ars);
+      costoArs = dolar != null ? valor * dolar : null;
+    }
+    if (costoArs != null) costoArs = Math.round(costoArs * 100) / 100;
+  }
+  let mult = numeroOpcional(data?.multiplicador_aplicado);
+  if (usarDraftMult) {
+    mult = numeroOpcional(draft?.multiplicador) ?? numeroOpcional(config?.multiplicador_general);
+  }
+  const precio =
+    costoArs != null && mult != null ? Math.round(costoArs * mult * 100) / 100 : null;
+  return { costoArs, mult, precio };
+}
+
 export default function Repuestos() {
   const { user } = useAuth();
   const role = normalizeRole(user?.rol);
   const isTech = role === "tecnico";
-  const hasManagePermission = can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE);
+  const permanentTech = isTech && can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE_PERMANENT);
+  const hasManagePermission = can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE) || permanentTech;
   const canManage24hPermissions = can(
     user,
     PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE_24H_PERMISSIONS,
@@ -226,6 +259,7 @@ export default function Repuestos() {
   const [depositoFiltro, setDepositoFiltro] = useState("");
   const [operacionesKey, setOperacionesKey] = useState(0);
   const [disponibilidadFiltro, setDisponibilidadFiltro] = useState("");
+  const [estadoFicha, setEstadoFicha] = useState("activo");
   const [gestion, setGestion] = useState(null);
   const [compraInitialItem, setCompraInitialItem] = useState(null);
   const [sort, setSort] = useState("");
@@ -249,6 +283,8 @@ export default function Repuestos() {
   const [permSaving, setPermSaving] = useState(false);
   const [permForm, setPermForm] = useState({ tecnico_id: "" });
   const [tecnicos, setTecnicos] = useState([]);
+  const [responsables, setResponsables] = useState(null);
+  const [altaBejermanHabilitada, setAltaBejermanHabilitada] = useState(false);
   const [proveedores, setProveedores] = useState([]);
   const [subrubros, setSubrubros] = useState([]);
   const [subrubrosLoading, setSubrubrosLoading] = useState(false);
@@ -314,12 +350,12 @@ export default function Repuestos() {
   const equipOptionsLoadingUi =
     equipOptionsLoading || (!equipOptionsAll.length && !equipOptionsErr);
 
-  function filterEquipOptions(input) {
+  // Lo ya agregado a ese repuesto, y todo lo que cuelga de ello, deja de ofrecerse.
+  function filterEquipOptions(input, lineas) {
     const needle = normalizeEquipoToken(input);
-    if (!needle) return equipOptionsIndex.map((opt) => opt.raw);
-    return equipOptionsIndex
-      .filter((opt) => opt.norm.includes(needle))
-      .map((opt) => opt.raw);
+    const raws = equiposSinCubrir(equipOptionsIndex.map((opt) => opt.raw), lineas);
+    if (!needle) return raws;
+    return raws.filter((raw) => normalizeEquipoToken(raw).includes(needle));
   }
 
   const activePerm = useMemo(() => {
@@ -332,9 +368,11 @@ export default function Repuestos() {
   // El técnico habilitado por 24 h, o sin vencimiento desde sus permisos, edita la sección igual
   // que jefatura. Los costos siguen atados a su propio permiso y habilitar o revocar permisos de
   // 24 h queda en jefatura.
-  const permanentTech = isTech && can(user, PERMISSION_CODES.ACTION_SPARE_PARTS_MANAGE_PERMANENT);
   const canManage =
-    hasManagePermission && (["jefe", "jefe_veedor", "jefe_suplente"].includes(role) || !!activePerm || permanentTech);
+    permanentTech || (
+      hasManagePermission &&
+      (["jefe", "jefe_veedor", "jefe_suplente"].includes(role) || !!activePerm)
+    );
   const canEditCost = canManage && canSeeCosts;
   const canManageSubrubros = canManage;
   const canViewCambios = canManage;
@@ -374,6 +412,7 @@ export default function Repuestos() {
           offset,
           order: orderBy,
           dir: orderDir,
+          estado_ficha: estadoFicha,
         });
         const batch = Array.isArray(rows) ? rows : [];
         all.push(...batch);
@@ -410,6 +449,12 @@ export default function Repuestos() {
       setTecnicos(rows || []);
     } catch {
       setTecnicos([]);
+    }
+    try {
+      const rows = await getRepuestosResponsables();
+      setResponsables(Array.isArray(rows) ? rows : []);
+    } catch {
+      setResponsables(null);
     }
   }
 
@@ -692,7 +737,7 @@ export default function Repuestos() {
 
   useEffect(() => {
     loadRepuestos();
-  }, [orderBy, orderDir]);
+  }, [orderBy, orderDir, estadoFicha]);
 
   useEffect(() => {
     loadPermisos();
@@ -1074,6 +1119,16 @@ export default function Repuestos() {
     }
   }
 
+  async function handleReactivarRepuesto(id) {
+    if (!canManage) return;
+    try {
+      setErr(""); setMsg("");
+      await patchRepuesto(id, { activo: true });
+      await loadRepuestos();
+      setMsg("Repuesto habilitado en NEXORA");
+    } catch (e) { setErr(e?.message || "No se pudo habilitar el repuesto"); }
+  }
+
   async function handleDeleteRepuesto(id) {
     if (!canDelete) return;
     const ficha = items.find((item) => item.id === id);
@@ -1194,7 +1249,7 @@ export default function Repuestos() {
       {err && <div className="bg-red-100 text-red-700 p-2 rounded mb-2">{err}</div>}
       {msg && <div className="bg-green-100 text-green-700 p-2 rounded mb-2">{msg}</div>}
 
-      <RepuestosSincronizacion canManage={canManage} onUpdated={loadRepuestos} />
+      <RepuestosSincronizacion canManage={canManage} onUpdated={loadRepuestos} onEstado={(value) => setAltaBejermanHabilitada(!!value?.alta_enabled)} />
       <RepuestosOperaciones canManage={canManage} items={items} onUpdated={loadRepuestos} refreshKey={operacionesKey} />
       <details className="mb-4 rounded-xl border border-slate-200 bg-white px-4 pt-3">
         <summary className="mb-3 cursor-pointer text-sm font-medium text-slate-600">Configuración comercial y permisos de edición</summary>
@@ -1264,6 +1319,20 @@ export default function Repuestos() {
           mínimos, multiplicadores, proveedores, subrubros y configuración comercial. Los costos
           dependen de su permiso propio.
         </p>
+        {canManage24hPermissions && (
+          <p className="text-xs text-gray-600 mb-3">
+            Para asignar un responsable sin vencimiento, abrí Usuarios, elegí al técnico y entrá en
+            «Editar permisos». En Repuestos, permití «Gestionar repuestos y stock sin vencimiento
+            (técnicos)» y guardá los cambios. El permiso de costos se asigna por separado.
+          </p>
+        )}
+        {canManage24hPermissions && Array.isArray(responsables) && (
+          <p className="text-xs text-gray-700 mb-3">
+            {responsables.length
+              ? `Responsables sin vencimiento: ${responsables.map((row) => row.nombre || row.email).join(", ")}.`
+              : "Todavía no hay técnicos con el permiso sin vencimiento."}
+          </p>
+        )}
         {permisosErr && (
           <div className="bg-red-100 text-red-700 p-2 rounded mb-2">
             {permisosErr}
@@ -1346,7 +1415,11 @@ export default function Repuestos() {
           </div>
         ) : (
           <div className="text-sm text-gray-700">
-            {activePerm ? (
+            {permanentTech && canManage ? (
+              <div className="flex items-center gap-2">
+                <Chip tone="green">Edición habilitada sin vencimiento</Chip>
+              </div>
+            ) : activePerm && canManage ? (
               <div className="flex items-center gap-2">
                 <Chip tone="green">Edición habilitada</Chip>
                 <span>Vence {formatTs(activePerm.expires_at)}</span>
@@ -1364,6 +1437,11 @@ export default function Repuestos() {
       </details>
 
       <div className="border rounded p-3">
+        <label className="mb-3 block text-sm font-medium text-slate-700">Estado de ficha
+          <select className="ml-2 rounded-lg border px-3 py-2" value={estadoFicha} onChange={(event) => setEstadoFicha(event.target.value)}>
+            <option value="activo">Habilitados</option><option value="inactivo">Inhabilitados</option>
+          </select>
+        </label>
         <RepuestosFiltros q={q} setQ={setQ} tipo={tipoFiltro} setTipo={setTipoFiltro} equipo={equipo} setEquipo={setEquipo} subrubro={subrubroFiltro} setSubrubro={setSubrubroFiltro} deposito={depositoFiltro} setDeposito={setDepositoFiltro} disponibilidad={disponibilidadFiltro} setDisponibilidad={setDisponibilidadFiltro} subrubros={subrubros} equipos={equiposFiltro} count={filtered.length} total={items.length} loading={loading} onReload={loadRepuestos} onExport={exportRepuestosXLSX} />
         <p className="mb-4 text-xs text-slate-500">Nuevos: el stock legal es el de Bejerman (VAL y SAR); el disponible descuenta las reservas de NEXORA y las salidas pendientes, y suma los ajustes por conteo que todavía no se registraron. Un conteo con diferencia genera una entrada o salida en Bejerman por conteo físico. Usados: el stock está sólo en NEXORA, en el taller, y el conteo lo actualiza.</p>
 
@@ -1514,14 +1592,14 @@ export default function Repuestos() {
             className="mb-3"
           />
           <MobileDataList>
-            {filtered.map((it) => <MobileDataCard key={it.id} className="space-y-3">
+            {filtered.map((it) => it.activo === false ? <MobileDataCard key={it.id} className="space-y-3"><div className="font-semibold">{it.nombre}</div><div className="font-mono text-xs">{codigoOficialRepuesto(it)}</div><RepuestoEstado item={it} />{it.bejerman_codigo ? <p className="text-xs text-amber-800">Ficha vinculada: revisá su estado en Bejerman.</p> : canManage && <button type="button" className="rounded-lg border px-3 py-2 text-sm text-blue-700" onClick={() => handleReactivarRepuesto(it.id)}>Habilitar en NEXORA</button>}</MobileDataCard> : <MobileDataCard key={it.id} className="space-y-3">
               <div><div className="font-mono text-xs text-slate-500">{codigoOficialRepuesto(it)}{it.bejerman_codigo && it.bejerman_codigo !== it.codigo && <div className="mt-1 text-[11px] text-slate-400">Ficha: {it.codigo}</div>}</div><div className="font-semibold text-slate-900">{it.nombre}</div><div className="mt-1 text-xs text-slate-500">{it.subrubro_nombre || "Sin subrubro"}</div><div className="mt-2"><RepuestoEstado item={it} /></div></div>
               <RepuestoStockResumen item={it} deposito={depositoFiltro} />
               {parseEquipoLines(it.estado).length > 0 && <p className="text-xs text-slate-500">Compatible: {parseEquipoLines(it.estado).join(" · ")}</p>}
               <div className="flex flex-wrap gap-2">
                 {canManage && !esRepuestoUsado(it) && it.bejerman_vinculado && <button type="button" className="rounded-lg border border-blue-200 px-3 py-2 text-sm text-blue-700" onClick={() => { setCompraInitialItem(it); setCompraOpen(true); }}>Registrar compra</button>}
                 {canEditStock && (esRepuestoUsado(it) || it.bejerman_vinculado) && <button type="button" className="rounded-lg border px-3 py-2 text-sm" onClick={() => setGestion({ item: it, mode: "conteo" })}>Registrar conteo</button>}
-                {canManage && !esRepuestoUsado(it) && !it.bejerman_vinculado && <button type="button" className="rounded-lg border border-amber-200 px-3 py-2 text-sm text-amber-800" onClick={() => setGestion({ item: it, mode: "vinculo" })}>Vincular código</button>}
+                {canManage && !esRepuestoUsado(it) && !it.bejerman_vinculado && <button type="button" className="rounded-lg border border-amber-200 px-3 py-2 text-sm text-amber-800" onClick={() => setGestion({ item: it, mode: "vinculo" })}>{altaBejermanHabilitada ? "Vincular o crear en Bejerman" : "Vincular código"}</button>}
               </div>
               <details className="border-t pt-2 text-sm"><summary className="cursor-pointer text-blue-700">Datos del repuesto</summary><dl className="mt-2 grid grid-cols-2 gap-2"><MobileDataField label="Número de parte" value={it.nro_parte || "—"} /><MobileDataField label="Mínimo" value={cantidadRepuesto(it.stock_min)} /><MobileDataField label={esRepuestoUsado(it) ? "Actualizado" : "Sincronizado"} value={formatTs(it.sincronizado_at)} />{it.lote_mas_antiguo && <MobileDataField label="Lote más antiguo" value={`${it.lote_mas_antiguo.partida} · ${fechaLote(it.lote_mas_antiguo.fecha_vto_ingreso) || "sin fecha"}`} />}</dl>{(it.stock_depositos || []).map((row) => <div key={row.deposito} className="mt-3 rounded-lg bg-slate-50 p-2"><div className="mb-1 text-xs font-semibold">{etiquetaDeposito(row.deposito)}</div><RepuestoStockResumen item={it} deposito={row.deposito} compact /></div>)}</details>
             </MobileDataCard>)}
@@ -1540,22 +1618,34 @@ export default function Repuestos() {
             </thead>
             <tbody>
               {filtered.map((it) => {
+                if (it.activo === false) return <tr key={it.id} className="border-t"><td className="p-3 font-mono text-xs">{codigoOficialRepuesto(it)}</td><td className="p-3 font-semibold">{it.nombre}</td><td className="p-3"><RepuestoEstado item={it} /></td><td></td><td className="p-3 text-right">{it.bejerman_codigo ? <span className="text-xs text-amber-800">Revisá su estado en Bejerman</span> : canManage && <button type="button" className="text-blue-700 underline" onClick={() => handleReactivarRepuesto(it.id)}>Habilitar en NEXORA</button>}</td></tr>;
                 const draft = drafts[it.id] || {};
                 const isOpen = openId === it.id;
                 const detail = detalles[it.id] || {};
                 const detailTab = detail.tab || "detalle";
                 const detailDraft = detail.draft || {};
+                const precioPreview = previsualizarPrecio({
+                  draft: detailDraft,
+                  data: detail.data,
+                  config,
+                  usarDraftCosto: canEditCost,
+                  usarDraftMult: canManage,
+                });
                 const proveedoresDraft = detail.proveedoresDraft || [];
                 const equipoInput = detail.equipoInput || "";
                 const equipDropdownOpen = equipOpenId === it.id;
+                const equipoLines = parseEquipoLines(detailDraft.estado);
                 const equipoSuggestions = equipDropdownOpen
-                  ? filterEquipOptions(equipoInput)
+                  ? filterEquipOptions(equipoInput, equipoLines)
                   : [];
                 const equipoSuggestionsTop = equipoSuggestions.slice(0, 200);
-                const equipoMatch = equipoInput
+                const equipoEscrito = equipoInput
                   ? equipOptionsMap.get(normalizeEquipoToken(equipoInput))
                   : null;
-                const equipoLines = parseEquipoLines(detailDraft.estado);
+                const equipoYaAgregado = equipoEscrito ? motivoEquipoCubierto(equipoEscrito, equipoLines) : "";
+                const equipoMatch = equipoYaAgregado ? null : equipoEscrito;
+                const equipoSoloAgregados = equipDropdownOpen && !equipoSuggestionsTop.length
+                  && hayEquiposYaAgregados(equipOptionsAll, equipoLines, equipoInput);
                 const detailFieldsToCheck = canEditDetalle ? DETAIL_FIELDS : [];
                 const detailHasChanges =
                   (canEditDetalle &&
@@ -1580,7 +1670,7 @@ export default function Repuestos() {
                       <td className="p-3 align-top"><button type="button" className="text-left font-semibold text-slate-900 hover:text-blue-700" onClick={() => toggleDetalle(it.id)} aria-expanded={isOpen}>{it.nombre}</button><div className="mt-1 text-xs text-slate-500">{it.subrubro_nombre || "Sin subrubro"}{it.nro_parte ? ` · N.º de parte: ${it.nro_parte}` : ""}</div>{it.lote_mas_antiguo && <div className="mt-1 text-xs text-slate-500">Lote más antiguo: {it.lote_mas_antiguo.partida} · {fechaLote(it.lote_mas_antiguo.fecha_vto_ingreso) || "sin fecha"} ({it.lote_mas_antiguo.deposito})</div>}<div className="mt-2"><RepuestoEstado item={it} /></div></td>
                       <td className="p-3 align-top"><RepuestoStockResumen item={it} deposito={depositoFiltro} /><div className="mt-2 text-[11px] text-slate-400">{it.bejerman_vinculado || esRepuestoUsado(it) ? formatTs(stockRepuesto(it, depositoFiltro).sincronizado_at || it.sincronizado_at) : ""}</div></td>
                       <td className="p-3 align-top">{canManage ? <><input aria-label={`Stock mínimo de ${it.nombre}`} type="number" min="0" step="1" className="w-20 rounded-lg border px-2 py-1 text-right" value={draft.stock_min ?? it.stock_min ?? ""} onChange={(e) => updateDraft(it.id, "stock_min", e.target.value)} />{hasChanges(it) && <button className="mt-1 block text-xs text-blue-700 underline" type="button" onClick={() => saveRow(it)}>Guardar mínimo</button>}</> : cantidadRepuesto(it.stock_min)}</td>
-                      <td className="p-3 align-top"><div className="flex flex-col items-end gap-2"><button type="button" className="text-xs text-blue-700 hover:underline" onClick={() => toggleDetalle(it.id)}>{isOpen ? "Cerrar detalle" : "Ver detalle"}</button>{canManage && !esRepuestoUsado(it) && it.bejerman_vinculado && <button className="rounded-lg border border-blue-200 px-3 py-1.5 text-xs font-medium text-blue-700" type="button" onClick={() => { setCompraInitialItem(it); setCompraOpen(true); }}>Registrar compra</button>}{canEditStock && (esRepuestoUsado(it) || it.bejerman_vinculado) && <button className="text-xs text-slate-600 hover:underline" type="button" onClick={() => setGestion({ item: it, mode: "conteo" })}>Registrar conteo</button>}{canManage && !esRepuestoUsado(it) && !it.bejerman_vinculado && <button className="rounded-lg border border-amber-200 px-3 py-1.5 text-xs text-amber-800" type="button" onClick={() => setGestion({ item: it, mode: "vinculo" })}>Vincular código</button>}</div></td>
+                      <td className="p-3 align-top"><div className="flex flex-col items-end gap-2"><button type="button" className="text-xs text-blue-700 hover:underline" onClick={() => toggleDetalle(it.id)}>{isOpen ? "Cerrar detalle" : "Ver detalle"}</button>{canManage && !esRepuestoUsado(it) && it.bejerman_vinculado && <button className="rounded-lg border border-blue-200 px-3 py-1.5 text-xs font-medium text-blue-700" type="button" onClick={() => { setCompraInitialItem(it); setCompraOpen(true); }}>Registrar compra</button>}{canEditStock && (esRepuestoUsado(it) || it.bejerman_vinculado) && <button className="text-xs text-slate-600 hover:underline" type="button" onClick={() => setGestion({ item: it, mode: "conteo" })}>Registrar conteo</button>}{canManage && !esRepuestoUsado(it) && !it.bejerman_vinculado && <button className="rounded-lg border border-amber-200 px-3 py-1.5 text-xs text-amber-800" type="button" onClick={() => setGestion({ item: it, mode: "vinculo" })}>{altaBejermanHabilitada ? "Vincular o crear en Bejerman" : "Vincular código"}</button>}</div></td>
                     </tr>
                     {isOpen && (
                       <tr className="border-t">
@@ -1691,7 +1781,7 @@ export default function Repuestos() {
                                               />
                                             </div>
                                             <div className="text-xs text-gray-400">
-                                              Equiv. ARS: {formatMoney(detail.data?.costo_ars)}
+                                              Equiv. ARS: {formatMoney(precioPreview.costoArs)}
                                             </div>
                                           </div>
                                         ) : (
@@ -1724,7 +1814,7 @@ export default function Repuestos() {
                                               }
                                             />
                                             <div className="text-xs text-gray-400">
-                                              Aplicado: {detail.data?.multiplicador_aplicado ?? "-"}
+                                              Aplicado: {precioPreview.mult ?? "-"}
                                             </div>
                                           </div>
                                         ) : (
@@ -1736,7 +1826,7 @@ export default function Repuestos() {
                                       <div className="border rounded p-2 bg-white">
                                         <div className="text-xs text-gray-500">Precio venta</div>
                                         <div className="font-medium">
-                                          {formatMoney(detail.data?.precio_venta)}
+                                          {formatMoney(precioPreview.precio ?? detail.data?.precio_venta)}
                                         </div>
                                       </div>
                                     </div>
@@ -1801,7 +1891,7 @@ export default function Repuestos() {
                                               if (!equipoInput.trim()) return;
                                               if (!equipoMatch) {
                                                 updateDetalleState(it.id, {
-                                                  equipoErr: "Seleccione un equipo de la lista.",
+                                                  equipoErr: equipoYaAgregado || "Seleccione un equipo de la lista.",
                                                 });
                                                 return;
                                               }
@@ -1817,7 +1907,7 @@ export default function Repuestos() {
                                               if (!equipoInput.trim()) return;
                                               if (!equipoMatch) {
                                                 updateDetalleState(it.id, {
-                                                  equipoErr: "Seleccione un equipo de la lista.",
+                                                  equipoErr: equipoYaAgregado || "Seleccione un equipo de la lista.",
                                                 });
                                                 return;
                                               }
@@ -1848,7 +1938,9 @@ export default function Repuestos() {
                                               !equipOptionsErr &&
                                               !equipoSuggestionsTop.length && (
                                                 <div className="p-2 text-xs text-gray-500">
-                                                  Sin resultados
+                                                  {equipoSoloAgregados
+                                                    ? "Los equipos que coinciden ya están agregados."
+                                                    : "Sin resultados"}
                                                 </div>
                                               )}
                                             {!equipOptionsLoadingUi &&
@@ -1990,23 +2082,19 @@ export default function Repuestos() {
                                   )}
                                   {canManage && (
                                     <>
-                                      <datalist id={`prov-list-${it.id}`}>
-                                        {proveedores.map((p) => (
-                                          <option key={p.id} value={p.nombre} />
-                                        ))}
-                                      </datalist>
                                       <div className="space-y-2">
                                         {proveedoresDraft.map((p, idx) => (
                                           <div key={`${p.proveedor_id || "n"}-${idx}`} className="grid grid-cols-1 md:grid-cols-6 gap-2 items-end">
                                             <div className="md:col-span-2">
                                               <label className="text-xs text-gray-500">Proveedor</label>
-                                              <input
-                                                className="border rounded p-2 w-full"
-                                                list={`prov-list-${it.id}`}
+                                              <ComboInput
                                                 value={p.proveedor_nombre || ""}
-                                                onChange={(e) =>
-                                                  updateProveedorDraft(it.id, idx, "proveedor_nombre", e.target.value)
+                                                options={proveedores.map((prov) => prov.nombre)}
+                                                onChange={(value) =>
+                                                  updateProveedorDraft(it.id, idx, "proveedor_nombre", value)
                                                 }
+                                                toggleLabel="Ver los proveedores"
+                                                emptyText="Ningún proveedor coincide con lo escrito."
                                               />
                                             </div>
                                             <div>
@@ -2115,7 +2203,7 @@ export default function Repuestos() {
       </div>
 
       <RepuestosCompraModal open={compraOpen} items={items} initialItem={compraInitialItem} onClose={() => { setCompraOpen(false); setCompraInitialItem(null); }} onRegistered={loadRepuestos} />
-      {gestion && <RepuestoGestionModal item={gestion.item} mode={gestion.mode} onClose={() => setGestion(null)} onUpdated={async (item) => { if (item?.id) applyItemUpdate(item); setOperacionesKey((value) => value + 1); setDetalles((prev) => { const next = { ...prev }; delete next[gestion.item.id]; return next; }); if (openId === gestion.item.id) setOpenId(null); await loadRepuestos(); }} />}
+      {gestion && <RepuestoGestionModal item={gestion.item} mode={gestion.mode} altaBejermanHabilitada={altaBejermanHabilitada} onClose={() => setGestion(null)} onUpdated={async (item) => { if (item?.id) applyItemUpdate(item); setOperacionesKey((value) => value + 1); setDetalles((prev) => { const next = { ...prev }; delete next[gestion.item.id]; return next; }); if (openId === gestion.item.id) setOpenId(null); await loadRepuestos(); }} />}
 
       {movimientosOpen && (
         <div

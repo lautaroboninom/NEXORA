@@ -2,7 +2,7 @@
 // tests, que corren con `node --test` sin el resolutor de Vite.
 import { RESOLUCION, estadoLabel, resolutionLabel } from "./constants.js";
 import { getDeviceSwapState } from "./device-swap.js";
-import { ingresoIdOf, isMgOwned } from "./ui-helpers.js";
+import { ingresoIdOf, isDemoReturn, isMgInactiveBySale, propiedadEquipoLabelOf } from "./ui-helpers.js";
 
 const CLOSED_STATES = new Set([
   "entregado",
@@ -50,10 +50,30 @@ export function normalizeReleaseValue(value) {
 }
 
 // Al equipo propio no se le ofrece la orden de salida: el patrimonio de MG BIO no se
-// libera, al terminar el taller vuelve a la estantería de alquiler (`rental_shelf.py`).
+// libera. Al terminar el taller el de alquiler vuelve a la estantería (`rental_shelf.py`) y
+// la devolución de una demo vuelve al depósito VAL para otra demo o para la venta.
+//
+// "Propio" es lo mismo que dice la hoja de servicio en «Propiedad»: no alcanza con
+// `isMgOwned`, porque una devolución de demo no tiene código MG y el ingreso sigue
+// mostrando al cliente que la devolvió (OS 29918). Si ya se vendió, vuelve a ser del
+// comprador y sí se libera.
+export function isCompanyOwnedEquipment(row = {}) {
+  return propiedadEquipoLabelOf(row) === "MG BIO";
+}
+
+// Espejo de `devolucion_demo_bloquea_salida` en service/release_gate.py: la devolución de
+// una demo no se libera, vuelve a VAL. Liberarla emitía un RSS a nombre del cliente que la
+// devolvió. Vendida, es del comprador y sale por el circuito de la venta.
+export const DEMO_RETURN_RELEASE_BLOCK =
+  "Devolución de demo: el equipo es de MG BIO y no se libera. Vuelve al depósito VAL para una demo nueva o para la venta.";
+
+export function isUnsoldDemoReturn(row = {}) {
+  return isDemoReturn(row) && !isMgInactiveBySale(row);
+}
+
 export function offersReleaseOrderOnApproval(row = {}) {
   const estado = normalizeReleaseValue(row?.estado);
-  return RELEASE_AFTER_APPROVAL_STATES.has(estado) && !isMgOwned(row);
+  return RELEASE_AFTER_APPROVAL_STATES.has(estado) && !isCompanyOwnedEquipment(row);
 }
 
 export function confirmApprovalPrintMessage(rowsOrRow) {
@@ -117,6 +137,10 @@ export function getReleaseFlow(row = {}, { canManageResolution = false } = {}) {
     blockedReason = "El equipo sigue derivado. Marcá la derivación como devuelta antes de liberarlo.";
   } else if (swap.releaseBlockedReason && !isReprint) {
     blockedReason = swap.releaseBlockedReason;
+  } else if (isUnsoldDemoReturn(row) && !isReprint) {
+    // Antes que el presupuesto, igual que el backend: con el presupuesto pendiente el
+    // mensaje de presupuesto empujaba a emitir uno para un equipo que no sale.
+    blockedReason = DEMO_RETURN_RELEASE_BLOCK;
   } else if (CLOSED_STATES.has(estado) && !isReprint) {
     blockedReason = `El equipo ya está en estado ${estadoLabel(estado)}.`;
   } else if (["presupuestado", "emitido"].includes(presupuesto) && !isReprint) {

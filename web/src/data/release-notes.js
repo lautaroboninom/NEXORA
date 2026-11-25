@@ -2,6 +2,52 @@
 // El mensaje viaja con la versión instalada y se muestra después de iniciar sesión.
 export const RELEASE_NOTES = [
   {
+    id: "2026.11.25.10",
+    date: "2026-11-25",
+    title: "Estado obligatorio de las fajas al ingresar un equipo",
+    intro: "Al ingresar un equipo, tenés que elegir si las fajas están «OK» o «Abiertas». Ninguna opción aparece preseleccionada.",
+    sections: [
+      {
+        title: "En Equipos en remito",
+        items: [
+          "Elegí «OK» o «Abiertas» antes de agregar cada equipo a la lista. La emisión del remito también exige que cada equipo tenga una opción elegida.",
+          "La lista muestra el estado seleccionado para que puedas revisarlo antes de emitir o registrar el remito.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.25.9",
+    date: "2026-11-25",
+    title: "Lotes y números de serie en la carga técnica",
+    intro: "Los técnicos pueden registrar la identificación de cada repuesto que cambian para conservar su trazabilidad junto con la reparación.",
+    sections: [
+      {
+        title: "En Repuestos cambiados",
+        items: [
+          "Cada repuesto tiene un campo «Lote o N.º de serie». Se puede completar siempre que haga falta.",
+          "Si el repuesto controla lote o número de serie, el dato es obligatorio antes de marcarlo como instalado.",
+          "La identificación queda incluida en los trabajos realizados de la orden.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.25.8",
+    date: "2026-11-25",
+    title: "Remitos de venta a consumidores finales",
+    intro: "Los remitos de las órdenes de entrega para clientes consumidores finales ya se emiten. Antes Bejerman los rechazaba con el aviso «Se ha superado el Máximo para Ajustar diferencias».",
+    sections: [
+      {
+        title: "En Órdenes de entrega",
+        items: [
+          "Si una orden quedó con ese aviso, tocá «Reintentar» y el remito se emite.",
+          "El total del remito y de la factura no cambia: el precio de cada renglón figura con el IVA incluido, como ya pasaba con los clientes exentos y monotributistas.",
+        ],
+      },
+    ],
+  },
+  {
     id: "2026.11.25.7",
     date: "2026-11-25",
     title: "Equipos con ficha que no se podían ingresar",
@@ -49,6 +95,91 @@ export const RELEASE_NOTES = [
     ],
   },
   {
+    id: "2026.11.25.5",
+    date: "2026-11-25",
+    title: "Listas de sugerencias más claras",
+    intro: "Las listas que se despliegan al escribir en un campo ahora se ven igual en todo el sistema: claras, legibles y con el texto completo.",
+    sections: [
+      {
+        title: "Dónde se nota",
+        items: [
+          "Partidas del presupuesto, clientes, marcas, accesorios, proveedores, equipos compatibles y puestos de Bejerman muestran una lista blanca debajo del campo, en lugar del globo oscuro que recortaba el texto.",
+          "La flecha al costado del campo abre la lista completa aunque ya haya algo cargado. Podés elegir con el mouse o con las flechas del teclado y Enter.",
+          "En las partidas se ve debajo de cada código cuál es la más antigua, su fecha y lo disponible.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.25.4",
+    date: "2026-11-25",
+    title: "Buscador al vincular un repuesto con Bejerman",
+    intro: "Para vincular un repuesto con su artículo de Bejerman ya no hace falta saber el código exacto: podés buscarlo por código o por descripción.",
+    sections: [
+      {
+        title: "En Repuestos",
+        items: [
+          "En «Vincular artículo de Bejerman» aparece el buscador, que arranca con el nombre del repuesto. Elegí el artículo de la lista y se completa el código.",
+          "Si un artículo ya está vinculado a otra ficha, la lista lo avisa y no permite elegirlo.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.25.3",
+    date: "2026-11-25",
+    title: "Costo actualizado de los repuestos en el presupuesto",
+    intro: "Si cambiaste el costo de un repuesto después de cargarlo en un presupuesto, ahora podés traer el costo nuevo sin volver a elegir el artículo.",
+    sections: [
+      {
+        title: "En la pestaña Presupuesto",
+        items: [
+          "Debajo del costo unitario de cada repuesto aparece «Usar costo actual»: toma el costo que tiene hoy el repuesto y recalcula el precio con su multiplicador.",
+          "Los presupuestos ya cargados conservan su costo hasta que uses ese botón, así un cambio en el catálogo no modifica presupuestos enviados.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.25.2",
+    date: "2026-11-25",
+    title: "Precio de venta de repuestos al instante",
+    intro: "En el detalle de un repuesto, el equivalente en pesos, el multiplicador aplicado y el precio de venta se actualizan mientras escribís el costo o el multiplicador.",
+    sections: [
+      {
+        title: "En Repuestos",
+        items: [
+          "Al cambiar la moneda, el costo o el multiplicador ves enseguida cómo queda el precio de venta, con la cotización del dólar configurada.",
+          "Los cambios se siguen guardando con «Guardar detalle»: si cerrás sin guardar, el repuesto queda como estaba.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.25.1",
+    date: "2026-11-25",
+    title: "Remito de ingreso de los equipos propios",
+    intro: "Un equipo de MG BIO ya no entra con RIS. Si vuelve de un alquiler entra con RDA, como hasta ahora; por cualquier otro motivo, entra con RDN.",
+    sections: [
+      {
+        title: "Al dar de alta el ingreso",
+        items: [
+          "Un equipo con número interno de MG BIO (MG, NM, NV o CE) que no figura vendido entra con RDN aunque el motivo sea reparación, service, control u otros.",
+          "La validación del remito lo indica al lado del comprobante: «RDN (equipo propio de MG BIO)».",
+          "Si el equipo figura alquilado y el motivo no es de alquiler, aparece un aviso: si vuelve de ese alquiler, elegí «reparación alquiler» o «baja alquiler» para que entre con RDA.",
+          "Los equipos vendidos, como los MG de NOVAMED, siguen entrando con RIS.",
+        ],
+      },
+      {
+        title: "Al registrar un remito hecho en Bejerman",
+        items: [
+          "Para un equipo propio se pide el RDN. Si se carga un RIS, la validación explica por qué no corresponde.",
+          "En Remitos, el filtro por tipo muestra el RDN como «Retorno demo o equipo propio».",
+        ],
+      },
+    ],
+  },
+  {
     id: "2026.11.19.4",
     date: "2026-11-19",
     title: "Bonificar reparaciones",
@@ -59,6 +190,83 @@ export const RELEASE_NOTES = [
         items: [
           "La opción está disponible aunque el equipo esté fuera de garantía.",
           "Al activarla, el presupuesto y su PDF quedan en $0; el costo neto de los repuestos sigue registrado.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.19.3",
+    date: "2026-11-19",
+    title: "Carga técnica más clara en el presupuesto",
+    intro: "En la pestaña Presupuesto se distingue la carga técnica actual del alcance guardado en la versión seleccionada.",
+    sections: [
+      {
+        title: "Consultar el alcance de la versión",
+        items: [
+          "Cuando la carga actual coincide con la guardada, se muestra una sola vez.",
+          "Si hay diferencias, podés desplegar el detalle que quedó asociado al presupuesto para comparar ambos alcances.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.19.2",
+    date: "2026-11-19",
+    title: "Historial de paradas y entregas",
+    intro: "En Hoja de ruta, el botón Historial permite consultar las paradas anteriores y revisar sus entregas, cancelaciones y reprogramaciones.",
+    sections: [
+      {
+        title: "Consultar lo realizado",
+        items: [
+          "Buscá por cliente, tarea, dirección u orden vinculada y filtrá por fecha programada o estado.",
+          "Cada parada muestra cuándo se completó y quién la confirmó. El detalle permite revisar los cambios registrados, sus fechas y sus responsables.",
+          "Las paradas canceladas y reprogramadas también quedan disponibles para consulta.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.19.1",
+    date: "2026-11-19",
+    title: "Paradas atrasadas en Hoja de ruta",
+    intro: "Las paradas pendientes de días anteriores aparecen primero en el recorrido de hoy, con la fecha prevista y los días de atraso.",
+    sections: [
+      {
+        title: "Seguimiento del recorrido",
+        items: [
+          "Las paradas siguen visibles hasta que se completen, cancelen o reprogramen. Las reprogramadas muestran una marca en la nueva fecha.",
+          "Si Recepción ya registró la entrega, la parada lo indica y Logística puede confirmar la visita cuando corresponda.",
+          "Al confirmar una entrega desde Logística, también se registra en la orden vinculada.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.18.1",
+    date: "2026-11-18",
+    title: "Repuestos: fichas inhabilitadas y responsable sin vencimiento",
+    intro: "En Repuestos se pueden ver y volver a habilitar las fichas inhabilitadas, y queda a la vista quién gestiona la sección sin renovar el permiso de 24 h.",
+    sections: [
+      {
+        title: "Fichas inhabilitadas",
+        items: [
+          "El filtro «Estado de ficha» muestra los repuestos habilitados o los inhabilitados.",
+          "Las fichas creadas en NEXORA se vuelven a habilitar con «Habilitar en NEXORA» y el cambio queda en el historial.",
+          "Las fichas vinculadas con Bejerman se revisan en Bejerman antes de habilitarlas.",
+        ],
+      },
+      {
+        title: "Responsable de repuestos e inventario",
+        items: [
+          "Para no renovar el permiso de 24 h todos los días, en Usuarios → «Editar permisos» → Repuestos asigná al técnico «Gestionar repuestos y stock sin vencimiento (técnicos)».",
+          "El panel de permisos de edición de Repuestos muestra quiénes tienen ese permiso, y el técnico ve «Edición habilitada sin vencimiento».",
+          "Ese permiso alcanza por sí solo para gestionar fichas, compras y vínculos con Bejerman. Los costos siguen con su permiso propio.",
+        ],
+      },
+      {
+        title: "Nuevos y usados en los buscadores",
+        items: [
+          "En la carga técnica y en el presupuesto, cada repuesto muestra en gris, al lado del nombre, si es (nuevo) o (usado). Así se distinguen dos fichas que se llaman igual.",
         ],
       },
     ],

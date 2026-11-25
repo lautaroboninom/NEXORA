@@ -12,7 +12,9 @@ from ..route_sheet import (
     complete_route_stop,
     create_route_location,
     create_route_stop,
+    get_route_stop_history,
     list_route_locations,
+    list_route_stop_history,
     list_route_stops,
     list_suggested_delivery_orders,
     postpone_route_stop,
@@ -50,6 +52,22 @@ class RouteSheetView(RouteSheetPermissionMixin, APIView):
         try:
             return Response(create_route_stop(request.data or {}, _actor_id(request)), status=status.HTTP_201_CREATED)
         except Exception as exc:
+            return _error_response(exc)
+
+
+class RouteSheetHistoryView(RouteSheetPermissionMixin, APIView):
+    def get(self, request):
+        try:
+            return Response(list_route_stop_history(request.query_params))
+        except RouteSheetError as exc:
+            return _error_response(exc)
+
+
+class RouteSheetHistoryDetailView(RouteSheetPermissionMixin, APIView):
+    def get(self, request, stop_id):
+        try:
+            return Response(get_route_stop_history(stop_id))
+        except RouteSheetError as exc:
             return _error_response(exc)
 
 

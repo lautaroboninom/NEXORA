@@ -57,7 +57,7 @@ SCREENSHOTS = {
     "service_presupuesto": {
         "file": SCREENSHOT_DIR / "service_presupuesto.png",
         "route": "/ingresos/6?tab=presupuesto",
-        "wait_text": "Emitir presupuesto",
+        "wait_text": "Total con IVA",
         "delay": 1.1,
         "crop": (0.02, 0.06, 0.98, 0.9),
     },

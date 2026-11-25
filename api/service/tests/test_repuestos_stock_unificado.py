@@ -32,9 +32,11 @@ def stock_row(code="001-ABC", deposit="VAL", real="10.25", **fields):
 
 
 class RepuestosCodigoProvisionalTests(SimpleTestCase):
-    def test_alta_asigna_codigo_por_subrubro_y_registra_origen(self):
+    def alta(self, ocupados=None, numeros_side_effect=None):
         request = SimpleNamespace(data={"subrubro_codigo": "1501", "nombre": "Placa"},
                                   user=SimpleNamespace(id=9))
+        numeros = patch.object(repuestos_views, "_numeros_bejerman", return_value=ocupados or [],
+                               side_effect=numeros_side_effect)
         with patch.object(repuestos_views, "require_roles"), \
                 patch.object(repuestos_views, "user_has_permission", return_value=True), \
                 patch.object(repuestos_views, "_can_manage_repuestos", return_value=True), \
@@ -42,15 +44,44 @@ class RepuestosCodigoProvisionalTests(SimpleTestCase):
                 patch.object(repuestos_views, "stock_lock", return_value=nullcontext()), \
                 patch.object(repuestos_views.transaction, "atomic", return_value=nullcontext()), \
                 patch.object(repuestos_views, "_lock_subrubro", return_value={"codigo": "1501"}), \
-                patch.object(repuestos_views, "_get_next_subrubro_num", return_value=3), \
+                numeros as leer, \
+                patch.object(repuestos_views, "_get_next_subrubro_num", return_value=3) as siguiente, \
                 patch.object(repuestos_views, "exec_returning", return_value=42) as insert, \
                 patch.object(repuestos_views, "exec_void"), \
                 patch.object(repuestos_views, "_log_repuesto_cambio") as log, \
                 patch.object(repuestos_views, "_load_repuesto_detail", return_value={"id": 42}):
             result = repuestos_views.RepuestosView().post(request)
+        return result, leer, siguiente, insert, log
+
+    def test_alta_asigna_codigo_por_subrubro_y_registra_origen(self):
+        result, _, _, insert, log = self.alta()
         self.assertEqual(result.status_code, 201)
         self.assertEqual(insert.call_args.args[1][0], "1501003")
         self.assertEqual(log.call_args.args[:6], (42, "1501003", "alta_provisoria", None, "Placa", 9))
+
+    def test_alta_saltea_los_numeros_que_ya_usa_bejerman(self):
+        result, leer, siguiente, _, _ = self.alta(ocupados=[1, 2, 4])
+        self.assertEqual(result.status_code, 201)
+        leer.assert_called_once_with("1501")
+        siguiente.assert_called_once_with("1501", [1, 2, 4])
+
+    def test_sin_maestro_de_bejerman_no_se_inventa_un_codigo(self):
+        from rest_framework.exceptions import ValidationError
+        with self.assertRaises(ValidationError):
+            self.alta(numeros_side_effect=ValidationError("No se pudo leer el maestro de artículos de Bejerman: sin conexión"))
+
+    def test_numeros_de_bejerman_son_los_del_subrubro(self):
+        articulos = [{"codigo": "1208002"}, {"codigo": " 1208062 "}, {"codigo": "1209001"}, {"codigo": "120800"},
+                     {"codigo": "ME061"}, {"codigo": "1208-01"}, {"codigo": None}]
+        with patch("service.repuestos_vinculo.maestro_reciente", return_value=(articulos, [])):
+            self.assertEqual(repuestos_views._numeros_bejerman("1208"), [2, 62])
+
+    def test_el_siguiente_numero_tambien_descarta_los_de_bejerman(self):
+        with patch.object(repuestos_views, "q", return_value={"num": 19}) as consulta:
+            self.assertEqual(repuestos_views._get_next_subrubro_num("1208", [2, 62]), 19)
+        sql, params = consulta.call_args.args[:2]
+        self.assertIn("UNNEST", sql)
+        self.assertEqual(params, ["1208", [2, 62]])
 
 
 class RepuestosCatalogoSeguroTests(SimpleTestCase):

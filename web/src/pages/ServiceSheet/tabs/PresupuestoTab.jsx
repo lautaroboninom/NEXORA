@@ -5,11 +5,13 @@ import { getQuotePdfInfo, resolveApiUrl } from "../../../lib/api";
 import RejectedBudgetChargeModal from "../../../components/RejectedBudgetChargeModal";
 import AnularPresupuestoModal from "../../../components/AnularPresupuestoModal";
 import RepuestoCreateModal from "../../../components/RepuestoCreateModal";
+import ComboInput from "../../../components/ComboInput";
 import GarantiaNotice from "../GarantiaNotice";
 import { useAuth } from "../../../context/AuthContext";
 import { normalizeRole } from "../../../lib/authz";
 import { can, PERMISSION_CODES } from "../../../lib/permissions";
-import { formatDateTime as formatDateTimeHelper, isMgOwned } from "../../../lib/ui-helpers";
+import { formatDateTime as formatDateTimeHelper, isDemoReturn, isMgOwned } from "../../../lib/ui-helpers";
+import { etiquetaTipoArticulo } from "../../../lib/repuestos-inventario";
 import {
   getQuote,
   postQuoteItem,
@@ -115,6 +117,20 @@ function avisoCobranzasMessage(aviso) {
   };
 }
 
+function Section({ title, actions, children }) {
+  return (
+    <section className="mb-4 rounded-lg border border-slate-200 bg-white p-4">
+      {(title || actions) ? (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          {title ? <h3 className="font-semibold text-slate-800">{title}</h3> : null}
+          {actions}
+        </div>
+      ) : null}
+      {children}
+    </section>
+  );
+}
+
 function StockAssignment({ item, deposito, partida, disabled, onDepositChange, onPartidaChange, onBlur }) {
   const stock = item.stock;
   // Los usados no existen en Bejerman: su único depósito es el taller de NEXORA.
@@ -123,7 +139,6 @@ function StockAssignment({ item, deposito, partida, disabled, onDepositChange, o
   const depositStock = stock?.stock_depositos?.find((row) => row.deposito === depositoEfectivo);
   const available = depositStock?.disponible;
   const shortage = available != null && Number(item.qty) > Number(available) && Number(item.qty) > 0;
-  const listId = `partidas-presupuesto-${item.id || "nuevo"}-${depositoEfectivo}`;
   // Bejerman devuelve los lotes ordenados del más viejo al más nuevo (vencimiento o ingreso).
   const lotes = (depositStock?.partidas || []).filter((lot) => Number(lot.disponible ?? 0) > 0);
   const fechaLote = (value) => (value ? String(value).slice(0, 10).split("-").reverse().join("/") : "sin fecha");
@@ -139,8 +154,21 @@ function StockAssignment({ item, deposito, partida, disabled, onDepositChange, o
       </select>
       {!usado && (stock?.controla_partida || partida) ? (
         <>
-          <input className="w-full rounded border p-1" aria-label={`Partida de ${item.descripcion || "repuesto"}`} placeholder="Seleccionar o ingresar partida" list={listId} value={partida || ""} onChange={onPartidaChange} onBlur={onBlur} disabled={disabled} />
-          <datalist id={listId}>{lotes.map((lot, index) => <option key={lot.partida} value={lot.partida}>{`${index === 0 ? "Más antigua · " : ""}Vto./ingreso ${fechaLote(lot.fecha_vto_ingreso)} · Disponible: ${lot.disponible ?? "sin datos"}`}</option>)}</datalist>
+          <ComboInput
+            inputClassName="rounded border p-1"
+            aria-label={`Partida de ${item.descripcion || "repuesto"}`}
+            placeholder="Seleccionar o ingresar partida"
+            value={partida || ""}
+            onChange={(value) => onPartidaChange({ target: { value } })}
+            onBlur={onBlur}
+            disabled={disabled}
+            toggleLabel="Ver las partidas disponibles"
+            emptyText="Ninguna partida coincide con lo escrito."
+            options={lotes.map((lot, index) => ({
+              value: lot.partida,
+              detail: `${index === 0 ? "Más antigua · " : ""}Vto./ingreso ${fechaLote(lot.fecha_vto_ingreso)} · Disponible: ${lot.disponible ?? "sin datos"}`,
+            }))}
+          />
           {lotes[0] && !partida ? <div className="text-xs text-slate-500">Usar primero: {lotes[0].partida}</div> : null}
         </>
       ) : null}
@@ -209,6 +237,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   const currentQuoteId = Number(quote?.current_quote_id ?? quote?.quote_id ?? 0) || null;
   const activeQuoteId = Number(quote?.quote_id ?? currentQuoteId ?? 0) || null;
   const quoteEstado = normalizeQuoteEstado(quote?.estado || data?.presupuesto_estado || "pendiente");
+  const repairBonusActive = Boolean(quote?.technical?.labor_snapshot?.bonificar_reparacion);
   const isAprobado = quoteEstado === "aprobado";
   const isEditableQuote = Boolean(quote?.is_editable) || (Boolean(quote?.is_current) && ["pendiente", "presupuestado"].includes(quoteEstado));
   const isReadOnlyQuote = !canManagePresupuesto || !isEditableQuote || emitiendo || aprobando || anulando || rechazando || creandoVersion;
@@ -584,6 +613,20 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     }
   }
 
+  async function refreshItemCostFromCatalog(it) {
+    try {
+      setQErr("");
+      await queueQuoteWrite(async () => {
+        // Sin costo propio, el servidor vuelve a tomar el costo actual del repuesto y recalcula el precio.
+        const updated = await patchQuoteItem(id, it.id, { costo_u_neto: null });
+        setQuote(updated);
+      });
+      clearItemDraft(it.id, itemDraftsRef.current[it.id] || {});
+    } catch (e) {
+      setQErr(e?.message || "No se pudo actualizar el costo");
+    }
+  }
+
   async function selectRepuestoForItem(it, rep) {
     const draft = itemDraftsRef.current[it.id] || {};
     const selectedFields = Object.fromEntries(Object.entries(draft).filter(([key]) => ["repuesto_codigo", "descripcion", "precio_u", "costo_u_neto", "multiplicador"].includes(key)));
@@ -691,7 +734,8 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
               }}
             >
               <div className="text-xs text-gray-500">{r.codigo}</div>
-              <div className="text-sm">{r.nombre}</div>
+              {/* Nuevo o usado en gris: dos repuestos pueden llamarse igual. */}
+              <div className="text-sm">{r.nombre}{etiquetaTipoArticulo(r) ? <span className="text-gray-500"> {etiquetaTipoArticulo(r)}</span> : null}</div>
               {r.precio_venta != null ? (
                 <div className="text-xs text-gray-400">Precio sugerido: {money(r.precio_venta)}</div>
               ) : null}
@@ -887,9 +931,13 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       const estadoNow = (currentData?.estado || "").toLowerCase();
       if (RELEASE_AFTER_APPROVAL_STATES.has(estadoNow)) {
         // Mismo corte que "No aplica": el equipo propio no se libera, vuelve a la
-        // estantería de alquiler.
+        // estantería de alquiler (o a VAL, si es la devolución de una demo).
         if (!offersReleaseOrderOnApproval(currentData)) {
-          setQuoteNotice("Equipo propio: se aprobó el presupuesto. Los equipos de MG BIO no se liberan: vuelven a la Estantería de Alquiler.");
+          setQuoteNotice(
+            isDemoReturn(currentData) && !isMgOwned(currentData)
+              ? "Devolución de demo: se aprobó el presupuesto. El equipo es de MG BIO y no se libera: vuelve al depósito VAL para una demo nueva o para la venta."
+              : "Equipo propio: se aprobó el presupuesto. Los equipos de MG BIO no se liberan: vuelven a la Estantería de Alquiler."
+          );
         } else {
           onOpenReleaseModal?.({ ...currentData, presupuesto_estado: "aprobado" });
         }
@@ -917,7 +965,11 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       if (RELEASE_AFTER_APPROVAL_STATES.has(estadoNow)) {
         if (!offersReleaseOrderOnApproval(currentData)) {
           const estadoTxt = estadoNow === "controlado_sin_defecto" ? "controlado sin defecto" : "reparado";
-          setQuoteNotice(`Equipo propio ${estadoTxt}: se marcó presupuesto 'No aplica' y el equipo pasó a Estantería de Alquiler disponible para alquiler.`);
+          setQuoteNotice(
+            isDemoReturn(currentData) && !isMgOwned(currentData)
+              ? `Devolución de demo ${estadoTxt}: se marcó presupuesto 'No aplica'. El equipo es de MG BIO y no se libera: vuelve al depósito VAL para una demo nueva o para la venta.`
+              : `Equipo propio ${estadoTxt}: se marcó presupuesto 'No aplica' y el equipo pasó a Estantería de Alquiler disponible para alquiler.`
+          );
         } else {
           onOpenReleaseModal?.({ ...currentData, presupuesto_estado: "no_aplica" });
         }
@@ -997,174 +1049,46 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     });
   }
 
+  const versions = quote?.versions || [];
+  const activeVersion = versions.find((version) => Number(version.quote_id) === Number(activeQuoteId)) || null;
+  const porTrabajos = quote?.technical?.labor_snapshot?.modo_cobro === "trabajos";
+  const technicalProps = {
+    ingresoId: id, quote, editable: !isReadOnlyQuote, money, onUpdated: setQuote, onError: setQErr,
+    onVersion: crearNuevaVersion, canCreateVersion: canManagePresupuesto && Boolean(quote?.is_current),
+  };
+
   return (
-    <div className="border rounded p-4">
-
-      <div className="border rounded p-3 mb-4 bg-gray-50">
-        <div className={`grid grid-cols-1 gap-3${quote?.technical ? "" : " md:grid-cols-2"}`}>
-          <div>
-            <div className="text-sm text-gray-600">Diagnóstico</div>
-            <div className="whitespace-pre-wrap">{(quote?.technical?.technical_snapshot?.diagnostico ?? data?.descripcion_problema) || "-"}</div>
-          </div>
-          {!quote?.technical && <div>
-            <div className="text-sm text-gray-600">Trabajos realizados</div>
-            <div className="whitespace-pre-wrap">{(data?.trabajos_realizados || "-")}</div>
-          </div>}
-        </div>
-        {quote?.technical && data?.trabajos_realizados?.trim() && (
-          <details className="mt-3 text-sm">
-            <summary className="cursor-pointer text-gray-600">Trabajos registrados anteriormente</summary>
-            <div className="mt-2 whitespace-pre-wrap">{data.trabajos_realizados}</div>
-          </details>
-        )}
-      </div>
-
-      <GarantiaNotice data={data} />
-
-      {canManagePresupuesto && <TechnicalCatalogAdmin onUpdated={async () => { await loadQuote(); await refreshIngreso?.(); }} />}
-      <TechnicalQuoteReview ingresoId={id} quote={quote} editable={!isReadOnlyQuote} money={money}
-        onUpdated={setQuote} onError={setQErr} onVersion={crearNuevaVersion} canCreateVersion={canManagePresupuesto && Boolean(quote?.is_current)} />
-      {qErr && (
-        <div className="bg-red-100 border border-red-300 text-red-700 p-2 rounded mb-3">{qErr}</div>
-      )}
-
-      {quoteNotice && (
-        <div className="bg-emerald-50 border border-emerald-300 text-emerald-900 p-2 rounded mb-3 text-sm">
-          {quoteNotice}
-        </div>
-      )}
-
-      {quoteWarning && (
-        <div className="bg-amber-50 border border-amber-300 text-amber-900 p-2 rounded mb-3 text-sm" role="alert">
-          {quoteWarning}
-        </div>
-      )}
-
-      <div className="flex flex-wrap gap-3 items-end mb-4">
-        <label className="block">
-          <div className="text-sm text-gray-600">Autorizado por</div>
-          <input className="border rounded p-2" value={autorizadoPor} onChange={(e) => setAutorizadoPor(e.target.value)} disabled={isReadOnlyQuote} />
-        </label>
-        <label className="block">
-          <div className="text-sm text-gray-600">Forma de pago</div>
-          <input className="border rounded p-2" value={formaPago} onChange={(e) => setFormaPago(e.target.value)} disabled={isReadOnlyQuote} />
-        </label>
-        <label className="block">
-          <div className="text-sm text-gray-600">Plazo de entrega</div>
-          <input className="border rounded p-2" value={plazoEntregaTxt} onChange={(e) => setPlazoEntregaTxt(e.target.value)} disabled={isReadOnlyQuote} />
-        </label>
-        <label className="block">
-          <div className="text-sm text-gray-600">Garantía</div>
-          <input className="border rounded p-2" value={garantiaTxt} onChange={(e) => setGarantiaTxt(e.target.value)} disabled={isReadOnlyQuote} />
-        </label>
-        <label className="block">
-          <div className="text-sm text-gray-600">Mant. de oferta</div>
-          <input className="border rounded p-2" value={mantOfertaTxt} onChange={(e) => setMantOfertaTxt(e.target.value)} disabled={isReadOnlyQuote} />
-        </label>
-        {canManagePresupuesto && quote?.is_current && quoteEstado === "pendiente" && (
-          <button className="bg-blue-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={emitirPresupuesto} disabled={emitiendo || Boolean(quote?.technical && (quote.technical.motivo_bloqueo || quote.technical.requiere_actualizacion || quote.technical.submitted_revision !== quote.technical.scope_revision))}>
-            {emitiendo ? "Emitiendo..." : `Emitir ${tituloDoc}`}
-          </button>
-        )}
-        {canOpenPdf && (
-          <button className="underline text-blue-700" onClick={() => abrirPdf()} type="button">
-            {`Ver/Descargar PDF de ${tituloDocCap}`}
-          </button>
-        )}
-        {canManagePresupuesto && quote?.is_current && canRejectQuote && (
-          <button
-            className="bg-amber-600 text-white px-3 py-2 rounded disabled:opacity-60"
-            onClick={() => {
-              setRejectModalError("");
-              setRejectModalOpen(true);
-            }}
-            disabled={rechazando}
-            type="button"
-          >
-            {rechazando ? "Rechazando..." : `Rechazar ${tituloDoc}`}
-          </button>
-        )}
-        {canManagePresupuesto && quote?.is_current && quoteEstado === "presupuestado" && (
-          <button className="bg-emerald-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={aprobarPresupuesto} disabled={aprobando} type="button">
-            {aprobando ? "Aprobando..." : `Aprobar ${tituloDoc}`}
-          </button>
-        )}
-        {canManagePresupuesto && quote?.is_current && ["presupuestado", "aprobado"].includes(quoteEstado) && (
-          <button
-            className="bg-red-600 text-white px-3 py-2 rounded disabled:opacity-60"
-            onClick={() => {
-              setAnularModalError("");
-              setAnularModalOpen(true);
-            }}
-            disabled={anulando}
-            type="button"
-          >
-            {anulando ? "Anulando..." : `Anular ${tituloDoc}`}
-          </button>
-        )}
-        {canManagePresupuesto && quote?.is_current && quote?.can_revert_rejection && (
-          <button className="bg-amber-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={revertirRechazo} disabled={creandoVersion} type="button">
-            {creandoVersion ? "Revirtiendo..." : "Revertir rechazo"}
-          </button>
-        )}
-        {canManagePresupuesto && !quote?.technical && quote?.is_current && quote?.can_create_new_version && (
-          <button className="bg-slate-700 text-white px-3 py-2 rounded disabled:opacity-60" onClick={crearNuevaVersion} disabled={creandoVersion} type="button">
-            {creandoVersion ? "Creando..." : `Nuevo ${tituloDoc}`}
-          </button>
-        )}
-        {canManagePresupuesto && quote?.is_current && quoteEstado === "pendiente" && (
-          <button className="bg-neutral-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={marcarNoAplica} disabled={emitiendo} type="button">
-            {emitiendo ? "Marcando..." : "No aplica"}
-          </button>
-        )}
-        {canManagePresupuesto && quote?.is_current && quoteEstado === "no_aplica" && (
-          <button className="bg-neutral-500 text-white px-3 py-2 rounded disabled:opacity-60" onClick={quitarNoAplica} disabled={emitiendo} type="button">
-            {emitiendo ? "Marcando..." : "Quitar 'No aplica'"}
-          </button>
-        )}
-      </div>
-
-      {qLoading || !quote ? (
-        <div>Cargando...</div>
-      ) : (
+    <div className="rounded border bg-slate-50 p-4">
+      {quote ? (
         <>
-          <div className="border rounded p-3 mb-4 bg-slate-50">
-            <div className="flex items-center justify-between gap-3 mb-2">
-              <div className="text-sm font-medium text-slate-700">Historial de versiones</div>
-              <div className="text-xs text-slate-500">
-                Vigente: {`V${quote.current_version_num || quote.version_num || 1}`} - {quoteStatusLabel(quoteEstado, tituloDocCap)}
+          {/* Estado de la versión que se está mirando y selector de versiones. */}
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900">{quoteStatusLabel(quoteEstado, tituloDocCap)}</h2>
+              <p className="text-sm text-slate-600">
+                {[`Versión ${quote.version_num || 1}`, quote.is_current ? "vigente" : "histórica", quoteDateLabel(activeVersion || quote)].join(" · ")}
+              </p>
+            </div>
+            {versions.length > 1 ? (
+              <div className="flex flex-wrap gap-1" role="group" aria-label="Versiones">
+                {versions.map((version) => {
+                  const versionQuoteId = Number(version.quote_id) || null;
+                  const selected = Number(activeQuoteId) === Number(versionQuoteId);
+                  return (
+                    <button
+                      key={versionQuoteId ?? version.version_num}
+                      type="button"
+                      aria-pressed={selected}
+                      title={`${quoteDateLabel(version)} · ${money(version.total || 0)}`}
+                      onClick={() => setSelectedQuoteId(versionQuoteId && versionQuoteId === Number(currentQuoteId) ? null : versionQuoteId)}
+                      className={`rounded-full border px-3 py-1 text-sm ${selected ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300 bg-white text-slate-700 hover:border-slate-400"}`}
+                    >
+                      {`V${version.version_num} · ${quoteStatusLabel(version.estado, tituloDocCap).replace(`${tituloDocCap} `, "")}${version.is_current ? " · vigente" : ""}`}
+                    </button>
+                  );
+                })}
               </div>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-              {(quote.versions || []).map((version) => {
-                const versionQuoteId = Number(version.quote_id) || null;
-                const selected = Number(activeQuoteId) === Number(versionQuoteId);
-                return (
-                  <button
-                    key={versionQuoteId ?? version.quote_id}
-                    type="button"
-                    onClick={() => setSelectedQuoteId(versionQuoteId && versionQuoteId === Number(currentQuoteId) ? null : versionQuoteId)}
-                    className={`border rounded p-3 text-left transition ${selected ? "border-blue-500 bg-blue-50" : "border-slate-200 bg-white hover:border-slate-300"}`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="font-medium">{`Versión ${version.version_num}`}</div>
-                      <div className={`text-xs ${version.is_current ? "text-emerald-700" : "text-slate-500"}`}>
-                        {version.is_current ? "Vigente" : "Histórica"}
-                      </div>
-                    </div>
-                    <div className="text-sm text-slate-700 mt-1">{quoteStatusLabel(version.estado, tituloDocCap)}</div>
-                    <div className="text-xs text-slate-500 mt-1">{quoteDateLabel(version)}</div>
-                    <div className="text-sm font-medium mt-2">{money(version.total || 0)}</div>
-                    {version.rechazo_comentario ? (
-                      <div className="text-xs text-amber-700 mt-2 whitespace-pre-wrap">{version.rechazo_comentario}</div>
-                    ) : null}
-                    {version.anulacion_motivo ? (
-                      <div className="text-xs text-red-700 mt-2 whitespace-pre-wrap">{`Anulada: ${version.anulacion_motivo}`}</div>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
+            ) : null}
           </div>
 
           {!quote.is_current && (
@@ -1187,72 +1111,251 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
               ) : null}
             </div>
           )}
-
           {isAprobado && (
             <div className="mb-3 text-sm text-emerald-700">{`${tituloDocCap} aprobada - los ítems y valores ya no son editables.`}</div>
           )}
 
-          <div className="mb-2 flex items-center justify-between gap-3">
-            <h3 className="font-medium">Repuestos</h3>
-            {canCreateRepuesto && !isReadOnlyQuote ? (
+          <GarantiaNotice data={data} />
+
+          <Section title={quote.technical ? "Diagnóstico y avance del técnico" : "Diagnóstico y trabajos"}>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div>
+                <div className="text-sm text-gray-600">Diagnóstico</div>
+                <div className="whitespace-pre-wrap">{(quote.technical?.technical_snapshot?.diagnostico ?? data?.descripcion_problema) || "-"}</div>
+                {quote.technical && data?.trabajos_realizados?.trim() && (
+                  <details className="mt-3 text-sm">
+                    <summary className="cursor-pointer text-gray-600">Trabajos registrados anteriormente</summary>
+                    <div className="mt-2 whitespace-pre-wrap">{data.trabajos_realizados}</div>
+                  </details>
+                )}
+              </div>
+              {quote.technical && <div className="min-w-0"><TechnicalQuoteReview part="avance" {...technicalProps} /></div>}
+              {!quote.technical && <div>
+                <div className="text-sm text-gray-600">Trabajos realizados</div>
+                <div className="whitespace-pre-wrap">{(data?.trabajos_realizados || "-")}</div>
+              </div>}
+            </div>
+          </Section>
+
+          <Section
+            title="Repuestos"
+            actions={canCreateRepuesto && !isReadOnlyQuote ? (
               <button type="button" className="rounded border border-blue-600 px-3 py-1 text-sm text-blue-700 hover:bg-blue-50" onClick={openRepuestoCreate}>
                 + Crear repuesto
               </button>
             ) : null}
-          </div>
-          <p className="mb-3 text-xs text-slate-600" role="status">
-            {savingItems > 0 ? "Guardando cambios y actualizando reservas…" : "Los renglones guardados reservan stock mientras el presupuesto está pendiente o emitido. Al aprobar se registra el consumo."}
-            {" El disponible mostrado excluye la reserva de esta versión."}
-          </p>
-          {quote.stock_advertencias?.length > 0 ? (
-            <div className="mb-3 rounded border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900" role="status">
-              <p className="mb-1 font-medium">Revisar stock de repuestos</p>
-              <ul className="list-disc space-y-1 pl-5">{quote.stock_advertencias.map((warning) => <li key={warning}>{warning}</li>)}</ul>
-            </div>
-          ) : null}
-          {quote.technical && <p className="text-sm text-slate-600 mb-2">Los artículos y sus cantidades se modifican desde Diagnóstico y Reparación. Aquí podés revisar sus costos y precios.</p>}
-          <table className="min-w-full text-sm mb-3">
-            <thead>
-              <tr className="text-left">
-                <th className="p-2 w-32">Código</th>
-                <th className="p-2">Descripción</th>
-                <th className="p-2 w-24">Cantidad</th>
-                <th className="p-2 w-44">Stock y depósito</th>
-                {canSeeCosts ? <th className="p-2 w-32">Costo unit.</th> : null}
-                {canSeeCosts ? <th className="p-2 w-28">Multip.</th> : null}
-                <th className="p-2 w-36">Precio unit.</th>
-                <th className="p-2 w-36 text-right">Precio total</th>
-                <th className="p-2 w-20"></th>
-              </tr>
-            </thead>
-            <tbody>
-              {quote.items
-                .filter((it) => it.tipo === "repuesto")
-                .map((it) => (
-                  <tr key={it.id} className="border-t">
+          >
+            <p className="mb-3 text-xs text-slate-600" role="status">
+              {savingItems > 0 ? "Guardando cambios y actualizando reservas…" : "Reservan stock hasta que se aprueba, y al aprobar se registra el consumo. El disponible no cuenta la reserva de esta versión."}
+            </p>
+            {quote.stock_advertencias?.length > 0 ? (
+              <div className="mb-3 rounded border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900" role="status">
+                <p className="mb-1 font-medium">Revisar stock de repuestos</p>
+                <ul className="list-disc space-y-1 pl-5">{quote.stock_advertencias.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+              </div>
+            ) : null}
+            {quote.technical && <p className="text-sm text-slate-600 mb-2">{repairBonusActive
+              ? "Reparación bonificada: el precio para el cliente es $0 y los costos de los repuestos se conservan para el análisis financiero."
+              : "Los artículos y sus cantidades se cambian desde Diagnóstico y Reparación. Acá se revisan costos y precios."}</p>}
+            {qLoading ? <div className="py-2">Cargando...</div> : (
+              <table className="min-w-full text-sm mb-3">
+                <thead>
+                  <tr className="text-left">
+                    <th className="p-2 w-32">Código</th>
+                    <th className="p-2">Descripción</th>
+                    <th className="p-2 w-24">Cantidad</th>
+                    <th className="p-2 w-44">Stock y depósito</th>
+                    {canSeeCosts ? <th className="p-2 w-32">Costo unit.</th> : null}
+                    {canSeeCosts ? <th className="p-2 w-28">Multip.</th> : null}
+                    <th className="p-2 w-36">Precio unit.</th>
+                    <th className="p-2 w-36 text-right">Precio total</th>
+                    <th className="p-2 w-20"></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {quote.items
+                    .filter((it) => it.tipo === "repuesto")
+                    .map((it) => (
+                      <tr key={it.id} className="border-t">
+                        <td className="p-2">
+                          <div className="relative">
+                            <input
+                              className="border rounded p-1 w-28"
+                              value={getItemValue(it, "repuesto_codigo")}
+                              onFocus={(e) => openRepList(`code-${it.id}`, getItemValue(it, "repuesto_codigo"), e.currentTarget)}
+                              onKeyDown={(e) => {
+                                handleRepKeyDown(e, `code-${it.id}`, (rep) => selectRepuestoForItem(it, rep), e.currentTarget.value);
+                                if (e.key === "Enter" && (!repListOpen || repActiveKey !== `code-${it.id}` || !repOptions.length)) {
+                                  e.preventDefault();
+                                  void commitItemDraft(it);
+                                }
+                              }}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                openRepList(`code-${it.id}`, raw, e.currentTarget);
+                                updateItemDraft(it.id, { repuesto_codigo: raw });
+                              }}
+                              onBlur={() => { void commitItemDraft(it); }}
+                              disabled={isReadOnlyQuote || Boolean(quote.technical)}
+                            />
+                            {repListOpen && repActiveKey === `code-${it.id}` ? (
+                              <RepuestosList onPick={(rep) => selectRepuestoForItem(it, rep)} />
+                            ) : null}
+                          </div>
+                        </td>
+                        <td className="p-2">
+                          <div className="relative">
+                            <input
+                              className="border rounded p-1 w-full"
+                              value={getItemValue(it, "descripcion")}
+                              onFocus={(e) => openRepList(`desc-${it.id}`, getItemValue(it, "descripcion"), e.currentTarget)}
+                              onKeyDown={(e) => {
+                                handleRepKeyDown(e, `desc-${it.id}`, (rep) => selectRepuestoForItem(it, rep), e.currentTarget.value);
+                                if (e.key === "Enter" && (!repListOpen || repActiveKey !== `desc-${it.id}` || !repOptions.length)) {
+                                  e.preventDefault();
+                                  void commitItemDraft(it);
+                                }
+                              }}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                openRepList(`desc-${it.id}`, raw, e.currentTarget);
+                                updateItemDraft(it.id, { descripcion: raw });
+                              }}
+                              onBlur={() => { void commitItemDraft(it); }}
+                              disabled={isReadOnlyQuote || Boolean(quote.technical)}
+                            />
+                            {repListOpen && repActiveKey === `desc-${it.id}` ? (
+                              <RepuestosList onPick={(rep) => selectRepuestoForItem(it, rep)} />
+                            ) : null}
+                          </div>
+                        </td>
+                        <td className="p-2">
+                          <input
+                            type="number"
+                            step="0.01"
+                            className="border rounded p-1 w-24 text-right"
+                            value={getItemValue(it, "qty")}
+                            onChange={(e) => updateItemDraft(it.id, { qty: e.target.value })}
+                            onBlur={() => { void commitItemDraft(it); }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void commitItemDraft(it);
+                              }
+                            }}
+                            disabled={isReadOnlyQuote || Boolean(quote.technical)}
+                          />
+                        </td>
+                        <td className="p-2 w-44 align-top">
+                          <StockAssignment item={it} deposito={getItemValue(it, "stock_deposito") || "VAL"} partida={getItemValue(it, "stock_partida")} disabled={isReadOnlyQuote}
+                            onDepositChange={(event) => { updateItemDraft(it.id, { stock_deposito: event.target.value, stock_partida: "" }); void commitItemDraft(it); }}
+                            onPartidaChange={(event) => updateItemDraft(it.id, { stock_partida: event.target.value })}
+                            onBlur={() => { void commitItemDraft(it); }} />
+                        </td>
+                        {canSeeCosts ? (
+                          <td className="p-2">
+                            <input
+                              type="number"
+                              step="0.01"
+                              className="border rounded p-1 w-32 text-right"
+                              placeholder="0.00"
+                              value={getItemValue(it, "costo_u_neto")}
+                              onChange={(e) => handleItemCostoChange(it, e.target.value)}
+                              onBlur={() => { void commitItemDraft(it); }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void commitItemDraft(it);
+                                }
+                              }}
+                              disabled={isReadOnlyQuote}
+                            />
+                            {!isReadOnlyQuote && (it.repuesto_id || it.repuesto_codigo) ? (
+                              <button
+                                type="button"
+                                className="block mt-1 text-xs text-blue-600 hover:underline"
+                                title="Vuelve a tomar el costo que tiene hoy el repuesto en el catálogo y recalcula el precio."
+                                onClick={() => { void refreshItemCostFromCatalog(it); }}
+                              >
+                                Usar costo actual
+                              </button>
+                            ) : null}
+                          </td>
+                        ) : null}
+                        {canSeeCosts ? (
+                          <td className="p-2">
+                            <input
+                              type="number"
+                              step="0.0001"
+                              className="border rounded p-1 w-24 text-right"
+                              placeholder="1.0000"
+                              value={getItemMultiplicadorValue(it)}
+                              onChange={(e) => handleItemMultiplicadorChange(it, e.target.value)}
+                              onBlur={() => { void commitItemDraft(it); }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void commitItemDraft(it);
+                                }
+                              }}
+                              disabled={isReadOnlyQuote}
+                            />
+                          </td>
+                        ) : null}
+                        <td className="p-2">
+                          <input
+                            type="number"
+                            step="0.01"
+                            className="border rounded p-1 w-32 text-right"
+                            value={repairBonusActive ? "0" : getItemValue(it, "precio_u")}
+                            onChange={(e) => handleItemPrecioChange(it, e.target.value)}
+                            onBlur={() => { void commitItemDraft(it); }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void commitItemDraft(it);
+                              }
+                            }}
+                            disabled={isReadOnlyQuote || repairBonusActive}
+                          />
+                        </td>
+                        <td className="p-2 text-right">{money(it.subtotal)}</td>
+                        <td className="p-2">
+                          {!quote.technical && <button className="text-red-600 hover:underline disabled:opacity-50" onClick={() => handleRemoveItem(it)} type="button" disabled={isReadOnlyQuote}>
+                            borrar
+                          </button>}
+                        </td>
+                      </tr>
+                    ))}
+
+                  {!quote.technical && <tr className="border-t bg-gray-50">
                     <td className="p-2">
                       <div className="relative">
                         <input
                           className="border rounded p-1 w-28"
-                          value={getItemValue(it, "repuesto_codigo")}
-                          onFocus={(e) => openRepList(`code-${it.id}`, getItemValue(it, "repuesto_codigo"), e.currentTarget)}
-                          onKeyDown={(e) => {
-                            handleRepKeyDown(e, `code-${it.id}`, (rep) => selectRepuestoForItem(it, rep), e.currentTarget.value);
-                            if (e.key === "Enter" && (!repListOpen || repActiveKey !== `code-${it.id}` || !repOptions.length)) {
-                              e.preventDefault();
-                              void commitItemDraft(it);
-                            }
-                          }}
+                          placeholder="Código"
+                          value={nuevoRep.repuesto_codigo}
+                          onFocus={(e) => openRepList("code-new", nuevoRep.repuesto_codigo || "", e.currentTarget)}
+                          onKeyDown={(e) => handleRepKeyDown(e, "code-new", selectRepuestoForNew, e.currentTarget.value)}
                           onChange={(e) => {
                             const raw = e.target.value;
-                            openRepList(`code-${it.id}`, raw, e.currentTarget);
-                            updateItemDraft(it.id, { repuesto_codigo: raw });
+                            const code = normalizeRepuestoCodigo(raw);
+                            openRepList("code-new", raw, e.currentTarget);
+                            const found = findRepuestoByCode(code);
+                            setNuevoRep((s) => ({
+                              ...s,
+                              repuesto_codigo: code,
+                              repuesto_id: found?.id ? String(found.id) : "",
+                              descripcion: found?.nombre ? found.nombre : s.descripcion,
+                              costo_u_neto: found?.costo_ars != null ? String(found.costo_ars) : s.costo_u_neto,
+                              multiplicador: null,
+                              precio_u: found?.precio_venta != null ? String(found.precio_venta) : s.precio_u,
+                            }));
                           }}
-                          onBlur={() => { void commitItemDraft(it); }}
-                          disabled={isReadOnlyQuote || Boolean(quote.technical)}
+                          disabled={isReadOnlyQuote}
                         />
-                        {repListOpen && repActiveKey === `code-${it.id}` ? (
-                          <RepuestosList onPick={(rep) => selectRepuestoForItem(it, rep)} />
+                        {repListOpen && repActiveKey === "code-new" ? (
+                          <RepuestosList onPick={selectRepuestoForNew} />
                         ) : null}
                       </div>
                     </td>
@@ -1260,50 +1363,30 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                       <div className="relative">
                         <input
                           className="border rounded p-1 w-full"
-                          value={getItemValue(it, "descripcion")}
-                          onFocus={(e) => openRepList(`desc-${it.id}`, getItemValue(it, "descripcion"), e.currentTarget)}
-                          onKeyDown={(e) => {
-                            handleRepKeyDown(e, `desc-${it.id}`, (rep) => selectRepuestoForItem(it, rep), e.currentTarget.value);
-                            if (e.key === "Enter" && (!repListOpen || repActiveKey !== `desc-${it.id}` || !repOptions.length)) {
-                              e.preventDefault();
-                              void commitItemDraft(it);
-                            }
-                          }}
+                          placeholder="Descripción del repuesto"
+                          ref={newRepDescriptionRef}
+                          value={nuevoRep.descripcion}
+                          onFocus={(e) => openRepList("desc-new", nuevoRep.descripcion || "", e.currentTarget)}
+                          onKeyDown={(e) => handleRepKeyDown(e, "desc-new", selectRepuestoForNew, e.currentTarget.value)}
                           onChange={(e) => {
                             const raw = e.target.value;
-                            openRepList(`desc-${it.id}`, raw, e.currentTarget);
-                            updateItemDraft(it.id, { descripcion: raw });
+                            openRepList("desc-new", raw, e.currentTarget);
+                            setNuevoRep((s) => ({ ...s, descripcion: raw }));
                           }}
-                          onBlur={() => { void commitItemDraft(it); }}
-                          disabled={isReadOnlyQuote || Boolean(quote.technical)}
+                          disabled={isReadOnlyQuote}
                         />
-                        {repListOpen && repActiveKey === `desc-${it.id}` ? (
-                          <RepuestosList onPick={(rep) => selectRepuestoForItem(it, rep)} />
+                        {repListOpen && repActiveKey === "desc-new" ? (
+                          <RepuestosList onPick={selectRepuestoForNew} />
                         ) : null}
                       </div>
                     </td>
                     <td className="p-2">
-                      <input
-                        type="number"
-                        step="0.01"
-                        className="border rounded p-1 w-24 text-right"
-                        value={getItemValue(it, "qty")}
-                        onChange={(e) => updateItemDraft(it.id, { qty: e.target.value })}
-                        onBlur={() => { void commitItemDraft(it); }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            void commitItemDraft(it);
-                          }
-                        }}
-                        disabled={isReadOnlyQuote || Boolean(quote.technical)}
-                      />
+                      <input type="number" step="0.01" className="border rounded p-1 w-24 text-right" value={nuevoRep.qty} onChange={(e) => setNuevoRep((s) => ({ ...s, qty: e.target.value }))} disabled={isReadOnlyQuote} />
                     </td>
                     <td className="p-2 w-44 align-top">
-                      <StockAssignment item={it} deposito={getItemValue(it, "stock_deposito") || "VAL"} partida={getItemValue(it, "stock_partida")} disabled={isReadOnlyQuote}
-                        onDepositChange={(event) => { updateItemDraft(it.id, { stock_deposito: event.target.value, stock_partida: "" }); void commitItemDraft(it); }}
-                        onPartidaChange={(event) => updateItemDraft(it.id, { stock_partida: event.target.value })}
-                        onBlur={() => { void commitItemDraft(it); }} />
+                      <StockAssignment item={nuevoRep} deposito={nuevoRep.stock_deposito || "VAL"} partida={nuevoRep.stock_partida} disabled={isReadOnlyQuote}
+                        onDepositChange={(event) => setNuevoRep((value) => ({ ...value, stock_deposito: event.target.value, stock_partida: "" }))}
+                        onPartidaChange={(event) => setNuevoRep((value) => ({ ...value, stock_partida: event.target.value }))} />
                     </td>
                     {canSeeCosts ? (
                       <td className="p-2">
@@ -1312,15 +1395,8 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                           step="0.01"
                           className="border rounded p-1 w-32 text-right"
                           placeholder="0.00"
-                          value={getItemValue(it, "costo_u_neto")}
-                          onChange={(e) => handleItemCostoChange(it, e.target.value)}
-                          onBlur={() => { void commitItemDraft(it); }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              void commitItemDraft(it);
-                            }
-                          }}
+                          value={nuevoRep.costo_u_neto}
+                          onChange={(e) => handleNuevoRepCostoChange(e.target.value)}
                           disabled={isReadOnlyQuote}
                         />
                       </td>
@@ -1332,184 +1408,193 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                           step="0.0001"
                           className="border rounded p-1 w-24 text-right"
                           placeholder="1.0000"
-                          value={getItemMultiplicadorValue(it)}
-                          onChange={(e) => handleItemMultiplicadorChange(it, e.target.value)}
-                          onBlur={() => { void commitItemDraft(it); }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.preventDefault();
-                              void commitItemDraft(it);
-                            }
-                          }}
+                          value={getNuevoRepMultiplicadorValue()}
+                          onChange={(e) => handleNuevoRepMultiplicadorChange(e.target.value)}
                           disabled={isReadOnlyQuote}
                         />
                       </td>
                     ) : null}
                     <td className="p-2">
-                      <input
-                        type="number"
-                        step="0.01"
-                        className="border rounded p-1 w-32 text-right"
-                        value={getItemValue(it, "precio_u")}
-                        onChange={(e) => handleItemPrecioChange(it, e.target.value)}
-                        onBlur={() => { void commitItemDraft(it); }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            void commitItemDraft(it);
-                          }
-                        }}
-                        disabled={isReadOnlyQuote}
-                      />
+                      <input type="number" step="0.01" className="border rounded p-1 w-32 text-right" placeholder="0.00" value={nuevoRep.precio_u} onChange={(e) => handleNuevoRepPrecioChange(e.target.value)} disabled={isReadOnlyQuote} />
                     </td>
-                    <td className="p-2 text-right">{money(it.subtotal)}</td>
+                    <td className="p-2 text-right"></td>
                     <td className="p-2">
-                      {!quote.technical && <button className="text-red-600 hover:underline disabled:opacity-50" onClick={() => handleRemoveItem(it)} type="button" disabled={isReadOnlyQuote}>
-                        borrar
-                      </button>}
+                      <button className="bg-blue-600 text-white px-2 py-1 rounded" onClick={addRepuesto} type="button" disabled={isReadOnlyQuote}>
+                        agregar
+                      </button>
                     </td>
-                  </tr>
-                ))}
+                  </tr>}
+                </tbody>
+              </table>
+            )}
+            {canSeeCosts ? (
+              <div className="text-xs text-gray-500">
+                {"Al cambiar el costo o el multiplicador se recalcula el precio; al editar el precio se ajusta el multiplicador, que debe quedar positivo."}
+                {!quote.technical && " Para descuentos, cantidad negativa."}
+              </div>
+            ) : null}
+          </Section>
 
-              {!quote.technical && <tr className="border-t bg-gray-50">
-                <td className="p-2">
-                  <div className="relative">
-                    <input
-                      className="border rounded p-1 w-28"
-                      placeholder="Código"
-                      value={nuevoRep.repuesto_codigo}
-                      onFocus={(e) => openRepList("code-new", nuevoRep.repuesto_codigo || "", e.currentTarget)}
-                      onKeyDown={(e) => handleRepKeyDown(e, "code-new", selectRepuestoForNew, e.currentTarget.value)}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        const code = normalizeRepuestoCodigo(raw);
-                        openRepList("code-new", raw, e.currentTarget);
-                        const found = findRepuestoByCode(code);
-                        setNuevoRep((s) => ({
-                          ...s,
-                          repuesto_codigo: code,
-                          repuesto_id: found?.id ? String(found.id) : "",
-                          descripcion: found?.nombre ? found.nombre : s.descripcion,
-                          costo_u_neto: found?.costo_ars != null ? String(found.costo_ars) : s.costo_u_neto,
-                          multiplicador: null,
-                          precio_u: found?.precio_venta != null ? String(found.precio_venta) : s.precio_u,
-                        }));
-                      }}
-                      disabled={isReadOnlyQuote}
-                    />
-                    {repListOpen && repActiveKey === "code-new" ? (
-                      <RepuestosList onPick={selectRepuestoForNew} />
-                    ) : null}
-                  </div>
-                </td>
-                <td className="p-2">
-                  <div className="relative">
-                    <input
-                      className="border rounded p-1 w-full"
-                      placeholder="Descripción del repuesto"
-                      ref={newRepDescriptionRef}
-                      value={nuevoRep.descripcion}
-                      onFocus={(e) => openRepList("desc-new", nuevoRep.descripcion || "", e.currentTarget)}
-                      onKeyDown={(e) => handleRepKeyDown(e, "desc-new", selectRepuestoForNew, e.currentTarget.value)}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        openRepList("desc-new", raw, e.currentTarget);
-                        setNuevoRep((s) => ({ ...s, descripcion: raw }));
-                      }}
-                      disabled={isReadOnlyQuote}
-                    />
-                    {repListOpen && repActiveKey === "desc-new" ? (
-                      <RepuestosList onPick={selectRepuestoForNew} />
-                    ) : null}
-                  </div>
-                </td>
-                <td className="p-2">
-                  <input type="number" step="0.01" className="border rounded p-1 w-24 text-right" value={nuevoRep.qty} onChange={(e) => setNuevoRep((s) => ({ ...s, qty: e.target.value }))} disabled={isReadOnlyQuote} />
-                </td>
-                <td className="p-2 w-44 align-top">
-                  <StockAssignment item={nuevoRep} deposito={nuevoRep.stock_deposito || "VAL"} partida={nuevoRep.stock_partida} disabled={isReadOnlyQuote}
-                    onDepositChange={(event) => setNuevoRep((value) => ({ ...value, stock_deposito: event.target.value, stock_partida: "" }))}
-                    onPartidaChange={(event) => setNuevoRep((value) => ({ ...value, stock_partida: event.target.value }))} />
-                </td>
-                {canSeeCosts ? (
-                  <td className="p-2">
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="border rounded p-1 w-32 text-right"
-                      placeholder="0.00"
-                      value={nuevoRep.costo_u_neto}
-                      onChange={(e) => handleNuevoRepCostoChange(e.target.value)}
-                      disabled={isReadOnlyQuote}
-                    />
-                  </td>
-                ) : null}
-                {canSeeCosts ? (
-                  <td className="p-2">
-                    <input
-                      type="number"
-                      step="0.0001"
-                      className="border rounded p-1 w-24 text-right"
-                      placeholder="1.0000"
-                      value={getNuevoRepMultiplicadorValue()}
-                      onChange={(e) => handleNuevoRepMultiplicadorChange(e.target.value)}
-                      disabled={isReadOnlyQuote}
-                    />
-                  </td>
-                ) : null}
-                <td className="p-2">
-                  <input type="number" step="0.01" className="border rounded p-1 w-32 text-right" placeholder="0.00" value={nuevoRep.precio_u} onChange={(e) => handleNuevoRepPrecioChange(e.target.value)} disabled={isReadOnlyQuote} />
-                </td>
-                <td className="p-2 text-right"></td>
-                <td className="p-2">
-                  <button className="bg-blue-600 text-white px-2 py-1 rounded" onClick={addRepuesto} type="button" disabled={isReadOnlyQuote}>
-                    agregar
-                  </button>
-                </td>
-              </tr>}
-            </tbody>
-          </table>
-          {canSeeCosts ? (
-            <div className="mb-4 text-xs text-gray-500">
-              {"Si cambiás el costo o el multiplicador, el precio unitario se recalcula desde ahí. Si editás el precio a mano, el multiplicador mostrado se ajusta solo. El multiplicador debe permanecer positivo."}
-              {!quote.technical && " Para descuentos, ingresá una cantidad negativa."}
+          {quote.technical ? (quote.technical.labor_snapshot ? (
+            <Section title="Mano de obra">
+              <TechnicalQuoteReview part="cobro" {...technicalProps} />
+            </Section>
+          ) : null) : (
+            <Section title="Mano de obra">
+              <div className="flex items-end gap-3">
+                <div>
+                  <label className="block text-sm text-gray-600 mb-1">Importe sin IVA</label>
+                  <input type="number" step="0.01" min="0" className="border rounded p-2 w-48 text-right" value={manoObraStr} onChange={(e) => setManoObraStr(e.target.value)} disabled={isReadOnlyQuote} />
+                </div>
+                <button className="bg-blue-600 text-white px-3 py-2 rounded" onClick={saveManoObra} type="button" disabled={isReadOnlyQuote}>
+                  Guardar
+                </button>
+              </div>
+            </Section>
+          )}
+
+          <Section title="Resumen">
+            <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+              {[
+                ["Repuestos", quote.tot_repuestos],
+                // Por trabajos, el diagnóstico y limpieza de una orden sin falla viaja como mano de obra.
+                [porTrabajos ? "Trabajos" : "Mano de obra", porTrabajos ? Number(quote.tot_trabajos || 0) + Number(quote.mano_obra || 0) : quote.mano_obra],
+                ["Subtotal sin IVA", quote.subtotal],
+                ["IVA 21%", quote.iva_21],
+              ].map(([label, value]) => (
+                <div key={label} className="rounded border border-slate-200 p-3">
+                  <dt className="text-sm text-slate-600">{label}</dt>
+                  <dd className="text-lg font-semibold">{money(value)}</dd>
+                </div>
+              ))}
+              <div className="col-span-2 rounded border border-blue-200 bg-blue-50 p-3 sm:col-span-1">
+                <dt className="text-sm text-blue-900">Total con IVA</dt>
+                <dd className="text-xl font-bold text-blue-950">{money(quote.total)}</dd>
+              </div>
+            </dl>
+          </Section>
+        </>
+      ) : qLoading ? (
+        <div className="mb-4">Cargando...</div>
+      ) : null}
+
+      {/* Configuración general (tarifas, precios, catálogo y solicitudes de alta): al final y cerrada.
+          El aviso de una solicitud abre la orden con ?solicitud_catalogo= y el panel se despliega solo. */}
+      {canManagePresupuesto && <TechnicalCatalogAdmin onUpdated={async () => { await loadQuote(); await refreshIngreso?.(); }} />}
+
+      {/* Barra de condiciones y acciones: queda flotando al pie de la pantalla mientras se recorre el presupuesto. */}
+      <div className="z-20 -mx-4 -mb-4 mt-4 rounded-b border-t bg-white/95 px-4 py-3 shadow-[0_-4px_12px_rgba(15,23,42,0.08)] backdrop-blur md:sticky md:bottom-0">
+        {qErr && (
+          <div className="mb-3 flex items-start justify-between gap-3 rounded border p-2 border-red-300 bg-red-100 text-red-700">
+            <span className="whitespace-pre-wrap">{qErr}</span>
+            <button type="button" className="shrink-0 px-1 leading-none opacity-70 hover:opacity-100" onClick={() => setQErr("")} aria-label="Cerrar aviso">×</button>
+          </div>
+        )}
+        {quoteNotice && (
+          <div className="mb-3 flex items-start justify-between gap-3 rounded border p-2 border-emerald-300 bg-emerald-50 text-sm text-emerald-900">
+            <span className="whitespace-pre-wrap">{quoteNotice}</span>
+            <button type="button" className="shrink-0 px-1 leading-none opacity-70 hover:opacity-100" onClick={() => setQuoteNotice("")} aria-label="Cerrar aviso">×</button>
+          </div>
+        )}
+        {quoteWarning && (
+          <div className="mb-3 flex items-start justify-between gap-3 rounded border p-2 border-amber-300 bg-amber-50 text-sm text-amber-900" role="alert">
+            <span className="whitespace-pre-wrap">{quoteWarning}</span>
+            <button type="button" className="shrink-0 px-1 leading-none opacity-70 hover:opacity-100" onClick={() => setQuoteWarning("")} aria-label="Cerrar aviso">×</button>
+          </div>
+        )}
+        {!isReadOnlyQuote && quote?.technical?.motivo_bloqueo && (
+          <p role="alert" className="mb-2 text-sm text-red-800">{`Para emitir: ${quote.technical.motivo_bloqueo}`}</p>
+        )}
+        <div className="flex flex-wrap items-end gap-3">
+          <label className="block">
+            <div className="text-sm text-gray-600">Autorizado por</div>
+            <input className="border rounded p-2" value={autorizadoPor} onChange={(e) => setAutorizadoPor(e.target.value)} disabled={isReadOnlyQuote} />
+          </label>
+          <label className="block">
+            <div className="text-sm text-gray-600">Forma de pago</div>
+            <input className="border rounded p-2" value={formaPago} onChange={(e) => setFormaPago(e.target.value)} disabled={isReadOnlyQuote} />
+          </label>
+          <label className="block">
+            <div className="text-sm text-gray-600">Plazo de entrega</div>
+            <input className="border rounded p-2" value={plazoEntregaTxt} onChange={(e) => setPlazoEntregaTxt(e.target.value)} disabled={isReadOnlyQuote} />
+          </label>
+          <label className="block">
+            <div className="text-sm text-gray-600">Garantía</div>
+            <input className="border rounded p-2" value={garantiaTxt} onChange={(e) => setGarantiaTxt(e.target.value)} disabled={isReadOnlyQuote} />
+          </label>
+          <label className="block">
+            <div className="text-sm text-gray-600">Mant. de oferta</div>
+            <input className="border rounded p-2" value={mantOfertaTxt} onChange={(e) => setMantOfertaTxt(e.target.value)} disabled={isReadOnlyQuote} />
+          </label>
+          {canManagePresupuesto && quote?.is_current && quoteEstado === "pendiente" && (
+            <button className="bg-blue-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={emitirPresupuesto} disabled={emitiendo || Boolean(quote?.technical && (quote.technical.motivo_bloqueo || quote.technical.requiere_actualizacion || quote.technical.submitted_revision !== quote.technical.scope_revision))}>
+              {emitiendo ? "Emitiendo..." : "Emitir presupuesto"}
+            </button>
+          )}
+          {canOpenPdf && (
+            <button className="underline text-blue-700" onClick={() => abrirPdf()} type="button">
+              Ver/Descargar
+            </button>
+          )}
+          {canManagePresupuesto && quote?.is_current && quoteEstado === "presupuestado" && (
+            <button className="bg-emerald-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={aprobarPresupuesto} disabled={aprobando} type="button">
+              {aprobando ? "Aprobando..." : "Aprobar"}
+            </button>
+          )}
+          {canManagePresupuesto && quote?.is_current && canRejectQuote && (
+            <button
+              className="bg-amber-600 text-white px-3 py-2 rounded disabled:opacity-60"
+              onClick={() => {
+                setRejectModalError("");
+                setRejectModalOpen(true);
+              }}
+              disabled={rechazando}
+              type="button"
+            >
+              {rechazando ? "Rechazando..." : "Rechazar"}
+            </button>
+          )}
+          {canManagePresupuesto && quote?.is_current && ["presupuestado", "aprobado"].includes(quoteEstado) && (
+            <button
+              className="bg-red-600 text-white px-3 py-2 rounded disabled:opacity-60"
+              onClick={() => {
+                setAnularModalError("");
+                setAnularModalOpen(true);
+              }}
+              disabled={anulando}
+              type="button"
+            >
+              {anulando ? "Anulando..." : "Anular"}
+            </button>
+          )}
+          {canManagePresupuesto && quote?.is_current && quote?.can_revert_rejection && (
+            <button className="bg-amber-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={revertirRechazo} disabled={creandoVersion} type="button">
+              {creandoVersion ? "Revirtiendo..." : "Revertir rechazo"}
+            </button>
+          )}
+          {canManagePresupuesto && !quote?.technical && quote?.is_current && quote?.can_create_new_version && (
+            <button className="bg-slate-700 text-white px-3 py-2 rounded disabled:opacity-60" onClick={crearNuevaVersion} disabled={creandoVersion} type="button">
+              {creandoVersion ? "Creando..." : "Nueva versión"}
+            </button>
+          )}
+          {canManagePresupuesto && quote?.is_current && quoteEstado === "pendiente" && (
+            <button className="bg-neutral-600 text-white px-3 py-2 rounded disabled:opacity-60" onClick={marcarNoAplica} disabled={emitiendo} type="button">
+              {emitiendo ? "Marcando..." : "No aplica"}
+            </button>
+          )}
+          {canManagePresupuesto && quote?.is_current && quoteEstado === "no_aplica" && (
+            <button className="bg-neutral-500 text-white px-3 py-2 rounded disabled:opacity-60" onClick={quitarNoAplica} disabled={emitiendo} type="button">
+              {emitiendo ? "Marcando..." : "Quitar 'No aplica'"}
+            </button>
+          )}
+          {quote ? (
+            <div className="ml-auto text-right">
+              <div className="text-xs text-slate-500">Total con IVA</div>
+              <div className="text-lg font-bold text-slate-900">{money(quote.total)}</div>
             </div>
           ) : null}
-          {!quote.technical && <div className="flex items-end gap-3 mb-4">
-            <div>
-              <label className="block text-sm text-gray-600 mb-1">Mano de obra</label>
-              <input type="number" step="0.01" min="0" className="border rounded p-2 w-48 text-right" value={manoObraStr} onChange={(e) => setManoObraStr(e.target.value)} disabled={isReadOnlyQuote} />
-            </div>
-            <button className="bg-blue-600 text-white px-3 py-2 rounded" onClick={saveManoObra} type="button" disabled={isReadOnlyQuote}>
-              Guardar
-            </button>
-          </div>
-
-          }
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            <div className="border rounded p-3">
-              <div className="text-gray-600 text-sm">Total repuestos</div>
-              <div className="text-lg font-semibold">{money(quote.tot_repuestos)}</div>
-            </div>
-            <div className="border rounded p-3">
-              <div className="text-gray-600 text-sm">{quote.technical?.labor_snapshot?.modo_cobro === "trabajos" ? "Trabajos" : "Mano de obra"}</div>
-              <div className="text-lg font-semibold">{money(quote.technical?.labor_snapshot?.modo_cobro === "trabajos" ? quote.tot_trabajos : quote.mano_obra)}</div>
-            </div>
-            <div className="border rounded p-3">
-              <div className="text-gray-600 text-sm">IVA 21%</div>
-              <div className="text-lg font-semibold">{money(quote.iva_21)}</div>
-            </div>
-            <div className="border rounded p-3">
-              <div className="text-gray-600 text-sm">Total</div>
-              <div className="text-lg font-semibold">{money(quote.subtotal)}</div>
-            </div>
-            <div className="border rounded p-3">
-              <div className="text-gray-600 text-sm">Costo cliente (con IVA)</div>
-              <div className="text-xl font-bold">{money(quote.total)}</div>
-            </div>
-          </div>
-        </>
-      )}
+        </div>
+      </div>
 
       {repuestoCreateContext && repuestoCreateContext.ingresoId === id && canCreateRepuesto && !isReadOnlyQuote ? (
         <RepuestoCreateModal

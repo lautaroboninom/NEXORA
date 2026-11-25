@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  CalendarClock,
   CalendarDays,
   CheckCircle2,
   ExternalLink,
+  History,
   MapPinned,
   Navigation,
   PauseCircle,
@@ -33,6 +35,8 @@ import {
 import { useAuth } from "../context/AuthContext";
 import { can, PERMISSION_CODES } from "../lib/permissions";
 import { useLocation, useNavigate } from "react-router-dom";
+import { formatDateOnly } from "../lib/ui-helpers";
+import RouteSheetHistory from "../components/RouteSheetHistory";
 
 const STATUS_LABELS = {
   pendiente: "Pendiente",
@@ -57,7 +61,26 @@ const DESTINATION_META = {
 
 const ADDRESS_BOOK_LIMIT = 300;
 
-const todayIso = () => new Date().toISOString().slice(0, 10);
+const DELIVERED_ORDER_STATUSES = new Set([
+  "entregado_pendiente_facturacion",
+  "entregado_no_facturable",
+  "facturado",
+]);
+
+const ROUTE_DATE_FORMAT = new Intl.DateTimeFormat("es-AR", {
+  timeZone: "America/Argentina/Buenos_Aires",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+const todayIso = () => {
+  const parts = Object.fromEntries(ROUTE_DATE_FORMAT.formatToParts().map(({ type, value }) => [type, value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+};
+
+const hasRegisteredDelivery = (stop) =>
+  Boolean(stop.deliveryOrder?.deliveredAt) || DELIVERED_ORDER_STATUSES.has(stop.deliveryOrder?.status);
 
 const addDaysIso = (value, days = 1) => {
   const parts = clean(value).split("-").map((part) => Number(part));
@@ -66,9 +89,16 @@ const addDaysIso = (value, days = 1) => {
   return date.toISOString().slice(0, 10);
 };
 
+const postponeMinDate = (routeDate) => {
+  const nextDate = addDaysIso(routeDate);
+  const today = todayIso();
+  return nextDate < today ? today : nextDate;
+};
+
 const emptyForm = (routeDate = todayIso()) => ({
   id: "",
   routeDate,
+  originalRouteDate: "",
   requesterName: "",
   timeWindow: "",
   locationId: "",
@@ -114,7 +144,7 @@ function IconButton({ title, children, className = "", ...props }) {
   );
 }
 
-function CompleteButton({ onClick, disabled }) {
+function CompleteButton({ onClick, disabled, label = "Entregado" }) {
   return (
     <button
       type="button"
@@ -123,7 +153,7 @@ function CompleteButton({ onClick, disabled }) {
       className="col-span-2 inline-flex h-10 w-full min-w-0 items-center justify-center gap-2 rounded border border-emerald-300 bg-emerald-50 px-3 text-sm font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-40 sm:col-span-1 sm:h-9 sm:w-auto sm:min-w-[7rem]"
     >
       <CheckCircle2 size={17} />
-      Entregado
+      {label}
     </button>
   );
 }
@@ -155,18 +185,38 @@ function StopCard({
   const query = mapQuery(stop);
   const order = stop.deliveryOrder || null;
   const closed = ["completado", "cancelado"].includes(stop.status);
+  const daysOverdue = stop.daysOverdue || 0;
+  const deliveryRegistered = !closed && hasRegisteredDelivery(stop);
   const source = stop.locationSourceType ? destinationMeta(stop) : null;
   return (
     <article
-      className={`rounded-md border bg-white p-3 shadow-sm transition ${selected ? "border-blue-500 ring-2 ring-blue-100" : "border-gray-200"}`}
+      className={`rounded-md border bg-white p-3 shadow-sm transition ${selected ? "border-blue-500 ring-2 ring-blue-100" : daysOverdue ? "border-amber-300" : "border-gray-200"}`}
     >
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <button type="button" onClick={onSelect} className="min-w-0 w-full text-left sm:flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="break-words font-medium text-gray-900">{stop.placeName || order?.customerName || "Sin lugar"}</span>
             <StatusPill status={stop.status} />
+            {daysOverdue > 0 && (
+              <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-semibold text-amber-900">
+                Atrasada · {daysOverdue} {daysOverdue === 1 ? "día" : "días"}
+              </span>
+            )}
+            {stop.postponedAt && !closed && (
+              <span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-medium text-sky-800">
+                Reprogramada
+              </span>
+            )}
             {source && <span className={`rounded-full border px-2 py-0.5 text-xs font-medium ${source.cls}`}>{source.label}</span>}
           </div>
+          {daysOverdue > 0 && (
+            <p className="mt-1 text-xs font-medium text-amber-900">
+              Programada para el <time dateTime={stop.routeDate}>{formatDateOnly(stop.routeDate)}</time>
+            </p>
+          )}
+          {deliveryRegistered && (
+            <p className="mt-1 text-xs font-medium text-emerald-800">Entrega registrada en la orden</p>
+          )}
           <div className="mt-1 whitespace-pre-wrap break-words text-sm text-gray-700">{stop.task || "-"}</div>
           <div className="mt-1 text-xs text-gray-500">
             {stop.timeWindow || "-"} {stop.requesterName ? `· ${stop.requesterName}` : ""}
@@ -183,12 +233,16 @@ function StopCard({
         <div className="grid grid-cols-4 gap-1 sm:flex sm:shrink-0 sm:flex-wrap sm:justify-end">
           {canManage && (
             <>
-              <IconButton title="Subir" onClick={() => onMove(stop, -1)} disabled={saving || isFirst}>
-                <ArrowUp size={16} />
-              </IconButton>
-              <IconButton title="Bajar" onClick={() => onMove(stop, 1)} disabled={saving || isLast}>
-                <ArrowDown size={16} />
-              </IconButton>
+              {onMove && (
+                <>
+                  <IconButton title="Subir" onClick={() => onMove(stop, -1)} disabled={saving || isFirst}>
+                    <ArrowUp size={16} />
+                  </IconButton>
+                  <IconButton title="Bajar" onClick={() => onMove(stop, 1)} disabled={saving || isLast}>
+                    <ArrowDown size={16} />
+                  </IconButton>
+                </>
+              )}
               <IconButton title="Editar" onClick={() => onEdit(stop)} disabled={saving || closed}>
                 <Pencil size={16} />
               </IconButton>
@@ -198,7 +252,11 @@ function StopCard({
             </>
           )}
           {canComplete && (
-            <CompleteButton onClick={() => onComplete(stop)} disabled={saving || stop.status === "completado" || stop.status === "cancelado"} />
+            <CompleteButton
+              onClick={() => onComplete(stop)}
+              disabled={saving || closed}
+              label={deliveryRegistered ? "Cerrar parada" : undefined}
+            />
           )}
           {canPostpone && (
             <IconButton title="Posponer" onClick={() => onPostpone(stop)} disabled={saving || stop.status === "completado" || stop.status === "cancelado"} className="text-sky-700">
@@ -238,7 +296,6 @@ function StopCard({
 function PostponeModal({ form, saving, onChange, onClose, onSubmit }) {
   const stop = form.stop;
   if (!form.open || !stop) return null;
-  const currentDate = clean(stop.routeDate);
   return (
     <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/30 px-3 py-4 sm:items-center">
       <form onSubmit={onSubmit} className="w-full max-w-sm rounded-md border bg-white shadow-xl">
@@ -259,7 +316,7 @@ function PostponeModal({ form, saving, onChange, onClose, onSubmit }) {
               <input
                 type="date"
                 value={form.routeDate}
-                min={currentDate ? addDaysIso(currentDate, 1) : undefined}
+                min={postponeMinDate(stop.routeDate)}
                 onChange={(event) => onChange({ routeDate: event.target.value })}
                 className="w-full bg-transparent outline-none"
                 required
@@ -384,8 +441,12 @@ export default function HojaDeRuta() {
   const location = useLocation();
   const navigate = useNavigate();
   const [routeDate, setRouteDate] = useState(() => new URLSearchParams(window.location.search).get("date") || todayIso());
+  const [followsToday, setFollowsToday] = useState(() => !new URLSearchParams(window.location.search).get("date"));
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [stops, setStops] = useState([]);
+  const [overdueStops, setOverdueStops] = useState([]);
   const [selectedId, setSelectedId] = useState("");
+  const loadRequestId = useRef(0);
   const [suggestedOrders, setSuggestedOrders] = useState([]);
   const [locations, setLocations] = useState([]);
   const [locationQuery, setLocationQuery] = useState("");
@@ -405,24 +466,42 @@ export default function HojaDeRuta() {
   const canComplete = can(user, PERMISSION_CODES.ACTION_ROUTE_SHEET_COMPLETE);
   const canPostpone = can(user, PERMISSION_CODES.ACTION_ROUTE_SHEET_POSTPONE);
 
-  const selectedStop = useMemo(
-    () => stops.find((stop) => stop.id === selectedId) || stops[0] || null,
-    [selectedId, stops]
-  );
+  const visibleStops = useMemo(() => [...overdueStops, ...stops], [overdueStops, stops]);
+  const selectedStop = visibleStops.find((stop) => stop.id === selectedId) || visibleStops[0] || null;
 
   const load = async (date = routeDate) => {
+    const requestId = ++loadRequestId.current;
     setLoading(true);
     try {
       const data = await getRouteSheet({ date });
+      if (requestId !== loadRequestId.current) return;
       const items = Array.isArray(data?.items) ? data.items : [];
+      const overdueItems = Array.isArray(data?.overdueItems) ? data.overdueItems : [];
       setStops(items);
-      setSelectedId((prev) => (items.some((item) => item.id === prev) ? prev : items[0]?.id || ""));
+      setOverdueStops(overdueItems);
+      const selection = [...overdueItems, ...items];
+      setSelectedId((prev) => (selection.some((item) => item.id === prev) ? prev : selection[0]?.id || ""));
       setError("");
     } catch (err) {
+      if (requestId !== loadRequestId.current) return;
+      setStops([]);
+      setOverdueStops([]);
+      setSelectedId("");
       setError(err?.message || "No se pudo cargar la Hoja de ruta.");
     } finally {
-      setLoading(false);
+      if (requestId === loadRequestId.current) setLoading(false);
     }
+  };
+
+  const selectDate = (date) => {
+    setFollowsToday(!date);
+    setRouteDate(date || todayIso());
+  };
+
+  const refreshRoute = () => {
+    const date = followsToday ? todayIso() : routeDate;
+    if (date !== routeDate) setRouteDate(date);
+    else load();
   };
 
   const loadSuggestedOrders = async (date = routeDate) => {
@@ -452,9 +531,7 @@ export default function HojaDeRuta() {
     const customerId = clean(params.get("customerId"));
     const placeName = clean(params.get("placeName"));
     const address = clean(params.get("address"));
-    if (dateParam && dateParam !== routeDate) {
-      setRouteDate(dateParam);
-    }
+    if (dateParam) selectDate(dateParam);
     if (!orderId && (routeLocationId || customerId || placeName || address)) {
       setForm((prev) => ({
         ...emptyForm(dateParam || routeDate),
@@ -551,6 +628,7 @@ export default function HojaDeRuta() {
     setForm({
       id: stop.id,
       routeDate: stop.routeDate || routeDate,
+      originalRouteDate: stop.routeDate,
       requesterName: stop.requesterName || "",
       timeWindow: stop.timeWindow || "",
       locationId: stop.locationId || "",
@@ -607,12 +685,15 @@ export default function HojaDeRuta() {
       };
       if (form.id) await patchRouteStop(form.id, payload);
       else await postRouteStop(payload);
-      const savedDate = payload.routeDate || routeDate;
-      if (savedDate !== routeDate) setRouteDate(savedDate);
+      const viewDate = payload.routeDate === form.originalRouteDate ? routeDate : payload.routeDate;
       setFormOpen(false);
       setError("");
-      await load(savedDate);
-      await loadSuggestedOrders(savedDate);
+      if (viewDate !== routeDate) {
+        selectDate(viewDate);
+      } else {
+        await load();
+        await loadSuggestedOrders();
+      }
     } catch (err) {
       setError(err?.message || "No se pudo guardar la parada.");
     } finally {
@@ -622,7 +703,7 @@ export default function HojaDeRuta() {
 
   const completeStop = async (stop) => {
     const payload = {};
-    if (stop.deliveryOrderId && !clean(stop.deliveryOrder?.remitoNumber)) {
+    if (stop.deliveryOrderId && !hasRegisteredDelivery(stop) && !clean(stop.deliveryOrder?.remitoNumber)) {
       const remitoNumber = window.prompt("Número de remito", "");
       if (!clean(remitoNumber)) return;
       payload.remitoNumber = remitoNumber;
@@ -645,7 +726,7 @@ export default function HojaDeRuta() {
     setPostponeForm({
       open: true,
       stop,
-      routeDate: addDaysIso(currentDate, 1),
+      routeDate: postponeMinDate(currentDate),
       note: stop.postponeNote || "",
     });
     setError("");
@@ -670,8 +751,9 @@ export default function HojaDeRuta() {
       setError("Elegí la fecha a la que querés mover la parada.");
       return;
     }
-    if (targetDate <= currentDate) {
-      setError("La nueva fecha debe ser posterior a la fecha actual.");
+    const minDate = postponeMinDate(currentDate);
+    if (targetDate < minDate) {
+      setError(`Elegí el ${formatDateOnly(minDate)} o una fecha posterior.`);
       return;
     }
     setSaving(true);
@@ -769,7 +851,27 @@ export default function HojaDeRuta() {
     setAddressBookOpen(false);
   };
 
+  const renderStop = (stop, reorderProps) => (
+    <StopCard
+      key={stop.id}
+      stop={stop}
+      selected={selectedStop?.id === stop.id}
+      canManage={canManage}
+      canComplete={canComplete}
+      canPostpone={canPostpone}
+      onSelect={() => setSelectedId(stop.id)}
+      onEdit={openEdit}
+      onCancel={cancelStop}
+      onComplete={completeStop}
+      onPostpone={openPostpone}
+      saving={saving}
+      {...reorderProps}
+    />
+  );
+
   const selectedQuery = mapQuery(selectedStop);
+
+  if (historyOpen) return <RouteSheetHistory onBack={() => setHistoryOpen(false)} />;
 
   return (
     <div className="mx-auto flex w-full max-w-7xl flex-col gap-4 px-3 py-4 md:px-6">
@@ -787,8 +889,18 @@ export default function HojaDeRuta() {
                 Direcciones
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setHistoryOpen(true)}
+              className="inline-flex h-8 items-center gap-2 rounded border border-gray-300 bg-white px-3 text-sm text-gray-700 hover:bg-gray-50"
+            >
+              <History size={15} aria-hidden="true" />
+              Historial
+            </button>
           </div>
-          <div className="mt-1 text-sm text-gray-500">{stops.length} paradas</div>
+          <div className="mt-1 text-sm text-gray-500">
+            {stops.length} {stops.length === 1 ? "parada programada" : "paradas programadas"}
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label className="inline-flex items-center gap-2 rounded border bg-white px-3 py-2 text-sm text-gray-700">
@@ -796,11 +908,11 @@ export default function HojaDeRuta() {
             <input
               type="date"
               value={routeDate}
-              onChange={(event) => setRouteDate(event.target.value || todayIso())}
+              onChange={(event) => selectDate(event.target.value)}
               className="bg-transparent outline-none"
             />
           </label>
-          <IconButton title="Actualizar" onClick={load} disabled={loading || saving}>
+          <IconButton title="Actualizar" onClick={refreshRoute} disabled={loading || saving}>
             <RefreshCw size={16} />
           </IconButton>
           {canManage && (
@@ -889,28 +1001,27 @@ export default function HojaDeRuta() {
 
           {loading ? (
             <div className="rounded border bg-white p-6 text-center text-sm text-gray-500">Cargando...</div>
-          ) : stops.length === 0 ? (
-            <div className="rounded border bg-white p-6 text-center text-sm text-gray-500">Sin paradas para la fecha seleccionada.</div>
           ) : (
-            stops.map((stop, index) => (
-              <StopCard
-                key={stop.id}
-                stop={stop}
-                selected={selectedStop?.id === stop.id}
-                canManage={canManage}
-                canComplete={canComplete}
-                canPostpone={canPostpone}
-                onSelect={() => setSelectedId(stop.id)}
-                onEdit={openEdit}
-                onCancel={cancelStop}
-                onComplete={completeStop}
-                onPostpone={openPostpone}
-                onMove={moveStop}
-                isFirst={index === 0}
-                isLast={index === stops.length - 1}
-                saving={saving}
-              />
-            ))
+            <>
+              {overdueStops.length > 0 && (
+                <section aria-labelledby="route-overdue-title" className="space-y-2 rounded-md border border-amber-200 bg-amber-50 p-3">
+                  <h2 id="route-overdue-title" className="flex items-center gap-2 text-sm font-semibold text-amber-900">
+                    <CalendarClock size={16} aria-hidden="true" />
+                    Paradas atrasadas ({overdueStops.length})
+                  </h2>
+                  {overdueStops.map((stop) => renderStop(stop))}
+                </section>
+              )}
+              {stops.length === 0 ? (
+                <div className="rounded border bg-white p-6 text-center text-sm text-gray-500">Sin paradas para la fecha seleccionada.</div>
+              ) : (
+                stops.map((stop, index) => renderStop(stop, {
+                  onMove: moveStop,
+                  isFirst: index === 0,
+                  isLast: index === stops.length - 1,
+                }))
+              )}
+            </>
           )}
         </section>
 

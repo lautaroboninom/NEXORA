@@ -6,6 +6,11 @@
 # Value may be:
 # - string: single required permission
 # - list[str]: OR semantics (any permission grants access)
+SPARE_PARTS_MANAGE_PERMISSIONS = (
+    "action.spare_parts.manage",
+    "action.spare_parts.manage_permanent",
+)
+
 VIEW_PERMISSION_MATRIX = {
     # La intervención no tiene importes: la ve quien puede abrir la hoja de servicio y la
     # modifican el técnico asignado y quien presupuesta (se controla en technical_interventions).
@@ -298,6 +303,8 @@ VIEW_PERMISSION_MATRIX = {
         "GET": "page.route_sheet",
         "POST": "action.route_sheet.manage",
     },
+    "RouteSheetHistoryView": {"GET": "page.route_sheet", "HEAD": "page.route_sheet"},
+    "RouteSheetHistoryDetailView": {"GET": "page.route_sheet", "HEAD": "page.route_sheet"},
     "RouteSheetDetailView": {"PATCH": "action.route_sheet.manage"},
     "RouteSheetCompleteView": {"POST": "action.route_sheet.complete"},
     "RouteSheetPostponeView": {"POST": "action.route_sheet.postpone"},
@@ -352,23 +359,27 @@ VIEW_PERMISSION_MATRIX = {
     "UsuarioNotificacionesView": {"GET": "action.users.manage_permissions", "PUT": "action.users.manage_permissions"},
     # Repuestos
     "CatalogoRepuestosView": {"GET": "page.spare_parts"},
-    "RepuestosView": {"GET": "page.spare_parts", "POST": "action.spare_parts.manage"},
-    "RepuestosSincronizacionView": {"GET": "page.spare_parts", "POST": "action.spare_parts.manage"},
-    "RepuestoVinculoBejermanView": {"POST": "action.spare_parts.manage"},
+    "RepuestosView": {"GET": "page.spare_parts", "POST": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestosSincronizacionView": {"GET": "page.spare_parts", "POST": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestoVinculoBejermanView": {"POST": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestosBejermanArticulosView": {"GET": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestoAltaBejermanView": {"GET": SPARE_PARTS_MANAGE_PERMISSIONS, "POST": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestoAltaBejermanVerificarView": {"POST": SPARE_PARTS_MANAGE_PERMISSIONS},
     "RepuestoConteoView": {"POST": "page.spare_parts"},
     "RepuestosOperacionesView": {"GET": "page.spare_parts"},
-    "RepuestoOperacionResolverView": {"POST": "action.spare_parts.manage"},
-    "RepuestoOperacionVerificarView": {"POST": "action.spare_parts.manage"},
-    "RepuestoOperacionDescartarView": {"POST": "action.spare_parts.manage"},
-    "RepuestosSubrubrosView": {"GET": "page.spare_parts", "POST": "action.spare_parts.manage"},
-    "RepuestosSubrubroDetailView": {"PATCH": "action.spare_parts.manage", "DELETE": "action.spare_parts.manage"},
-    "RepuestoDetailView": {"GET": "page.spare_parts", "PATCH": "action.spare_parts.manage", "DELETE": "action.spare_parts.manage"},
-    "RepuestosConfigView": {"GET": "page.spare_parts", "PATCH": "action.spare_parts.manage"},
+    "RepuestoOperacionResolverView": {"POST": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestoOperacionVerificarView": {"POST": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestoOperacionDescartarView": {"POST": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestosSubrubrosView": {"GET": "page.spare_parts", "POST": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestosSubrubroDetailView": {"PATCH": SPARE_PARTS_MANAGE_PERMISSIONS, "DELETE": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestoDetailView": {"GET": "page.spare_parts", "PATCH": SPARE_PARTS_MANAGE_PERMISSIONS, "DELETE": SPARE_PARTS_MANAGE_PERMISSIONS},
+    "RepuestosConfigView": {"GET": "page.spare_parts", "PATCH": SPARE_PARTS_MANAGE_PERMISSIONS},
     "RepuestosMovimientosView": {"GET": "page.spare_parts"},
     "RepuestosCambiosView": {"GET": "page.spare_parts"},
-    "RepuestosCompraMovimientoView": {"POST": "action.spare_parts.manage"},
+    "RepuestosCompraMovimientoView": {"POST": SPARE_PARTS_MANAGE_PERMISSIONS},
     "RepuestosStockPermisosView": {"GET": "page.spare_parts", "POST": "action.spare_parts.manage_24h_permissions"},
     "RepuestosStockPermisoDetailView": {"PATCH": "action.spare_parts.manage_24h_permissions"},
+    "RepuestosResponsablesView": {"GET": "action.spare_parts.manage_24h_permissions"},
     # Producción MoviVac
     "ProductionCatalogView": {"GET": "page.production"},
     "ProductionPreflightView": {"POST": "page.production"},

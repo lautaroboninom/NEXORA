@@ -1,6 +1,15 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import RepuestosDialog from "./RepuestosDialog";
-import { cantidadRepuesto, registrarConteoRepuesto, vincularRepuestoBejerman } from "../lib/repuestos-api";
+import RepuestoModeloBejerman from "./RepuestoModeloBejerman.jsx";
+import {
+  buscarArticulosBejerman,
+  cantidadRepuesto,
+  crearAltaBejermanRepuesto,
+  getAltaBejermanRepuesto,
+  registrarConteoRepuesto,
+  verificarAltaBejermanRepuesto,
+  vincularRepuestoBejerman,
+} from "../lib/repuestos-api";
 import { codigoOficialRepuesto, esRepuestoUsado, fechaLote, stockRepuesto } from "../lib/repuestos-inventario.js";
 import { cantidadConSigno } from "../lib/repuestos-movimientos.js";
 
@@ -57,9 +66,131 @@ function ConteoPorPartida({ partidas, valores, setValores, nuevas, setNuevas }) 
   </div>;
 }
 
-export default function RepuestoGestionModal({ item, mode, onClose, onUpdated }) {
+const subrubroTexto = (row) => row?.subrubro
+  ? `Subrubro ${row.subrubro}${row.subrubro_nombre ? ` · ${row.subrubro_nombre}` : ""}`
+  : "Sin subrubro en Bejerman";
+
+function BuscadorVinculo({ item, codigo, setCodigo, disabled }) {
+  const [query, setQuery] = useState(item.bejerman_vinculado ? "" : (item.nombre || ""));
+  const [estado, setEstado] = useState({ loading: false, error: "", data: null, query: "" });
+
+  async function buscar() {
+    const texto = query.trim();
+    if (texto.length < 2 || estado.loading) return;
+    setEstado({ loading: true, error: "", data: null, query: texto });
+    try {
+      const data = await buscarArticulosBejerman(texto);
+      setEstado({ loading: false, error: "", data, query: texto });
+    } catch (e) {
+      setEstado({ loading: false, error: e?.message || "No se pudo buscar en Bejerman.", data: null, query: texto });
+    }
+  }
+
+  const resultados = estado.data?.resultados || [];
+  return <div className="space-y-2">
+    <label className="block text-sm font-medium">Buscar en Bejerman
+      <div className="mt-1 flex gap-2">
+        <input className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" value={query} disabled={disabled} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); buscar(); } }} placeholder="Código o descripción en Bejerman" autoFocus />
+        <button type="button" onClick={buscar} disabled={disabled || estado.loading || query.trim().length < 2} className="shrink-0 rounded-lg border px-3 py-2 text-sm disabled:opacity-50">{estado.loading ? "Buscando…" : "Buscar"}</button>
+      </div>
+    </label>
+    {estado.loading && <p className="text-xs text-slate-500">Leyendo el maestro de Bejerman; tarda unos segundos.</p>}
+    {estado.error && <p role="alert" className="text-xs text-red-700">{estado.error}</p>}
+    {estado.data && (resultados.length ? <>
+      {resultados[0].parecido && <p className="text-xs text-amber-800">Ninguno tiene todas esas palabras: estos son los más parecidos.</p>}
+      <ul className="max-h-56 divide-y overflow-auto rounded-lg border text-sm">
+        {resultados.map((row) => {
+          const otraFicha = row.ficha && row.ficha.id !== item.id;
+          const elegido = codigo.trim() === row.codigo;
+          return <li key={row.codigo} className={`flex items-center justify-between gap-2 p-2 ${elegido ? "bg-blue-50" : ""}`}>
+            <div className="min-w-0">
+              <span className="font-mono font-medium">{row.codigo}</span> · {row.nombre}
+              <span className="block text-xs text-slate-500">{subrubroTexto(row)}</span>
+              {otraFicha && <span className="block text-xs text-amber-800">Ya está vinculado a la ficha {row.ficha.codigo} · {row.ficha.nombre}.</span>}
+            </div>
+            {!otraFicha && <button type="button" disabled={disabled} onClick={() => setCodigo(row.codigo)} className={`shrink-0 rounded-lg border px-3 py-1 text-xs ${elegido ? "border-blue-600 bg-blue-600 text-white" : "border-blue-600 text-blue-700"}`}>{elegido ? "Elegido" : "Elegir"}</button>}
+          </li>;
+        })}
+      </ul>
+      {estado.data.total > resultados.length && <p className="text-xs text-slate-500">Hay {estado.data.total} coincidencias: agregá palabras para acotar.</p>}
+    </> : <p className="text-xs text-amber-800">Ningún artículo de Bejerman coincide con «{estado.query}».</p>)}
+    <label className="block text-sm font-medium">Código oficial de artículo<input className={cls} value={codigo} disabled={disabled} onChange={(e) => setCodigo(e.target.value)} required placeholder="Elegilo de la búsqueda o escribí el código exacto" /></label>
+  </div>;
+}
+
+const ALTAS_PENDIENTES =["enviando", "incierto"];
+
+function AltaBejerman({ item, busy, setBusy, onClose, onCreated }) {
+  const [info, setInfo] = useState(null);
+  const [infoError, setInfoError] = useState("");
+  const [codigoModelo, setCodigoModelo] = useState("");
+  const [modelo, setModelo] = useState(null);
+  const [existente, setExistente] = useState(false);
+  const [buscando, setBuscando] = useState(false);
+  const [modeloError, setModeloError] = useState("");
+  const [descripcion, setDescripcion] = useState("");
+  const [error, setError] = useState("");
+  const [aviso, setAviso] = useState("");
+
+  useEffect(() => {
+    let live = true;
+    getAltaBejermanRepuesto(item.id)
+      .then((value) => { if (live) { setInfo(value); setDescripcion(value?.nuevo?.descripcion || ""); } })
+      .catch((e) => { if (live) setInfoError(e.message || "No se pudo preparar el alta en Bejerman."); });
+    return () => { live = false; };
+  }, [item.id]);
+
+  async function buscar() {
+    setBuscando(true); setModeloError(""); setModelo(null); setExistente(false);
+    try {
+      const value = await getAltaBejermanRepuesto(item.id, codigoModelo.trim());
+      setModelo(value.modelo || null);
+      setExistente(!!value.codigo_existente);
+    } catch (e) { setModeloError(e.message || "No se pudo leer el artículo modelo."); }
+    finally { setBuscando(false); }
+  }
+
+  async function enviar(accion) {
+    if (busy) return;
+    setBusy(true); setError(""); setAviso("");
+    try {
+      const value = await accion();
+      if (value.estado === "confirmado") { await onCreated(value.repuesto); return; }
+      setInfo((current) => ({ ...current, alta: value.alta }));
+      setAviso(value.mensaje || "");
+    } catch (e) { setError(e.message || "No se pudo completar el alta en Bejerman."); }
+    finally { setBusy(false); }
+  }
+
+  if (infoError) return <p role="alert" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{infoError}</p>;
+  if (!info) return <p className="text-sm text-slate-500">Preparando el alta…</p>;
+  const largo = info.largo_descripcion || 50;
+  const alta = info.alta;
+  const pendiente = ALTAS_PENDIENTES.includes(alta?.estado);
+  return <div className="space-y-4">
+    {error && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+    {aviso && <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">{aviso}</p>}
+    {pendiente ? <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+      <p>El alta del artículo <span className="font-mono">{alta.codigo}</span> se envió el {new Date(alta.updated_at || alta.created_at).toLocaleString("es-AR")}{alta.usuario ? ` (${alta.usuario})` : ""} y Bejerman no la confirmó. No la repitas: verificá si quedó registrada.</p>
+      <div className="mt-3 flex justify-end gap-2"><button type="button" onClick={onClose} disabled={busy} className="rounded-lg border bg-white px-4 py-2 text-sm">Cerrar</button><button type="button" onClick={() => enviar(() => verificarAltaBejermanRepuesto(item.id))} disabled={busy} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">{busy ? "Verificando…" : "Verificar en Bejerman"}</button></div>
+    </div> : <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); enviar(() => crearAltaBejermanRepuesto(item.id, { modelo: modelo.codigo, huella: modelo.huella, descripcion: descripcion.trim() })); }}>
+      <p className="text-sm text-slate-600">Se crea el artículo <span className="font-mono font-medium text-slate-900">{info.nuevo.codigo}</span> en el subrubro {info.nuevo.subrubro_nombre ? `${info.nuevo.subrubro_nombre} (${info.nuevo.subrubro})` : info.nuevo.subrubro}. La clase, el proveedor, la moneda, el IVA y los controles de stock y de partida se copian del artículo modelo; los precios quedan en cero.</p>
+      <label className="block text-sm font-medium">Descripción en Bejerman
+        <input className={cls} value={descripcion} maxLength={largo} onChange={(e) => setDescripcion(e.target.value)} required />
+        <span className="mt-1 block text-xs font-normal text-slate-500">{descripcion.length} de {largo} caracteres.</span>
+      </label>
+      <RepuestoModeloBejerman codigo={codigoModelo} onCodigoChange={(value) => { setCodigoModelo(value); setModelo(null); setExistente(false); }} onBuscar={buscar} modelo={modelo} loading={buscando} error={modeloError} />
+      {existente && <p role="alert" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">El código {info.nuevo.codigo} ya existe en Bejerman: vinculalo desde «Ya existe en Bejerman».</p>}
+      <div className="flex justify-end gap-2"><button type="button" onClick={onClose} disabled={busy} className="rounded-lg border px-4 py-2 text-sm">Cancelar</button><button disabled={busy || !modelo || existente || !descripcion.trim()} className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">{busy ? "Creando…" : "Crear en Bejerman y vincular"}</button></div>
+    </form>}
+  </div>;
+}
+
+export default function RepuestoGestionModal({ item, mode, altaBejermanHabilitada = false, onClose, onUpdated }) {
   const usado = esRepuestoUsado(item);
   const vinculo = mode === "vinculo";
+  const [vinculoModo, setVinculoModo] = useState("existente");
+  const crearEnBejerman = vinculo && altaBejermanHabilitada && vinculoModo === "crear";
   const porPartida = !usado && !!item.controla_partida && item.controla_stock !== false;
   const [codigo, setCodigo] = useState(item.bejerman_vinculado ? codigoOficialRepuesto(item) : "");
   const [deposito, setDeposito] = useState(usado ? "TALLER" : "VAL");
@@ -94,13 +225,17 @@ export default function RepuestoGestionModal({ item, mode, onClose, onUpdated })
     finally { setBusy(false); }
   }
 
-  const titulo = vinculo ? "Vincular artículo de Bejerman" : usado ? "Registrar conteo en el taller" : "Registrar conteo físico";
+  const titulo = vinculo
+    ? (altaBejermanHabilitada ? "Vincular o crear en Bejerman" : "Vincular artículo de Bejerman")
+    : usado ? "Registrar conteo en el taller" : "Registrar conteo físico";
+  const pestana = (value, label) => <button type="button" role="tab" aria-selected={vinculoModo === value} disabled={busy} onClick={() => { setVinculoModo(value); setError(""); }} className={`rounded-md px-3 py-1.5 ${vinculoModo === value ? "bg-blue-600 text-white" : "text-slate-700"}`}>{label}</button>;
   return <RepuestosDialog title={titulo} busy={busy} onClose={onClose}>
     <p className="mb-4 text-sm text-slate-600"><span className="font-medium text-slate-900">{item.nombre}</span><br />{codigoOficialRepuesto(item)}</p>
+    {vinculo && altaBejermanHabilitada && <div role="tablist" className="mb-4 inline-flex gap-1 rounded-lg border p-1 text-sm">{pestana("existente", "Ya existe en Bejerman")}{pestana("crear", "Crear en Bejerman")}</div>}
     {error && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
-    {result ? <Resultado result={result} onClose={onClose} /> : <form onSubmit={save} className="space-y-4">
+    {crearEnBejerman ? <AltaBejerman item={item} busy={busy} setBusy={setBusy} onClose={onClose} onCreated={async (repuesto) => { await onUpdated?.(repuesto); onClose(); }} /> : result ? <Resultado result={result} onClose={onClose} /> : <form onSubmit={save} className="space-y-4">
       {vinculo ? <>
-        <label className="block text-sm font-medium">Código oficial de artículo<input className={cls} value={codigo} onChange={(e) => setCodigo(e.target.value)} required placeholder="Código exacto en Bejerman" /></label>
+        <BuscadorVinculo item={item} codigo={codigo} setCodigo={setCodigo} disabled={busy} />
         <p className="text-xs text-slate-500">Se verifica el artículo en SEPID y que el código no pertenezca a otra ficha. Se conservan los costos comerciales de NEXORA.</p>
       </> : <>
         <p className="text-sm text-slate-600">{usado

@@ -7,6 +7,13 @@ export const esRepuestoUsado = (item) => item?.tipo_articulo === "usado";
 
 export const etiquetaDeposito = (codigo) => (codigo === DEPOSITO_TALLER ? "Taller" : codigo || "");
 
+// Se muestra en gris junto al nombre en los buscadores, porque dos fichas pueden llamarse igual.
+// Sin el dato (por ejemplo, un trabajo) no se muestra nada.
+export function etiquetaTipoArticulo(item) {
+  const tipo = String(item?.tipo_articulo || "").trim().toLowerCase();
+  return tipo === "nuevo" || tipo === "usado" ? `(${tipo})` : "";
+}
+
 export function stockRepuesto(item, deposito = "") {
   if (!deposito) return item || {};
   return (item?.stock_depositos || []).find((row) => row.deposito === deposito) || {};

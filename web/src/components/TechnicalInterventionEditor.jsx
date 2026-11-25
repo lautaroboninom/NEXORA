@@ -2,6 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { getTechnicalIntervention, saveTechnicalIntervention, submitTechnicalIntervention, getTechnicalParts, getTechnicalInterventionWorks, requestTechnicalCatalogItem } from "../lib/api";
 import { hoursTextFromMinutes, minutesFromHoursText } from "../lib/labor-hours";
 import { clearDraft, draftAction, loadDraft, mergeDraft, saveDraft } from "../lib/technical-draft";
+import { etiquetaTipoArticulo } from "../lib/repuestos-inventario";
+
+// Nuevo o usado, en gris junto al nombre: dos repuestos pueden llamarse igual.
+function TipoArticulo({ item }) {
+  const etiqueta = etiquetaTipoArticulo(item);
+  return etiqueta ? <span className="text-gray-500"> {etiqueta}</span> : null;
+}
 
 export const TECHNICAL_STATUS_LABELS = {
   en_preparacion: "En preparación", listo_revision: "Listo para revisar",
@@ -28,9 +35,10 @@ function buildPayload(form) {
   if (minutes === null) return null;
   return { revision: form.revision, diagnostico: form.diagnostico, minutos_estimados: minutes,
     sin_falla: form.sin_falla, observaciones: form.observaciones,
-    items: form.items.map(({ id, tipo, trabajo_id, repuesto_id, cantidad_prevista, cantidad_realizada, realizado, observaciones }) =>
+    items: form.items.map(({ id, tipo, trabajo_id, repuesto_id, cantidad_prevista, cantidad_realizada, realizado, lote_numero_serie, observaciones }) =>
       ({ id, tipo, trabajo_id, repuesto_id, cantidad_prevista,
-        cantidad_realizada: realizado ? cantidad_prevista : Math.min(Number(cantidad_realizada), Number(cantidad_prevista)), observaciones })) };
+        cantidad_realizada: realizado ? cantidad_prevista : Math.min(Number(cantidad_realizada), Number(cantidad_prevista)),
+        lote_numero_serie: tipo === "repuesto" ? lote_numero_serie || "" : "", observaciones })) };
 }
 
 export function LaborHoursInput({ value, onChange, onBlur, disabled, label = "Mano de obra (horas)" }) {
@@ -252,6 +260,12 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
       .catch((e) => { if (alive) setError(e.message); }), 250);
     return () => { alive = false; clearTimeout(timer); };
   }, [ingresoId, search, catalogVersion]);
+  // Los avisos de éxito se van solos; los errores quedan hasta cerrarlos o hasta la próxima acción.
+  useEffect(() => {
+    if (!notice) return undefined;
+    const timer = setTimeout(() => setNotice(""), 8000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   function change(patch) { loadSequence.current += 1; editVersion.current += 1; statusRef.current.dirty = true; setForm((old) => ({ ...old, ...patch })); setDirty(true); setNotice(""); }
   function changeItem(index, patch) { change({ items: form.items.map((item, i) => i === index ? { ...item, ...patch } : item) }); }
@@ -268,7 +282,9 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
       return;
     }
     change({ items: [...form.items, { key: `new-${++newItemSequence}`, tipo: kind, trabajo_id: kind === "trabajo" ? row.id : null, repuesto_id: kind === "repuesto" ? row.id : null,
-      descripcion: row.nombre, codigo: row.codigo, cantidad_prevista: 1, cantidad_realizada: 0, realizado: false, observaciones: "" }] });
+      descripcion: row.nombre, codigo: row.codigo, tipo_articulo: kind === "repuesto" ? row.tipo_articulo : null,
+      requiere_lote_numero_serie: kind === "repuesto" && Boolean(row.requiere_lote_numero_serie), lote_numero_serie: "",
+      cantidad_prevista: 1, cantidad_realizada: 0, realizado: false, observaciones: "" }] });
   }
   // Antes de enviar o de pedir un alta se guarda lo pendiente; la primera vez crea la intervención.
   async function persist() {
@@ -331,8 +347,17 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
         setForm(prepareForm(value)); setNotice("Revisión registrada.");
       })}>Ya lo revisé</button>}
     </div>}
-    {error && <div role="alert" className="rounded bg-red-50 p-3 text-red-800">{error}</div>}
-    {notice && <div role="status" className="rounded bg-green-50 p-3 text-green-800">{notice}</div>}
+    {/* Flotantes al pie: el técnico suele estar abajo, junto a «Enviar a presupuestar», y arriba no los veía. */}
+    {(error || notice) && <div className="fixed inset-x-3 bottom-4 z-40 mx-auto max-w-xl space-y-2">
+      {error && <div role="alert" className="flex items-start justify-between gap-3 rounded-lg border border-red-300 bg-red-50 p-3 text-red-800 shadow-lg">
+        <span className="whitespace-pre-wrap"><strong>No se pudo completar: </strong>{error}</span>
+        <button type="button" className="shrink-0 px-1 text-lg leading-none opacity-70 hover:opacity-100" aria-label="Cerrar aviso" onClick={() => setError("")}>×</button>
+      </div>}
+      {notice && <div role="status" className="flex items-start justify-between gap-3 rounded-lg border border-green-300 bg-green-50 p-3 text-green-800 shadow-lg">
+        <span className="whitespace-pre-wrap">{notice}</span>
+        <button type="button" className="shrink-0 px-1 text-lg leading-none opacity-70 hover:opacity-100" aria-label="Cerrar aviso" onClick={() => setNotice("")}>×</button>
+      </div>}
+    </div>}
     {pendingRequests.length > 0 && <p role="status" className="rounded bg-amber-50 p-3 text-amber-900">Hay {pendingRequests.length === 1 ? "una solicitud de alta pendiente" : `${pendingRequests.length} solicitudes de alta pendientes`}. El jefe debe resolverlas antes de enviar a presupuestar.</p>}
     <label className="block font-medium">Diagnóstico
       <textarea className="block w-full border rounded p-2 min-h-[140px] mt-1 font-normal" value={form.diagnostico} disabled={locked} onChange={(e) => change({ diagnostico: e.target.value })} placeholder="Describí la falla encontrada y el diagnóstico técnico." />
@@ -349,7 +374,7 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
           onPick={(row) => { add("repuesto", row); setSearch(""); }}
           renderOption={(row) => <>
             <span className="block text-xs text-gray-500">{row.codigo}</span>
-            <span className="block text-sm">{row.nombre}</span>
+            <span className="block text-sm">{row.nombre}<TipoArticulo item={row} /></span>
             {row.equipos_asociados?.length > 0 && <span className="block text-xs text-gray-400 break-words" title={row.equipos_asociados.join("\n")}>Equipos: {equipmentSummary(row.equipos_asociados)}</span>}
             {addedParts.has(Number(row.id)) && <span className="block text-xs text-blue-700">Ya está en la lista: suma una unidad.</span>}
           </>} />
@@ -374,9 +399,16 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
         {partItems.length > 0 ? <table className="w-full table-fixed text-sm">
           <thead><tr className="text-left text-slate-600"><th className="px-3 py-2 font-medium">Repuesto</th><th className="w-24 px-3 py-2 text-right font-medium">Cantidad</th><th className="w-20 px-3 py-2"><span className="sr-only">Acciones</span></th></tr></thead>
           <tbody>{partItems.map(({ item, index }) => <tr className="border-t align-top" key={item.id || `new-${index}`}>
-            <td className="break-words p-3"><span className="block text-xs text-slate-500">{item.codigo}</span>{item.descripcion}
+            <td className="break-words p-3"><span className="block text-xs text-slate-500">{item.codigo}</span>{item.descripcion}<TipoArticulo item={item} />
               <label className="mt-2 flex items-center gap-2 text-slate-600"><input aria-label={`Instalado: ${item.descripcion}`} type="checkbox" disabled={locked} checked={item.realizado} onChange={(e) => changeItem(index, { realizado: e.target.checked, cantidad_realizada: 0 })} />Instalado</label>
               {!item.realizado && Number(item.cantidad_realizada) > 0 && <span className="mt-1 block text-xs text-slate-500">En curso</span>}
+              <label className="mt-2 block text-xs font-medium text-slate-600">Lote o N.º de serie{item.requiere_lote_numero_serie ? " *" : " (opcional)"}
+                <textarea aria-label={`Lote o número de serie: ${item.descripcion}`} aria-required={item.requiere_lote_numero_serie && item.realizado}
+                  className="mt-1 block min-h-10 w-full resize-y rounded border p-2 font-normal text-slate-900" disabled={locked} maxLength={500}
+                  value={item.lote_numero_serie || ""} onChange={(e) => changeItem(index, { lote_numero_serie: e.target.value })}
+                  placeholder={item.requiere_lote_numero_serie ? "Obligatorio al marcar Instalado" : "Cargalo cuando corresponda"} />
+              </label>
+              {Number(item.cantidad_prevista) > 1 && <span className="mt-1 block text-xs text-slate-500">Para más de una unidad, separá los identificadores con una coma o un renglón.</span>}
             </td>
             <td className="p-3"><input aria-label={`Cantidad: ${item.descripcion}`} className="w-full rounded border p-2 text-right" disabled={locked} type="number" min="0.01" step="0.01" value={item.cantidad_prevista} onChange={(e) => changeQuantity(index, e.target.value)} /></td>
             <td className="p-3"><button type="button" className="text-red-700 underline" aria-label={`Quitar repuesto: ${item.descripcion}`} disabled={locked} onClick={() => change({ items: form.items.filter((_, i) => i !== index) })}>Quitar</button></td>
@@ -395,6 +427,7 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
       </>}
       <button type="button" disabled={busy || dirty} className="border rounded px-4 py-2 disabled:opacity-50" title={dirty ? "Esperá a que se guarden los cambios antes de actualizar la carga." : undefined} onClick={() => run(async () => { await refreshData({ allowBusy: true }); await onSaved?.(); setNotice("Carga actualizada."); })}>Actualizar carga</button>
     </div>
+    {!readOnly && pendingRequests.length > 0 && <p className="-mt-2 text-sm text-amber-900">Para enviar a presupuestar, el jefe tiene que resolver {pendingRequests.length === 1 ? "la solicitud de alta pendiente" : "las solicitudes de alta pendientes"}.</p>}
     {showRequest && !readOnly && <form className="rounded bg-slate-50 border p-3 grid gap-3 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); run(async () => { await persist(); await requestTechnicalCatalogItem({ ...request, ingreso_id: ingresoId }); setForm(prepareForm(await getTechnicalIntervention(ingresoId))); await onSaved?.(); setRequest({ tipo: "repuesto", nombre: "", cantidad: 1, observaciones: "" }); setShowRequest(false); setNotice("Solicitud de alta enviada al jefe."); }); }}>
       <label className="text-sm">Tipo<select className="block border rounded p-2 w-full" disabled={locked} value={request.tipo} onChange={(e) => setRequest({ ...request, tipo: e.target.value, cantidad: 1 })}><option value="repuesto">Repuesto</option><option value="trabajo">Trabajo</option></select></label>
       {request.tipo === "repuesto" && <label className="text-sm">Cantidad<input className="block border rounded p-2 w-full" disabled={locked} type="number" min="0.01" step="0.01" value={request.cantidad} onChange={(e) => setRequest({ ...request, cantidad: e.target.value })} /></label>}

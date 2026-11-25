@@ -6816,6 +6816,9 @@ class NuevoIngresoView(APIView):
     @transaction.atomic
     def post(self, request):
         require_any_permission(request, ["action.ingreso.create", "page.new_ingreso"])
+        data = request.data or {}
+        if not isinstance(data.get("etiq_garantia_ok"), bool):
+            return Response({"detail": "Indique si las fajas de garantía están OK o abiertas."}, status=400)
         # Best-effort: ensure PK sequences are aligned to prevent duplicate key
         # errors due to out-of-sync sequences after legacy imports.
         try:
@@ -6824,7 +6827,6 @@ class NuevoIngresoView(APIView):
             repair_pk_sequence('ingresos')
         except Exception:
             pass
-        data = request.data or {}
         cliente = data.get("cliente") or {}
         equipo = data.get("equipo") or {}
         bejerman_sale = data.get("bejerman_sale") or {}
@@ -7535,6 +7537,11 @@ class NuevoIngresoLoteView(APIView):
         raw_items = data.get("items") or []
         if not isinstance(raw_items, list) or not raw_items:
             return Response({"detail": "Debe agregar al menos un equipo al lote."}, status=400)
+        for index, item in enumerate(raw_items):
+            if not isinstance(item, dict):
+                return Response({"detail": "Cada equipo del lote debe ser un objeto.", "item_index": index}, status=400)
+            if not isinstance(item.get("etiq_garantia_ok"), bool):
+                return Response({"detail": "Indique si las fajas de garantía están OK o abiertas para cada equipo del remito.", "item_index": index}, status=400)
         user_id = getattr(getattr(request, "user", None), "id", None) or getattr(request, "user_id", None)
         preflight = preflight_ris_for_request_payload(data, user_id=user_id)
         if not preflight.get("can_emit"):
@@ -9326,8 +9333,19 @@ class MarcarControladoSinDefectoView(APIView):
         # (patrimonio de la empresa / alquiler / demo). Para los equipos de clientes, no
         # se toca el presupuesto: queda en el estado que tenga (ej: 'pendiente') para
         # permitir cotizar la revisión técnica o definir su cobro manualmente.
+        #
+        # La devolución de una demo es nuestra aunque no tenga número MG y el ingreso siga a
+        # nombre del cliente que la devolvió. Sin esta segunda condición la OS 29918 quedó
+        # con el presupuesto 'pendiente', a la vista en la cola de presupuestos (13/11/2026).
         mg_ctx = _fetch_ingreso_device_mg_context(ingreso_id)
         es_propio_mg = bool(mg_ctx and mg_ctx.get("es_propietario_mg"))
+        if not es_propio_mg:
+            try:
+                es_propio_mg = ingreso_is_demo_return(ingreso_id)
+            except Exception:
+                # Sin poder leer el motivo se sigue como equipo de cliente: el presupuesto
+                # queda como estaba y se puede marcar 'No aplica' a mano.
+                logger.exception("No se pudo determinar si es devolución de demo", extra={"ingreso_id": ingreso_id})
 
         presupuesto_set = []
         if es_propio_mg:

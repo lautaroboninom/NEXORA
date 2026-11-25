@@ -3482,7 +3482,10 @@ def build_delivery_remito_comprobante(
     sort_order = 1
     total = Decimal("0")
     tax_total = Decimal("0")
-    customer_uses_gross_unit_price = as_string(customer_fields.get("Cliente_SitIVA")) in {"5", "6"}
+    # Consumidor Final (3), Exento (5) y Monotributo (6) reciben comprobantes «B»: el
+    # importador de Bejerman espera el precio con IVA incluido. OE-00821 (Consumidor
+    # Final) fue rechazado por «Máximo para Ajustar diferencias» con el precio neto.
+    customer_uses_gross_unit_price = as_string(customer_fields.get("Cliente_SitIVA")) in {"3", "5", "6"}
     for order in orders:
         is_service_release = order.get("deliveryType") == "service_release"
         # El cambio de equipos es una venta: mismo encabezado, más el pie con lo recibido.
@@ -3584,7 +3587,7 @@ def build_delivery_remito_comprobante(
                 unit_price_decimal = _delivery_decimal(unit_price)
                 discount_decimal = _delivery_decimal(discount_percent)
                 vat_rate_decimal = _delivery_decimal(vat["rate"])
-                # Para SitIVA 5 y 6 el importador de Bejerman interpreta el precio unitario
+                # Para SitIVA 3, 5 y 6 el importador de Bejerman interpreta el precio unitario
                 # y Item_Importe como importes con IVA incluido. El neto, la tasa y el
                 # IVA siguen discriminados: poner la tasa en cero rompería la factura
                 # posterior. Los demás clientes mantienen el contrato de precio neto.

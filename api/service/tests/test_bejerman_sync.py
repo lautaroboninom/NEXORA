@@ -2866,6 +2866,8 @@ class BejermanSyncTest(TestCase):
         self.assertEqual([item["Item_Partida"] for item in article_lines], ["SN-RIS-ALQ-001"])
 
     def test_nuevo_ingreso_lote_baja_alquiler_existente_alquilado_sin_mg_emite_rda(self):
+        # Alquilado al mismo cliente que lo devuelve: el alquiler se anotó con otra escritura y
+        # sin la forma societaria, como suele pasar con `alquiler_a`.
         with connection.cursor() as cur:
             cur.execute(
                 """
@@ -2874,7 +2876,7 @@ class BejermanSyncTest(TestCase):
                 )
                 VALUES (%s,%s,%s,%s,%s,TRUE,%s)
                 """,
-                [self.customer_id, self.marca_id, self.model_id, "SN-RDA-ALQ-EXIST", "", "ANDREOLI"],
+                [self.customer_id, self.marca_id, self.model_id, "SN-RDA-ALQ-EXIST", "", "cliente bejerman"],
             )
         fake = FakeRisClient(number="00004572")
         payload = self._lote_payload("SN-RDA-ALQ-EXIST")
@@ -2895,6 +2897,52 @@ class BejermanSyncTest(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data["remito_number"], "RDA R 00004-00004572")
         self.assertEqual(fake.comprobantes[0]["Comprobante_Tipo"], "RDA")
+
+    def test_nuevo_ingreso_lote_no_emite_rda_de_un_equipo_alquilado_a_otro_cliente(self):
+        # OS 29957, 16/11/2026: el MG 1490 estaba alquilado a SIMPLE SALUD y el RDA salió a
+        # nombre de SIED. No se crea ninguna OS ni se manda nada a Bejerman.
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO devices(
+                    customer_id, marca_id, model_id, numero_serie, numero_interno, alquilado, alquiler_a
+                )
+                VALUES (%s,%s,%s,%s,%s,TRUE,%s)
+                """,
+                [self.customer_id, self.marca_id, self.model_id, "SN-RDA-OTRO-CLI", "", "SIMPLE SALUD SA"],
+            )
+        fake = FakeRisClient(number="00004574")
+        payload = self._lote_payload("SN-RDA-OTRO-CLI")
+        payload["items"][0]["motivo"] = "baja alquiler"
+
+        with (
+            _bejerman_settings(),
+            patch("service.views.ingresos_views._map_motivo_to_db_label", return_value="baja alquiler"),
+            patch(
+                "service.views.ingresos_views._compute_factory_warranty_from_bejerman_sale",
+                return_value={"garantia": False, "vence_el": None, "fecha_venta": None},
+            ),
+            _valid_ris_preflight(fake),
+            patch("service.bejerman_ris.resolve_customer_document_fields", return_value=_ris_customer_fields()),
+        ):
+            response = self.client.post("/api/ingresos/nuevo/lote/", payload, format="json")
+
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertFalse(response.data["can_emit"])
+        codes = [issue["code"] for issue in response.data["issues"]]
+        self.assertIn("RENTAL_CUSTOMER_MISMATCH", codes)
+        self.assertEqual(fake.comprobantes, [])
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) FROM ingresos t JOIN devices d ON d.id = t.device_id
+                 WHERE d.numero_serie = %s
+                """,
+                ["SN-RDA-OTRO-CLI"],
+            )
+            self.assertEqual(cur.fetchone()[0], 0)
+            cur.execute("SELECT customer_id FROM devices WHERE numero_serie = %s", ["SN-RDA-OTRO-CLI"])
+            self.assertEqual(cur.fetchone()[0], self.customer_id)
 
     def test_nuevo_ingreso_lote_mgbio_baja_alquiler_emite_rda_punto_00007(self):
         fake = FakeRisClient(number="00004575")

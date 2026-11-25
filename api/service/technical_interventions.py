@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from django.db import connection, transaction
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 
+from . import repuestos_busqueda as busqueda
 from .permissions import user_has_permission
 from .views.helpers import q, exec_void, exec_returning
 
@@ -176,23 +177,79 @@ def work_catalog(ingreso):
     return [dict(id=row['id'],nombre=row['nombre'],asociado=bool(line) and _covers(row['equipos'],line)) for row in rows]
 
 
-def catalog_parts(ingreso, text='', limit=50):
-    """Repuestos activos sin importes: primero los asociados al equipo de la orden, como en el presupuesto."""
-    from .views.repuestos_views import _equipo_hint_rank, _parse_equipo_lines
+def _part_words_filter(words):
+    # Cada palabra tiene que estar en el código o en el nombre, en cualquier orden y sin importar
+    # acentos ni el separador decimal: «filtro jay» encuentra «Filtro de aire externo longfian
+    # JAY-5», y «bateria 3.6v», «BATERÍA 3,6V».
+    code, name = busqueda.sql_plano('codigo'), busqueda.sql_plano('nombre')
+    sql, params = '', []
+    for word in words:
+        options = busqueda.variantes(word)
+        sql += ' AND (' + ' OR '.join(f'{code} LIKE %s OR {name} LIKE %s' for _ in options) + ')'
+        params += [like for option in options for like in (f'%{option}%',)*2]
+    return sql, params
+
+
+def _part_option(row, rank):
+    from .views.repuestos_views import _parse_equipo_lines
+    # El tipo (nuevo o usado) se muestra junto al nombre: dos fichas pueden llamarse igual.
+    return dict(id=row['id'],codigo=row['codigo'],nombre=row['nombre'],tipo_articulo=row.get('tipo_articulo') or 'nuevo',
+                requiere_lote_numero_serie=bool(row.get('requiere_lote_numero_serie')),
+                equipos_asociados=_parse_equipo_lines(row['estado']),asociado=rank > 0)
+
+
+def catalog_parts(ingreso, text='', limit=50, *, similar=False):
+    """Repuestos activos sin importes: primero los asociados al equipo de la orden, como en el presupuesto.
+
+    Con similar, si ningún repuesto tiene todas las palabras, devuelve los que comparten más
+    palabras con el texto, marcados como parecidos: así se revisa el catálogo antes de dar un alta."""
+    from .views.repuestos_views import _equipo_hint_rank
     hints = equipment_hints(ingreso)
-    like = f"%{str(text or '').strip()}%"
-    candidates = q("""SELECT id,codigo,nombre,estado FROM catalogo_repuestos
-                      WHERE activo AND NULLIF(BTRIM(estado),'') IS NOT NULL AND (codigo ILIKE %s OR nombre ILIKE %s)
-                      ORDER BY codigo DESC""",[like,like]) or []
+    words = busqueda.palabras(text)
+    where, params = _part_words_filter(words)
+    candidates = q(f"""SELECT id,codigo,nombre,estado,COALESCE(tipo_articulo,'nuevo') AS tipo_articulo,
+                             COALESCE(bejerman_controla_partida,FALSE) AS requiere_lote_numero_serie
+                        FROM catalogo_repuestos
+                      WHERE activo AND NULLIF(BTRIM(estado),'') IS NOT NULL{where}
+                      ORDER BY codigo DESC""",params) or []
     ranks = {row['id']:_equipo_hint_rank(hints,row['estado']) for row in candidates}
     # El orden por código se conserva entre repuestos con la misma coincidencia.
     associated = sorted((row for row in candidates if ranks[row['id']] > 0),key=lambda row: ranks[row['id']],reverse=True)
-    others = q("""SELECT id,codigo,nombre,estado FROM catalogo_repuestos
-                  WHERE activo AND (codigo ILIKE %s OR nombre ILIKE %s) AND NOT (id=ANY(%s::int[]))
-                  ORDER BY codigo DESC LIMIT %s""",[like,like,[row['id'] for row in associated],limit]) or []
-    return [dict(id=row['id'],codigo=row['codigo'],nombre=row['nombre'],
-                 equipos_asociados=_parse_equipo_lines(row['estado']),asociado=ranks.get(row['id'],0) > 0)
-            for row in [*associated[:limit],*others]]
+    others = q(f"""SELECT id,codigo,nombre,estado,COALESCE(tipo_articulo,'nuevo') AS tipo_articulo,
+                         COALESCE(bejerman_controla_partida,FALSE) AS requiere_lote_numero_serie
+                    FROM catalogo_repuestos
+                  WHERE activo AND NOT (id=ANY(%s::int[])){where}
+                  ORDER BY codigo DESC LIMIT %s""",[[row['id'] for row in associated],*params,limit]) or []
+    rows = [*associated[:limit],*others]
+    if not rows and similar:
+        return _similar_parts(hints,words,min(limit,20))
+    return [_part_option(row,ranks.get(row['id'],0)) for row in rows]
+
+
+def _similar_parts(hints, words, limit):
+    from .views.repuestos_views import _equipo_hint_rank
+    keys = busqueda.claves_parecido(words)
+    if not keys:
+        return []
+    code, name = busqueda.sql_plano('codigo'), busqueda.sql_plano('nombre')
+    terms, params = [], []
+    for key, number in keys:
+        if number:
+            # Se compara como número: «80mah» coincide con «80mA» y no con «180».
+            terms.append(f'({code} ~ %s OR {name} ~ %s)::int'); params += [number]*2
+        else:
+            terms.append(f'({code} LIKE %s OR {name} LIKE %s)::int'); params += [f'%{key}%']*2
+    score = ' + '.join(terms)
+    rows = q(f"""SELECT * FROM (SELECT id,codigo,nombre,estado,COALESCE(tipo_articulo,'nuevo') AS tipo_articulo,
+                                       COALESCE(bejerman_controla_partida,FALSE) AS requiere_lote_numero_serie,
+                                       {score} AS coincidencias
+                                FROM catalogo_repuestos WHERE activo) c
+                 WHERE coincidencias >= %s ORDER BY coincidencias DESC,codigo DESC LIMIT 200""",
+             [*params,busqueda.minimo_parecido(keys)]) or []
+    ranks = {row['id']:_equipo_hint_rank(hints,row['estado']) for row in rows}
+    # Más palabras en común primero; a igual coincidencia, los asociados al equipo de la orden.
+    rows.sort(key=lambda row: (row['coincidencias'],ranks[row['id']]),reverse=True)
+    return [dict(_part_option(row,ranks[row['id']]),parecido=True) for row in rows[:limit]]
 
 
 def remember_equipment(ingreso):
@@ -218,7 +275,9 @@ def remember_equipment(ingreso):
 def items(ingreso_id):
     return q("""SELECT t.id, t.tipo, t.trabajo_id, t.repuesto_id,
                  COALESCE(w.nombre,r.nombre) AS descripcion, r.codigo,
-                 t.cantidad_prevista, t.cantidad_realizada, t.observaciones
+                 CASE WHEN t.tipo='repuesto' THEN COALESCE(r.tipo_articulo,'nuevo') END AS tipo_articulo,
+                 CASE WHEN t.tipo='repuesto' THEN COALESCE(r.bejerman_controla_partida,FALSE) ELSE FALSE END AS requiere_lote_numero_serie,
+                 t.cantidad_prevista, t.cantidad_realizada, t.lote_numero_serie, t.observaciones
           FROM technical_intervention_items t
           LEFT JOIN technical_work_catalog w ON w.id=t.trabajo_id
           LEFT JOIN catalogo_repuestos r ON r.id=t.repuesto_id
@@ -313,12 +372,28 @@ def save(ingreso_id, user, data):
                 # registrar la ejecución de uno que ya estaba incluido en la reparación.
                 if not same_article and not q(f"SELECT id FROM {table} WHERE id=%s AND activo", [catalog_id], one=True):
                     raise ValidationError("El artículo debe existir y estar activo. Solicitá su alta si falta.")
+                lote_numero_serie = str(item.get('lote_numero_serie') or '').strip()
+                if len(lote_numero_serie) > 500:
+                    raise ValidationError("El lote o número de serie admite hasta 500 caracteres.")
+                if kind != 'repuesto' and lote_numero_serie:
+                    raise ValidationError("El lote o número de serie solo corresponde a repuestos.")
                 seen.add(item_id)
                 new_items.append(dict(id=item_id,tipo=kind,trabajo_id=catalog_id if kind=='trabajo' else None,
                     repuesto_id=catalog_id if kind=='repuesto' else None,
                     cantidad_prevista=decimal_value(item.get('cantidad_prevista',1),'Cantidad prevista',positive=True),
                     cantidad_realizada=decimal_value(item.get('cantidad_realizada',0),'Cantidad realizada'),
+                    lote_numero_serie=lote_numero_serie,
                     observaciones=str(item.get('observaciones','')).strip()[:2000]))
+            tracked_parts = {row['id']:row['nombre'] for row in q("""SELECT id,nombre FROM catalogo_repuestos
+                         WHERE id=ANY(%s::int[]) AND COALESCE(bejerman_controla_partida,FALSE)""",
+                         [[item['repuesto_id'] for item in new_items if item['repuesto_id'] is not None]]) or []}
+            missing_tracking = [item for item in new_items if item['repuesto_id'] in tracked_parts
+                                and item['cantidad_realizada'] > 0 and not item['lote_numero_serie']]
+            if missing_tracking:
+                names = [tracked_parts[item['repuesto_id']] for item in missing_tracking]
+                missing_names = ', '.join(f'«{name}»' for name in names[:3])
+                suffix = ' y otros' if len(names) > 3 else ''
+                raise ValidationError(f"Completá el lote o número de serie de {missing_names}{suffix} antes de marcarlo como instalado.")
         estimated = minutes_value(data.get('minutos_estimados',intervention['minutos_estimados']))
         actual = minutes_value(data.get('minutos_reales',intervention['minutos_reales']))
         no_fault = data.get('sin_falla',intervention['sin_falla'])
@@ -336,13 +411,14 @@ def save(ingreso_id, user, data):
             retained = [r['id'] for r in new_items if r['id'] is not None]
             exec_void("DELETE FROM technical_intervention_items WHERE ingreso_id=%s AND NOT (id=ANY(%s::int[]))", [ingreso_id,retained])
             for item in new_items:
-                values = [item[k] for k in ('tipo','trabajo_id','repuesto_id','cantidad_prevista','cantidad_realizada','observaciones')]
+                values = [item[k] for k in ('tipo','trabajo_id','repuesto_id','cantidad_prevista','cantidad_realizada','lote_numero_serie','observaciones')]
                 if item['id'] is None:
-                    exec_void("""INSERT INTO technical_intervention_items(ingreso_id,tipo,trabajo_id,repuesto_id,cantidad_prevista,cantidad_realizada,observaciones)
-                                VALUES (%s,%s,%s,%s,%s,%s,%s)""", [ingreso_id,*values])
+                    exec_void("""INSERT INTO technical_intervention_items(ingreso_id,tipo,trabajo_id,repuesto_id,cantidad_prevista,cantidad_realizada,lote_numero_serie,observaciones)
+                                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""", [ingreso_id,*values])
                 else:
                     exec_void("""UPDATE technical_intervention_items SET tipo=%s,trabajo_id=%s,repuesto_id=%s,
-                                cantidad_prevista=%s,cantidad_realizada=%s,observaciones=%s WHERE id=%s AND ingreso_id=%s""", [*values,item['id'],ingreso_id])
+                                cantidad_prevista=%s,cantidad_realizada=%s,lote_numero_serie=%s,observaciones=%s
+                                WHERE id=%s AND ingreso_id=%s""", [*values,item['id'],ingreso_id])
             remember_equipment(ingreso)
         exec_void("""UPDATE technical_interventions SET revision=revision+1,scope_revision=scope_revision+%s,
                    minutos_estimados=%s,minutos_reales=%s,sin_falla=%s,observaciones=%s,updated_at=now(),updated_by=%s WHERE ingreso_id=%s""",
@@ -366,7 +442,12 @@ def work_text(snapshot, *, actual=False):
             continue
         label = ('Reemplazo de ' if item['tipo']=='repuesto' else '') + item['descripcion']
         quantity_text = f" (cantidad: {quantity.normalize():f})" if quantity > 1 else ''
-        lines.append(f"• {label}{quantity_text}" + (f". {item['observaciones']}" if item.get('observaciones') else ''))
+        details = []
+        if item.get('observaciones'):
+            details.append(item['observaciones'])
+        if item.get('lote_numero_serie'):
+            details.append(f"Lote o N.º de serie: {item['lote_numero_serie']}")
+        lines.append(f"• {label}{quantity_text}" + (f". {'. '.join(details)}" if details else ''))
     if snapshot.get('observaciones'):
         lines.append(snapshot['observaciones'])
     return '\n'.join(lines)
@@ -950,6 +1031,23 @@ def copy_quote(source_id, target_id):
                  labor_snapshot=s.labor_snapshot FROM quotes s WHERE s.id=%s AND t.id=%s""",[source_id,target_id])
 
 
+def take_submitted_load(ingreso_id, quote_id):
+    """El reemplazo de una versión anulada toma la carga que el técnico ya envió después de
+    emitirla. Copiada tal cual, quedaba con lo anterior y nadie podía incorporarle el cambio:
+    el técnico ya lo había enviado y sobre un borrador pendiente no se abre una versión nueva
+    (OS 29953: emitida con 2 filtros, corregida a 1 y enviada, y recién después anulada).
+    Lo guardado sin enviar no se toma: el técnico lo envía después y entra al borrador."""
+    if ingreso_data(ingreso_id)['estado'] in CLOSED_STATES:
+        return False
+    data = q("SELECT scope_revision,submitted_revision FROM technical_interventions WHERE ingreso_id=%s",[ingreso_id],one=True)
+    quoted = q("SELECT technical_revision FROM quotes WHERE id=%s",[quote_id],one=True)
+    if not data or not quoted or data['submitted_revision'] != data['scope_revision'] \
+            or quoted['technical_revision'] == data['scope_revision']:
+        return False
+    sync_draft(ingreso_id, quote_id)
+    return True
+
+
 def performed_work_texts(ingreso_ids, historical=None):
     """Trabajos realizados para documentos, avisos e informes: el texto anterior de la orden,
     si lo tenía, y lo realizado en la carga técnica."""
@@ -961,7 +1059,7 @@ def performed_work_texts(ingreso_ids, historical=None):
     if not interventions:
         return result
     rows = q("""SELECT t.ingreso_id,t.tipo,COALESCE(w.nombre,r.nombre) AS descripcion,
-                       t.cantidad_prevista,t.cantidad_realizada,t.observaciones
+                       t.cantidad_prevista,t.cantidad_realizada,t.lote_numero_serie,t.observaciones
                   FROM technical_intervention_items t
                   LEFT JOIN technical_work_catalog w ON w.id=t.trabajo_id
                   LEFT JOIN catalogo_repuestos r ON r.id=t.repuesto_id

@@ -15,6 +15,7 @@ from django.test import SimpleTestCase
 
 from service.release_gate import (
     ESTADOS_SALIDA_YA_EMITIDA,
+    devolucion_demo_bloquea_salida,
     presupuesto_bloquea_salida,
     sql_presupuesto_bloquea_salida,
 )
@@ -114,7 +115,8 @@ class OrdenDeSalidaConPresupuestoSinAprobarTests(SimpleTestCase):
             {"garantia": True},
             {"numero_interno": "MG 1234"},
             {"motivo": "reparación alquiler"},
-            {"motivo": "devolución demo"},
+            # La devolución de demo tiene su propio corte, antes que el presupuesto: ver
+            # DevolucionDemoNoSeLiberaTests.
         )
         for estado in ("reparado", "controlado_sin_defecto", "no_se_repara"):
             for presupuesto in (None, "pendiente", "presupuestado", "emitido", "anulado"):
@@ -198,7 +200,8 @@ class ControladoSinDefectoParidadTests(SimpleTestCase):
             patch("service.views.reportes_views.ensure_service_release_order_for_ingreso"),
             patch("service.views.reportes_views.notify_service_order_ready_to_bill"),
             patch("service.views.reportes_views.render_remito_salida_pdf", return_value=(b"%PDF-1.4", "salida.pdf")),
-            patch("service.views.reportes_views._merge_pdf_documents", return_value=b"%PDF-MERGED"),
+            # El lote une los PDF con `combine_exit_order_pdfs`; `_merge_pdf_documents` ya no se usa.
+            patch("service.views.reportes_views.combine_exit_order_pdfs", return_value=b"%PDF-MERGED"),
         ):
             req = _request(ids="30037,30038,30039,30040", skip_errors="1")
             response = RemitosSalidaBulkPdfView().get(req)
@@ -287,5 +290,140 @@ class ControladoSinDefectoParidadTests(SimpleTestCase):
         ):
             with self.assertRaises(ValidationError):
                 MarcarControladoSinDefectoView().post(_request(), 30039)
+
+
+class DevolucionDemoNoSeLiberaTests(SimpleTestCase):
+    """OS 29918 (17/11/2026): la devolución de una demo es nuestra y vuelve a VAL.
+
+    Liberarla emitía una orden de entrega con RSS a nombre del cliente que la devolvió y
+    avisaba a Cobranzas para facturar.
+    """
+
+    def test_la_regla_bloquea_la_demo_salvo_vendida(self):
+        for motivo in ("devolución demo", "Devolucion Demo", " devolución demo "):
+            for estado in ("reparado", "controlado_sin_defecto", "no_se_repara", "liberado"):
+                with self.subTest(motivo=motivo, estado=estado):
+                    self.assertTrue(devolucion_demo_bloquea_salida(estado, motivo))
+            for estado in ("vendido_pendiente_entrega", "vendido_entregado"):
+                with self.subTest(motivo=motivo, estado=estado):
+                    self.assertFalse(devolucion_demo_bloquea_salida(estado, motivo))
+        for motivo in (None, "", "reparación", "reparación alquiler", "devolución alquiler"):
+            with self.subTest(motivo=motivo):
+                self.assertFalse(devolucion_demo_bloquea_salida("controlado_sin_defecto", motivo))
+
+    def test_la_orden_de_salida_rechaza_la_demo_sin_efectos(self):
+        # También con el presupuesto pendiente: el motivo es la demo, no el presupuesto.
+        for estado in ("reparado", "controlado_sin_defecto", "no_se_repara"):
+            for presupuesto in ("no_aplica", "aprobado", "pendiente", None):
+                with (
+                    self.subTest(estado=estado, presupuesto=presupuesto),
+                    patch("service.views.reportes_views.q", return_value={
+                        "estado": estado,
+                        "resolucion": "no_se_encontro_falla",
+                        "presupuesto_estado": presupuesto,
+                        "motivo": "devolución demo",
+                    }),
+                    patch("service.views.reportes_views._set_audit_user"),
+                    patch("service.views.reportes_views.require_roles"),
+                    patch("service.views.reportes_views.get_active_derivation", return_value=None),
+                    patch("service.views.reportes_views.exec_void") as escritura,
+                    patch("service.views.reportes_views.render_remito_salida_pdf") as pdf,
+                    patch("service.views.reportes_views.enqueue_client_ready_transfer_for_ingreso") as stock_cliente,
+                    patch("service.views.reportes_views.enqueue_demo_ready_transfer_for_ingreso") as stock_demo,
+                    patch("service.views.reportes_views.notify_ingreso_liberado") as aviso,
+                    patch("service.views.reportes_views.ensure_service_release_order_for_ingreso") as orden_rss,
+                    patch("service.views.reportes_views.notify_service_order_ready_to_bill") as aviso_facturar,
+                ):
+                    response = _without_atomic(RemitoSalidaPdfView.get)(
+                        RemitoSalidaPdfView(), _request(), 29918,
+                    )
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(response.data["code"], "devolucion_demo")
+                    self.assertIn("no se libera", response.data["detail"])
+                    escritura.assert_not_called()
+                    pdf.assert_not_called()
+                    stock_cliente.assert_not_called()
+                    stock_demo.assert_not_called()
+                    aviso.assert_not_called()
+                    orden_rss.assert_not_called()
+                    aviso_facturar.assert_not_called()
+
+    def test_la_demo_vendida_pasa_el_corte(self):
+        class ControlSuperado(Exception):
+            pass
+
+        with (
+            patch("service.views.reportes_views.q", return_value={
+                "estado": "vendido_pendiente_entrega",
+                "resolucion": "no_se_encontro_falla",
+                "presupuesto_estado": "no_aplica",
+                "motivo": "devolución demo",
+            }),
+            patch("service.views.reportes_views._set_audit_user"),
+            patch("service.views.reportes_views.require_roles"),
+            patch("service.views.reportes_views.get_active_derivation", return_value=None),
+            patch("service.views.ingresos_views.ingreso_tiene_cambio_de_equipo", side_effect=ControlSuperado),
+        ):
+            with self.assertRaises(ControlSuperado):
+                _without_atomic(RemitoSalidaPdfView.get)(RemitoSalidaPdfView(), _request(), 29918)
+
+    def test_la_reimpresion_no_cambia(self):
+        with (
+            patch("service.views.reportes_views.q", return_value={
+                "estado": "liberado", "resolucion": "no_se_encontro_falla",
+                "presupuesto_estado": "no_aplica", "motivo": "devolución demo",
+            }),
+            patch("service.views.reportes_views._set_audit_user"),
+            patch("service.views.reportes_views.require_roles"),
+            patch("service.views.reportes_views.exec_void") as escritura,
+            patch("service.views.reportes_views.render_remito_salida_pdf", return_value=(b"%PDF", "salida.pdf")),
+        ):
+            response = _without_atomic(RemitoSalidaPdfView.get)(
+                RemitoSalidaPdfView(), _request(reprint="1"), 29918,
+            )
+        self.assertEqual(response.status_code, 200)
+        escritura.assert_not_called()
+
+    def _marcar_controlado(self, *, es_demo):
+        from service.views.ingresos_views import MarcarControladoSinDefectoView
+
+        def fake_q(sql, params=None, one=False):
+            if "presupuesto_estado" in sql:
+                return {"estado": "diagnosticado", "presupuesto_estado": "pendiente"}
+            return {"asignado_a": 7, "motivo": "devolución demo" if es_demo else "reparación", "permite_reparacion": True}
+
+        with (
+            patch("service.views.ingresos_views.require_roles"),
+            patch("service.technical_interventions.available", return_value=False),
+            patch("service.views.ingresos_views._ingresos_has_permite_reparacion_col", return_value=True),
+            patch("service.views.ingresos_views._rol", return_value="jefe"),
+            patch("service.views.ingresos_views.q", side_effect=fake_q),
+            patch("service.views.ingresos_views._set_audit_user"),
+            # Sin número MG ni dueño MG: como la OS 29918.
+            patch("service.views.ingresos_views._fetch_ingreso_device_mg_context", return_value={"es_propietario_mg": False}),
+            patch("service.views.ingresos_views.marcar_quote_no_aplica", return_value=True) as no_aplica,
+            patch("service.views.ingresos_views.exec_void") as escritura,
+            patch("service.views.ingresos_views.registrar_ingreso_event"),
+            patch("service.views.ingresos_views.move_ingreso_to_rental_shelf", return_value={"applies": False}),
+            patch("service.views.ingresos_views.ingreso_is_demo_return", return_value=es_demo),
+            patch("service.views.ingresos_views.enqueue_demo_ready_transfer_for_ingreso"),
+            patch("service.views.ingresos_views.notify_repair_ready_for_remito"),
+            patch("service.views.ingresos_views._presupuesto_estado_actual_txt", return_value="pendiente"),
+        ):
+            resp = MarcarControladoSinDefectoView().post(_request(), 29918)
+        updates = [call.args[0] for call in escritura.call_args_list if "UPDATE ingresos SET" in call.args[0]]
+        return resp, no_aplica, updates
+
+    def test_controlado_sin_defecto_pasa_la_demo_a_no_aplica(self):
+        resp, no_aplica, updates = self._marcar_controlado(es_demo=True)
+        self.assertEqual(resp.status_code, 200)
+        no_aplica.assert_called_once_with(29918)
+        self.assertTrue(any("presupuesto_estado='no_aplica'" in sql for sql in updates), updates)
+
+    def test_controlado_sin_defecto_no_toca_el_presupuesto_del_cliente(self):
+        resp, no_aplica, updates = self._marcar_controlado(es_demo=False)
+        self.assertEqual(resp.status_code, 200)
+        no_aplica.assert_not_called()
+        self.assertFalse(any("presupuesto_estado" in sql for sql in updates), updates)
 
 

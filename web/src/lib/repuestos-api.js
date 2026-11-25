@@ -18,6 +18,12 @@ export const getMovimientosRepuestos = (params = {}) => api.get(`/api/repuestos/
 export const getSincronizacionRepuestos = () => api.get("/api/repuestos/sincronizacion/");
 export const solicitarSincronizacionRepuestos = () => api.post("/api/repuestos/sincronizacion/", {});
 export const vincularRepuestoBejerman = (id, codigo) => api.post(`/api/repuestos/${id}/vinculo-bejerman/`, { codigo });
+// Busca en el maestro de Bejerman por código o descripción; cada resultado dice si ya tiene ficha en NEXORA.
+export const buscarArticulosBejerman = (q) => api.get(`/api/repuestos/bejerman/articulos/?${queryString({ q })}`);
+export const getAltaBejermanRepuesto = (id, modelo = "") => api.get(`/api/repuestos/${id}/alta-bejerman/?${queryString({ modelo })}`);
+export const crearAltaBejermanRepuesto = (id, payload) => api.post(`/api/repuestos/${id}/alta-bejerman/`, payload);
+export const verificarAltaBejermanRepuesto = (id) => api.post(`/api/repuestos/${id}/alta-bejerman/verificar/`, {});
+export const getRepuestosResponsables = () => api.get("/api/repuestos/stock-permisos/responsables/");
 export const registrarConteoRepuesto = (id, payload) => api.post(`/api/repuestos/${id}/conteo/`, payload);
 export const getOperacionesRepuestos = () => api.get("/api/repuestos/operaciones/?estado=pendientes");
 export const resolverOperacionRepuestos = (id, items) => api.post(`/api/repuestos/operaciones/${id}/resolver/`, { items });

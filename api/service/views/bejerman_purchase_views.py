@@ -29,6 +29,7 @@ from ..bejerman_purchase_entries import (
     verify_purchase_entry,
 )
 from ..permissions import MappedPermissionGuard, user_has_permission
+from ..permission_policy import SPARE_PARTS_MANAGE_PERMISSIONS
 from .repuestos_views import _can_manage_repuestos
 
 
@@ -54,7 +55,8 @@ class BejermanPurchaseScopedPermission(MappedPermissionGuard):
             return True
         if not _can_manage_repuestos(getattr(request, "user", None)):
             return False
-        if not user_has_permission(request, "action.spare_parts.manage"):
+        # El permiso sin vencimiento alcanza por sí solo, igual que el de gestión.
+        if not any(user_has_permission(request, code) for code in SPARE_PARTS_MANAGE_PERMISSIONS):
             return False
         name = view.__class__.__name__
         if name in {"BejermanPurchaseProvidersView", "BejermanPurchaseArticlesView"}:

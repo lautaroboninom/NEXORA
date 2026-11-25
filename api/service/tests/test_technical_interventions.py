@@ -427,12 +427,75 @@ class TechnicalInterventionAPITests(TestCase):
         response=self.client.get(self.base+'repuestos/?q=TEC-TEST')
         self.assertEqual(response.status_code,200,response.content)
         part=next(row for row in response.json() if row['id']==self.part)
-        self.assertEqual(set(part),{'id','codigo','nombre','equipos_asociados','asociado'})
+        self.assertEqual(set(part),{'id','codigo','nombre','tipo_articulo','requiere_lote_numero_serie','equipos_asociados','asociado'})
         self.assertEqual(part['equipos_asociados'],equipment)
+        # Sin tipo cargado, la ficha es nueva: el buscador lo muestra junto al nombre.
+        self.assertEqual(part['tipo_articulo'],'nuevo')
+        self.assertFalse(part['requiere_lote_numero_serie'])
         exec_void("UPDATE catalogo_repuestos SET estado=NULL WHERE id=%s",[self.part])
         response=self.client.get(self.base+'repuestos/?q=TEC-TEST')
         self.assertEqual(response.status_code,200,response.content)
         self.assertEqual(next(row for row in response.json() if row['id']==self.part)['equipos_asociados'],[])
+
+    def test_part_traceability_is_optional_or_required_by_the_catalog(self):
+        saved=self.save()
+        part=next(item for item in saved['items'] if item['tipo']=='repuesto')
+        part['cantidad_realizada']=part['cantidad_prevista']
+        part['lote_numero_serie']='NS-MANUAL-1'
+        saved=self.save(items=saved['items'])
+        stored=next(item for item in saved['items'] if item['tipo']=='repuesto')
+        self.assertEqual(stored['lote_numero_serie'],'NS-MANUAL-1')
+
+        exec_void('UPDATE catalogo_repuestos SET bejerman_controla_partida=TRUE WHERE id=%s',[self.part])
+        stored['lote_numero_serie']=''
+        response=self.client.patch(self.base,{'revision':saved['revision'],'items':saved['items']},format='json')
+        self.assertEqual(response.status_code,400,response.content)
+        self.assertIn('lote o número de serie',response.content.decode('utf-8'))
+
+        stored['lote_numero_serie']='LOTE-OBLIGATORIO-2'
+        response=self.client.patch(self.base,{'revision':saved['revision'],'items':saved['items']},format='json')
+        self.assertEqual(response.status_code,200,response.content)
+        tracked=next(item for item in response.json()['items'] if item['tipo']=='repuesto')
+        self.assertTrue(tracked['requiere_lote_numero_serie'])
+        self.assertEqual(tracked['lote_numero_serie'],'LOTE-OBLIGATORIO-2')
+
+    def test_parts_search_matches_every_word_and_offers_similar_parts_on_request(self):
+        exec_void("UPDATE catalogo_repuestos SET nombre='Carcasa frontal para concentrador TEC-JAY (usada)' WHERE id=%s",[self.part])
+        other=exec_returning("""INSERT INTO catalogo_repuestos(codigo,nombre,costo_neto,costo_moneda,stock_on_hand,stock_min)
+                                VALUES ('TEC-TEST-OTRO','Rueda para concentrador TEC-JAY',10,'ARS',5,0) RETURNING id""")
+        # Las palabras se buscan por separado y en cualquier orden.
+        found=self.client.get(self.base+'repuestos/',{'q':'tec-jay carcasa'})
+        self.assertEqual(found.status_code,200,found.content)
+        self.assertEqual([row['id'] for row in found.json()],[self.part])
+        self.assertNotIn('parecido',found.json()[0])
+        requested='Carcasa posterior para concentrador TEC-JAY (usada)'
+        self.assertEqual(self.client.get(self.base+'repuestos/',{'q':requested}).json(),[])
+        # Quien resuelve la solicitud ve los más parecidos para no duplicar fichas.
+        similar=self.client.get(self.base+'repuestos/',{'q':requested,'parecidos':'1'}).json()
+        self.assertEqual(similar[0]['id'],self.part)
+        self.assertIn(other,[row['id'] for row in similar])
+        self.assertTrue(all(row['parecido'] for row in similar))
+        self.assertEqual(self.client.get(self.base+'repuestos/',{'q':'para (de)','parecidos':'1'}).json(),[])
+
+    def test_parts_search_ignores_accents_and_compares_numbers(self):
+        exec_void("UPDATE catalogo_repuestos SET nombre='Pack Batería TEC-JAY 3,6V 80mA Ni-Mh' WHERE id=%s",[self.part])
+        found=self.client.get(self.base+'repuestos/',{'q':'bateria tec-jay 3.6v'})
+        self.assertEqual(found.status_code,200,found.content)
+        self.assertEqual([row['id'] for row in found.json()],[self.part])
+        requested={'q':'pila tec-jay 3.6V 80mAh','parecidos':'1'}
+        self.assertIn(self.part,[row['id'] for row in self.client.get(self.base+'repuestos/',requested).json()])
+        # 3,6 no es 13,6 ni 80 es 180: los números se comparan enteros.
+        exec_void("UPDATE catalogo_repuestos SET nombre='Pack TEC-JAY 13,6V 180mA' WHERE id=%s",[self.part])
+        self.assertNotIn(self.part,[row['id'] for row in self.client.get(self.base+'repuestos/',requested).json()])
+
+    def test_pending_requests_include_the_order_equipment(self):
+        self.set_equipment('Doble flujo')
+        created=self.client.post('/api/solicitudes-catalogo/',dict(ingreso_id=self.ingreso,tipo='repuesto',nombre='Pieza faltante'),format='json')
+        self.assertEqual(created.status_code,201,created.content)
+        self.client.force_authenticate(self.manager)
+        rows=self.client.get('/api/solicitudes-catalogo/').json()
+        row=next(row for row in rows if row['id']==created.json()['id'])
+        self.assertEqual(row['equipo'],'Marca técnica de prueba | Modelo T-1 | Doble flujo')
 
     def set_equipment(self,variante):
         brand=q("SELECT id FROM marcas WHERE nombre='Marca técnica de prueba'",one=True)
@@ -929,6 +992,40 @@ class TechnicalInterventionAPITests(TestCase):
         self.assertEqual(Decimal(cancelled.json()['mano_obra']),Decimal(issued['mano_obra']))
         self.assertEqual(cancelled.json()['technical']['labor_snapshot']['minutos_presupuestados'],200)
         self.assertEqual(self.stock(),20)
+
+    def test_annulling_after_the_technician_sent_a_fix_takes_the_sent_load(self):
+        # OS 29953: el técnico corrigió la cantidad y la envió con el presupuesto ya emitido, y
+        # después el jefe lo anuló. El reemplazo copiaba lo anulado y nadie podía incorporar la
+        # corrección: el técnico la veía enviada y sobre un borrador no se abre otra versión.
+        self.save();self.send();self.issue()
+        self.change_part_quantity(2)
+        self.client.force_authenticate(self.manager)
+        cancelled=self.client.post(self.quote_base+'anular/',{'motivo':'Error en la cantidad de filtros.'},format='json')
+        self.assertEqual(cancelled.status_code,200,cancelled.content)
+        draft=cancelled.json()
+        self.assertEqual(draft['version_num'],2)
+        self.assertFalse(draft['technical']['requiere_actualizacion'])
+        self.assertEqual([Decimal(item['qty']) for item in draft['items'] if item['tipo']=='repuesto'],[Decimal(2)])
+        self.issue()
+
+    def test_annulling_keeps_the_quoted_scope_while_the_change_is_not_sent(self):
+        self.save();self.send();self.issue()
+        self.client.force_authenticate(self.tech)
+        items=self.client.get(self.base).json()['items']
+        for item in items:
+            if item['tipo']=='repuesto':
+                item['cantidad_prevista']=2
+        self.save(items=items)
+        self.client.force_authenticate(self.manager)
+        draft=self.client.post(self.quote_base+'anular/',{},format='json').json()
+        self.assertTrue(draft['technical']['requiere_actualizacion'])
+        self.assertEqual([Decimal(item['qty']) for item in draft['items'] if item['tipo']=='repuesto'],[Decimal(1)])
+        # Al enviarla, la corrección entra al borrador.
+        self.client.force_authenticate(self.tech)
+        self.send()
+        draft=self.quote()
+        self.assertFalse(draft['technical']['requiere_actualizacion'])
+        self.assertEqual([Decimal(item['qty']) for item in draft['items'] if item['tipo']=='repuesto'],[Decimal(2)])
 
     def test_deactivated_part_is_reported_instead_of_failing(self):
         self.save()

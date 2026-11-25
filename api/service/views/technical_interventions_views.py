@@ -36,7 +36,11 @@ class TechnicalPartsView(APIView):
 
     def get(self, request, ingreso_id):
         ingreso = technical.ingreso_data(ingreso_id,request.user)
-        return Response(technical.catalog_parts(ingreso,request.query_params.get('q','')))
+        if request.query_params.get('todos')=='1':
+            # El catálogo completo, para filtrarlo en pantalla mientras se escribe.
+            return Response(technical.catalog_parts(ingreso,limit=None))
+        return Response(technical.catalog_parts(ingreso,request.query_params.get('q',''),
+                                                similar=request.query_params.get('parecidos')=='1'))
 
 
 class TechnicalInterventionWorksView(APIView):
@@ -158,9 +162,14 @@ class TechnicalCatalogRequestsView(APIView):
     def get(self,request):
         require_manager(request)
         technical.close_orphan_requests()
-        return Response(q("""SELECT r.*,COALESCE(u.nombre,'') AS solicitante_nombre
-                         FROM technical_catalog_requests r LEFT JOIN users u ON u.id=r.created_by
-                         ORDER BY (r.estado='pendiente') DESC,r.id DESC LIMIT 500"""))
+        rows = q("""SELECT r.*,COALESCE(u.nombre,'') AS solicitante_nombre
+                    FROM technical_catalog_requests r LEFT JOIN users u ON u.id=r.created_by
+                    ORDER BY (r.estado='pendiente') DESC,r.id DESC LIMIT 500""") or []
+        for row in rows:
+            if row['estado']=='pendiente':
+                # El equipo de la orden, con el formato del catálogo, precarga el alta del repuesto.
+                row['equipo'] = technical._equipment_line(technical.ingreso_data(row['ingreso_id']))
+        return Response(rows)
 
     def post(self,request):
         data = request.data
@@ -199,7 +208,7 @@ class TechnicalCatalogRequestDetailView(APIView):
             # En una orden entregada no corresponde dar de alta nada: la solicitud se cierra sola.
             if request_id in technical.close_orphan_requests(row['ingreso_id']):
                 return Response({'ok':True,'cerrada':True})
-            technical.ingreso_data(row['ingreso_id'],request.user,write=True,lock=True)
+            ingreso = technical.ingreso_data(row['ingreso_id'],request.user,write=True,lock=True)
             row = q("SELECT * FROM technical_catalog_requests WHERE id=%s FOR UPDATE",[request_id],one=True)
             if row['estado']!='pendiente':
                 notify_catalog_request_resolved(request_id)
@@ -241,6 +250,8 @@ class TechnicalCatalogRequestDetailView(APIView):
                     exec_void("""INSERT INTO technical_intervention_items(ingreso_id,tipo,trabajo_id,repuesto_id,cantidad_prevista,observaciones)
                            VALUES (%s,%s,%s,%s,%s,%s)""",[row['ingreso_id'],row['tipo'],catalog_id if row['tipo']=='trabajo' else None,
                            catalog_id if row['tipo']=='repuesto' else None,1 if row['tipo']=='trabajo' else row['cantidad'],row['observaciones']])
+                # El artículo queda asociado al equipo de la orden ya al aprobar, sin esperar el envío del técnico.
+                technical.remember_equipment(ingreso)
             elif not response:
                 raise ValidationError("Indicá el motivo del rechazo.")
             exec_void("""UPDATE technical_catalog_requests SET estado=%s,resolved_catalog_id=%s,respuesta=%s,

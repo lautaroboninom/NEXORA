@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cumpleDepositoRepuesto, cumpleDisponibilidadRepuesto, cumpleTipoRepuesto, etiquetaDeposito, fechaLote } from "./repuestos-inventario.js";
+import { cumpleDepositoRepuesto, cumpleDisponibilidadRepuesto, cumpleTipoRepuesto, etiquetaDeposito, etiquetaTipoArticulo, fechaLote } from "./repuestos-inventario.js";
 
 test("filtra por disponibilidad del depósito elegido y conserva fracciones", () => {
   const repuesto = { bejerman_vinculado: true, controla_stock: true, disponible: -2.5, stock_depositos: [{ deposito: "VAL", disponible: 0.5 }, { deposito: "SAR", disponible: -3 }] };
@@ -49,6 +49,14 @@ test("Taller filtra sólo usados y VAL o SAR sólo nuevos", () => {
   assert.equal(cumpleTipoRepuesto(usado, "nuevo"), false);
   assert.equal(cumpleTipoRepuesto({}, "nuevo"), true);
   assert.equal(etiquetaDeposito("TALLER"), "Taller");
+});
+
+test("el tipo de artículo se muestra entre paréntesis y sólo si viene", () => {
+  assert.equal(etiquetaTipoArticulo({ tipo_articulo: "usado" }), "(usado)");
+  assert.equal(etiquetaTipoArticulo({ tipo_articulo: "Nuevo " }), "(nuevo)");
+  assert.equal(etiquetaTipoArticulo({ tipo_articulo: null }), "");
+  assert.equal(etiquetaTipoArticulo({ tipo_articulo: "otro" }), "");
+  assert.equal(etiquetaTipoArticulo(undefined), "");
 });
 
 test("la fecha del lote se muestra día, mes y año", () => {

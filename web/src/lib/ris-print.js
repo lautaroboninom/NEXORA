@@ -1,4 +1,5 @@
 import { openDetachedWindow, openPrintablePdf, reservePdfWindow, waitForPdfBlob } from "./pdf";
+import { isMgOwned } from "./ui-helpers.js";
 
 const normalizedRemitoNumber = (value) => String(value || "").trim();
 
@@ -94,6 +95,9 @@ export function documentNameFromRis(source = {}, fallback = "RIS") {
   );
   if (reason === "baja alquiler" || reason === "reparacion alquiler") return "RDA";
   if (reason === "devolucion demo") return "RDN";
+  // Un equipo nuestro nunca entra con RIS: el backend le emite un RDN (ver
+  // `ingreso_remito_tipo` en la API), y el botón tiene que nombrar ese comprobante.
+  if (isMgOwned(source)) return "RDN";
   return String(fallback || "RIS").trim() || "RIS";
 }
 

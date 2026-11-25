@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getBejermanWorkstations, postBejermanCredentials } from "../lib/api";
+import ComboInput from "./ComboInput";
 
 const COMMON_WORKSTATIONS = [
   { code: "STEC", label: "Servicio Técnico" },
@@ -156,22 +157,17 @@ export default function BejermanCredentialsModal({
               </select>
             ) : (
               <>
-                <input
-                  className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm uppercase outline-none focus:border-blue-500"
+                <ComboInput
+                  className="mt-1 w-full"
+                  inputClassName="rounded border border-gray-300 px-3 py-2 text-sm uppercase outline-none focus:border-blue-500"
                   value={workstation}
-                  onChange={(event) => setWorkstation(event.target.value)}
-                  list="bejerman-workstation-options"
+                  onChange={setWorkstation}
+                  options={COMMON_WORKSTATIONS.map((option) => ({ value: option.code, detail: option.label }))}
                   placeholder="Ej.: STEC o VTAS"
-                  autoComplete="off"
+                  toggleLabel="Ver los puestos habituales"
+                  emptyText="Ningún puesto habitual coincide con lo escrito."
                   required
                 />
-                <datalist id="bejerman-workstation-options">
-                  {COMMON_WORKSTATIONS.map((option) => (
-                    <option key={option.code} value={option.code}>
-                      {option.label}
-                    </option>
-                  ))}
-                </datalist>
               </>
             )}
             <p className={`mt-1 text-xs ${lookupMessage ? "text-gray-600" : "text-gray-500"}`}>

@@ -15,6 +15,9 @@ import {
   equipmentTypeOptions,
   equipmentLookupMatches,
   equipmentTypeResetMode,
+  clienteDelRemitoFijo,
+  mismoCliente,
+  avisoClienteDistintoDelRemito,
 } from "./ingreso-equipos.js";
 
 const equipo = ({ serial = "", interno = "", tipo = "", id = "x" } = {}) => ({
@@ -266,4 +269,43 @@ test("restaurar un renglón del lote conserva su tipo y cambiarlo a mano reinici
   assert.equal(equipmentTypeResetMode("Calentador humidificador", "Calentador humidificador"), "preserve");
   assert.equal(equipmentTypeResetMode("CPAP", null), "reset");
   assert.equal(equipmentTypeResetMode("", null), "reset");
+});
+
+const SIMPLE = { id: 1598, razon_social: "SIMPLE SALUD SA", cod_empresa: "SIMPLE" };
+const SIED = { id: 194, razon_social: "SIED SERVICIO INTEGRAL DOMICILIARIO SRL", cod_empresa: "SIED" };
+
+test("con equipos cargados, el cliente del remito queda fijo (OS 29957, 16/11/2026)", () => {
+  // El MG 1490, alquilado a SIMPLE SALUD, ya está en la lista; el operador busca el S 1403,
+  // cuya ficha estaba a nombre de SIED. Antes el cliente del remito pasaba a SIED sin aviso.
+  const mg1490 = equipo({ id: "1", interno: "MG 1490", serial: "5136295", tipo: "Concentrador de oxígeno" });
+  assert.equal(clienteDelRemitoFijo([mg1490], SIMPLE), true);
+
+  const aviso = avisoClienteDistintoDelRemito(SIMPLE, SIED);
+  assert.match(aviso, /a nombre de SIED SERVICIO INTEGRAL DOMICILIARIO SRL/);
+  assert.match(aviso, /es para SIMPLE SALUD SA/);
+  assert.match(aviso, /no se cambió/);
+});
+
+test("al revés, el equipo alquilado a otro cliente se avisa como alquiler", () => {
+  const aviso = avisoClienteDistintoDelRemito(SIED, SIMPLE, { alquilado: true });
+  assert.match(aviso, /figura alquilado a SIMPLE SALUD SA/);
+  assert.match(aviso, /es para SIED SERVICIO INTEGRAL DOMICILIARIO SRL/);
+  assert.match(aviso, /otro, a nombre de\s+SIMPLE SALUD SA/);
+});
+
+test("sin equipos en la lista, o editando el único, el autocompletado sigue proponiendo el cliente", () => {
+  const unico = equipo({ id: "1", serial: "SN-1", tipo: "CPAP" });
+  assert.equal(clienteDelRemitoFijo([], SIMPLE), false);
+  assert.equal(clienteDelRemitoFijo([unico], SIMPLE, { editingItemId: "1" }), false);
+  assert.equal(clienteDelRemitoFijo([unico], { id: null, razon_social: "", cod_empresa: "" }), false);
+});
+
+test("el mismo cliente no genera aviso, aunque venga escrito distinto", () => {
+  assert.equal(mismoCliente(SIMPLE, { id: 1598, razon_social: "otro texto" }), true);
+  assert.equal(mismoCliente(SIMPLE, { razon_social: "Simple  Salud S.A." }), true);
+  assert.equal(mismoCliente(SIMPLE, SIED), false);
+  assert.equal(mismoCliente({ razon_social: "SIMPLE SALUD SA" }, { razon_social: "simple salud sa" }), true);
+  assert.equal(mismoCliente({ cod_empresa: "SIMPLE" }, { cod_empresa: "simple" }), true);
+  assert.equal(avisoClienteDistintoDelRemito(SIMPLE, { id: 1598, razon_social: "SIMPLE SALUD SA" }), "");
+  assert.equal(avisoClienteDistintoDelRemito(SIMPLE, { id: null, razon_social: "", cod_empresa: "" }), "");
 });

@@ -23,6 +23,8 @@ class Command(BaseCommand):
                         "WHERE table_name='quote_items' AND column_name='stock_deposito'), "
                         "to_regclass('repuestos_stock_local'), "
                         "to_regclass('repuestos_partidas_bejerman'), "
+                        "to_regclass('repuestos_altas_bejerman'), "
+                        "to_regclass('uq_repuestos_altas_bejerman_abierta'), "
                         "to_regclass('uq_repuestos_operaciones_conteo'), "
                         "to_regclass('uq_repuestos_movimientos_taller_presupuesto'), "
                         "EXISTS(SELECT 1 FROM pg_constraint WHERE conname='chk_catalogo_repuestos_tipo_articulo'), "

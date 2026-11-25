@@ -43,6 +43,8 @@ import {
   equipmentTypeOptions,
   equipmentLookupMatches,
   equipmentTypeResetMode,
+  clienteDelRemitoFijo,
+  avisoClienteDistintoDelRemito,
 } from "@/lib/ingreso-equipos";
 import {
   openRisPrintablePdf,
@@ -61,6 +63,7 @@ import RisProgressModal, {
 } from "@/components/RisProgressModal";
 import RisPreflightPanel, { DeviceIdentityConflict } from "@/components/RisPreflightPanel";
 import VarianteInput from "@/components/VarianteInput";
+import ComboInput from "@/components/ComboInput";
 import BejermanPurchaseEntries from "./BejermanPurchaseEntries.jsx";
 
 const FIELD_BASE_CLASS =
@@ -296,7 +299,7 @@ export default function NuevoIngreso() {
 
   // Form principal
   const [form, setForm] = useState({
-    etiq_garantia_ok: false,
+    etiq_garantia_ok: null,
     cliente: { id: null, razon_social: "", cod_empresa: "", telefono: "" },
     equipo: {
       marca_id: "",
@@ -389,6 +392,13 @@ export default function NuevoIngreso() {
   const [reingresosConfirmados, setReingresosConfirmados] = useState({});
   const [nsAutofillInfo, setNsAutofillInfo] = useState("");
   const [nsAutofillClienteWarning, setNsAutofillClienteWarning] = useState("");
+  // El equipo que se busca es de otro cliente que el del remito en curso. El cliente del remito
+  // no se toca (ver `clienteDelRemitoFijo`): sólo se avisa.
+  const [clienteRemitoAviso, setClienteRemitoAviso] = useState("");
+  // Si el operador cambia el cliente del remito, el aviso calculado contra el anterior ya no vale.
+  useEffect(() => {
+    setClienteRemitoAviso("");
+  }, [form.cliente?.id, form.cliente?.razon_social, form.cliente?.cod_empresa]);
   // Aviso de "esto es otro equipo con el mismo número": qué equipo tenía la base con ese
   // número y qué le queda por completar al operador.
   const [otroEquipoMismoNs, setOtroEquipoMismoNs] = useState(null);
@@ -412,6 +422,13 @@ export default function NuevoIngreso() {
   // lookup, que no puede depender de ellos (cambiarlos volvería a disparar la búsqueda).
   const batchItemsRef = useRef([]);
   const editingBatchItemIdRef = useRef(null);
+  // El cliente del remito, leído desde el lookup y desde la sugerencia de venta de Bejerman.
+  const clienteRemitoRef = useRef(null);
+  clienteRemitoRef.current = form.cliente;
+  const clienteRemitoFijo = () =>
+    clienteDelRemitoFijo(batchItemsRef.current, clienteRemitoRef.current, {
+      editingItemId: editingBatchItemIdRef.current,
+    });
   const [expandedSections, setExpandedSections] = useState({
     cliente: false,
     equipo: false,
@@ -586,6 +603,7 @@ export default function NuevoIngreso() {
   const clearNsAutofillFields = () => {
     const snap = nsAutofillSnapshotRef.current;
     setForm((prev) => ({ ...prev, equipo: withoutExistingEquipment(prev.equipo) }));
+    setClienteRemitoAviso("");
     if (!snap) {
       setNsAutofillInfo("");
       setNsAutofillClienteWarning("");
@@ -859,7 +877,7 @@ export default function NuevoIngreso() {
     setClienteRsInput("");
     setClienteCodInput("");
     setForm({
-      etiq_garantia_ok: false,
+      etiq_garantia_ok: null,
       cliente: { id: null, razon_social: "", cod_empresa: "", telefono: "" },
       equipo: { marca_id: "", modelo_id: "", numero_serie: "", numero_interno: "", garantia: false },
       motivo: "",
@@ -891,6 +909,7 @@ export default function NuevoIngreso() {
     setManualRemitoNumber("");
     setNsAutofillInfo("");
     setNsAutofillClienteWarning("");
+    setClienteRemitoAviso("");
     setOtroEquipoMismoNs(null);
     nsAutofillSnapshotRef.current = null;
     nsAutoDesiredBrandRef.current = null;
@@ -1056,6 +1075,7 @@ export default function NuevoIngreso() {
       // El aviso de "ya ingresado" lo vuelve a decidir esta búsqueda: arrastrar el de la
       // anterior dejaría trabado un equipo que no es.
       setIngresoDuplicado(null);
+      setClienteRemitoAviso("");
       try {
         const res = await lookupScan(lookupCode, {
           company_key: lookupCompanyKey,
@@ -1214,11 +1234,22 @@ export default function NuevoIngreso() {
           clienteMatch = byRs;
         }
 
-        const shouldAutofillCliente = !!(clienteRawRs || clienteRawCod);
-        const clienteRs = shouldAutofillCliente ? String(clienteMatch?.razon_social || clienteRawRs) : "";
-        const clienteCod = shouldAutofillCliente ? String(clienteMatch?.cod_empresa || clienteRawCod) : "";
-        const clienteTelefono = shouldAutofillCliente
+        const hayClienteDelEquipo = !!(clienteRawRs || clienteRawCod);
+        const clienteRs = hayClienteDelEquipo ? String(clienteMatch?.razon_social || clienteRawRs) : "";
+        const clienteCod = hayClienteDelEquipo ? String(clienteMatch?.cod_empresa || clienteRawCod) : "";
+        const clienteTelefono = hayClienteDelEquipo
           ? String(clienteMatch?.telefono || clienteRawTelefono)
+          : "";
+        // Con equipos ya cargados, el cliente (y el propietario) son los del remito: este equipo
+        // no los cambia ni los borra. Si es de otro cliente, se avisa.
+        const clienteFijo = clienteRemitoFijo();
+        const shouldAutofillCliente = hayClienteDelEquipo && !clienteFijo;
+        const avisoRemito = clienteFijo && hayClienteDelEquipo
+          ? avisoClienteDistintoDelRemito(
+              clienteRemitoRef.current,
+              { id: clienteMatch?.id || null, razon_social: clienteRs, cod_empresa: clienteCod },
+              { alquilado: useAlquilerCliente }
+            )
           : "";
         const clienteWarning = shouldAutofillCliente && !clienteMatch
           ? useAlquilerCliente
@@ -1230,8 +1261,11 @@ export default function NuevoIngreso() {
         const propietarioContacto = String(device.propietario_contacto || "").trim();
         const propietarioDoc = String(device.propietario_doc || "").trim();
         const tienePropietarioAutofill = !!(propietarioNombre || propietarioContacto || propietarioDoc);
-        const autofillEsParticular =
-          isParticularCustomerName(clienteRs) || (!shouldAutofillCliente && tienePropietarioAutofill);
+        const autofillEsParticular = !clienteFijo && (
+          isParticularCustomerName(clienteRs) || (!hayClienteDelEquipo && tienePropietarioAutofill)
+        );
+        // Borrar el cliente que había puesto la búsqueda anterior, salvo que ya sea el del remito.
+        const limpiarClienteAnterior = prevAutoCliente && !clienteFijo && !shouldAutofillCliente;
 
         const marcaFromCatalog = marcaIdFromDevice
           ? (marcas || []).find((m) => Number(m.id) === marcaIdFromDevice)
@@ -1265,7 +1299,7 @@ export default function NuevoIngreso() {
               cod_empresa: clienteCod,
               telefono: clienteTelefono,
             };
-          } else if (prevAutoCliente) {
+          } else if (limpiarClienteAnterior) {
             next.cliente = { id: null, razon_social: "", cod_empresa: "", telefono: "" };
           }
           return next;
@@ -1279,24 +1313,27 @@ export default function NuevoIngreso() {
         setMarcaTxt(marcaNombre);
         setVarianteTxt(varianteFromDevice);
         setTecnicoId(tecnicoAutoId);
-        setTipoIngreso(autofillEsParticular ? TIPO_INGRESO.PARTICULAR : TIPO_INGRESO.CLIENTE);
-        setPropietario(
-          autofillEsParticular
-            ? {
-                nombre: propietarioNombre,
-                contacto: propietarioContacto,
-                doc: propietarioDoc,
-              }
-            : PROPIETARIO_VACIO
-        );
+        if (!clienteFijo) {
+          setTipoIngreso(autofillEsParticular ? TIPO_INGRESO.PARTICULAR : TIPO_INGRESO.CLIENTE);
+          setPropietario(
+            autofillEsParticular
+              ? {
+                  nombre: propietarioNombre,
+                  contacto: propietarioContacto,
+                  doc: propietarioDoc,
+                }
+              : PROPIETARIO_VACIO
+          );
+        }
 
         if (shouldAutofillCliente) {
           setClienteRsInput(clienteRs);
           setClienteCodInput(clienteCod);
-        } else if (prevAutoCliente) {
+        } else if (limpiarClienteAnterior) {
           setClienteRsInput("");
           setClienteCodInput("");
         }
+        setClienteRemitoAviso(avisoRemito);
 
         if (mgInactiveBySale) {
           setMgInactiveInfo({
@@ -1834,6 +1871,17 @@ export default function NuevoIngreso() {
     if (s?.existingDeviceContext) return false;
     const local = s?.customer?.local_customer || s?.customer?.resolution?.local_customer;
     if (!local?.id) return false;
+    if (clienteRemitoFijo()) {
+      // El remito ya tiene equipos: el cliente de la venta no reemplaza al del remito.
+      setClienteRemitoAviso(
+        avisoClienteDistintoDelRemito(clienteRemitoRef.current, {
+          id: local.id,
+          razon_social: local.razon_social || "",
+          cod_empresa: local.cod_empresa || "",
+        })
+      );
+      return true;
+    }
     setTipoIngreso(TIPO_INGRESO.CLIENTE);
     setPropietario(PROPIETARIO_VACIO);
     setClienteRsInput(local.razon_social || "");
@@ -1970,6 +2018,7 @@ export default function NuevoIngreso() {
     if (!form.equipo.marca_id) return "Seleccione una marca válida de la lista.";
     if (!form.equipo.modelo_id) return "Seleccione un modelo.";
     if (!form.motivo) return "Seleccione un motivo.";
+    if (typeof form.etiq_garantia_ok !== "boolean") return "Indique si las fajas de garantía están OK o abiertas.";
     if ((nuevoAcc.descripcion || "").trim() || (nuevoAcc.referencia || "").trim()) {
       return "Agregue el accesorio a la lista o borre sus datos antes de continuar.";
     }
@@ -2022,8 +2071,7 @@ export default function NuevoIngreso() {
       tecnico_id: tecnicoId ? Number(tecnicoId) : null,
       garantia_reparacion: !!form.garantia_reparacion,
       bejerman_sale: bejermanSalePayloadForSubmit(),
-      // Checkbox representa "fajas abiertas" => etiq_garantia_ok debe ser la negación
-      etiq_garantia_ok: !form.etiq_garantia_ok,
+      etiq_garantia_ok: form.etiq_garantia_ok,
     };
     if (!includeShared) return payload;
     return {
@@ -2167,6 +2215,7 @@ export default function NuevoIngreso() {
       serial: serial || interno || "Sin identificador",
       equipo: equipoDescripcionActual() || "Equipo",
       motivo: motivo?.label || form.motivo || "-",
+      fajaGarantia: form.etiq_garantia_ok === true ? "OK" : form.etiq_garantia_ok === false ? "Abiertas" : "Sin seleccionar",
       accesorios: accItems.map((it) => it.accesorio_nombre + (it.referencia ? ` (ref: ${it.referencia})` : "")),
     };
   };
@@ -2184,7 +2233,7 @@ export default function NuevoIngreso() {
     forgetLookupMemory();
     setForm((prev) => ({
       ...prev,
-      etiq_garantia_ok: false,
+      etiq_garantia_ok: null,
       equipo: { marca_id: "", modelo_id: "", numero_serie: "", numero_interno: "", garantia: false },
       motivo: "",
       informe_preliminar: "",
@@ -2204,6 +2253,7 @@ export default function NuevoIngreso() {
     setAppliedBejermanSale(null);
     setNsAutofillInfo("");
     setNsAutofillClienteWarning("");
+    setClienteRemitoAviso("");
     setOtroEquipoMismoNs(null);
     nsAutofillSnapshotRef.current = null;
     nsAutoDesiredBrandRef.current = null;
@@ -2230,7 +2280,6 @@ export default function NuevoIngreso() {
     return (
       textValues.some((value) => String(value || "").trim()) ||
       !!equipment.garantia ||
-      !!form.etiq_garantia_ok ||
       !!form.garantia_reparacion ||
       !!tecnicoId ||
       accItems.length > 0 ||
@@ -2254,6 +2303,8 @@ export default function NuevoIngreso() {
           focusIngresoField(!form.equipo.marca_id ? "ingreso-marca" : "ingreso-modelo");
         } else if (!form.motivo) {
           focusIngresoField("ingreso-motivo");
+        } else if (typeof form.etiq_garantia_ok !== "boolean") {
+          focusIngresoField("etiq-garantia-ok");
         } else if ((nuevoAcc.descripcion || "").trim() || (nuevoAcc.referencia || "").trim()) {
           setAccessoryError(equipmentError);
           focusIngresoField("ingreso-accesorio");
@@ -2754,8 +2805,7 @@ export default function NuevoIngreso() {
         empresa_bejerman: (empresaBejerman || "SEPID").toUpperCase(),
         empresa_facturar: (selectedBejermanCompany?.brandingKey || "SEPID").toUpperCase(),
         bejerman_sale: bejermanSalePayloadForSubmit(),
-        // Checkbox representa "fajas abiertas" => etiq_garantia_ok debe ser la negación
-        etiq_garantia_ok: !form.etiq_garantia_ok,
+        etiq_garantia_ok: form.etiq_garantia_ok,
       };
 
       const r = await postNuevoIngreso(payload);
@@ -3284,6 +3334,11 @@ export default function NuevoIngreso() {
             {nsAutofillClienteWarning}
           </div>
         )}
+        {clienteRemitoAviso && (
+          <div role="alert" className="bg-red-50 border border-red-300 text-red-900 p-2 rounded text-sm font-semibold">
+            {clienteRemitoAviso}
+          </div>
+        )}
         {bejermanSuggestion && (
           <div className="border border-sky-200 bg-sky-50 rounded p-3 text-sm text-sky-950">
             <div className="flex flex-col gap-2 md:flex-row md:items-start md:justify-between">
@@ -3442,12 +3497,23 @@ export default function NuevoIngreso() {
               {!garRepLoading && garRepError && <span className="text-xs text-gray-400">No disponible</span>}
             </div>
 
-            <div className="md:col-span-4 md:order-6 flex items-center gap-2">
-              <input id="etiqok" type="checkbox" checked={!!form.etiq_garantia_ok} onChange={(e) => setForm((f) => ({ ...f, etiq_garantia_ok: !!e.target.checked }))} />
-              <label htmlFor="etiqok" className="text-sm font-medium text-gray-800">Faja abierta</label>
-            </div>
-            <div className="md:col-span-12 md:order-7 text-xs text-gray-500 mt-1">
-              Marque si al ingresar el equipo la faja o las etiquetas estaban en mal estado.
+            <div role="radiogroup" aria-labelledby="faja-garantia-label" aria-describedby="faja-garantia-ayuda" aria-required={currentEquipmentDraft} className="md:col-span-4 md:order-6">
+              <div id="faja-garantia-label" className="text-sm font-medium text-gray-800">
+                Faja de garantía <span className="text-blue-700">Obligatorio</span>
+              </div>
+              <div className="mt-1 flex flex-wrap gap-4">
+                <label htmlFor="etiq-garantia-ok" className="flex items-center gap-2 text-sm">
+                  <input id="etiq-garantia-ok" type="radio" name="etiq_garantia_ok" value="ok" checked={form.etiq_garantia_ok === true} onChange={() => setForm((f) => ({ ...f, etiq_garantia_ok: true }))} />
+                  <span>OK</span>
+                </label>
+                <label htmlFor="etiq-garantia-abiertas" className="flex items-center gap-2 text-sm">
+                  <input id="etiq-garantia-abiertas" type="radio" name="etiq_garantia_ok" value="abiertas" checked={form.etiq_garantia_ok === false} onChange={() => setForm((f) => ({ ...f, etiq_garantia_ok: false }))} />
+                  <span>Abiertas</span>
+                </label>
+              </div>
+              <div id="faja-garantia-ayuda" className="mt-1 text-xs text-gray-500">
+                Elija «OK» o «Abiertas» antes de agregar cada equipo al remito.
+              </div>
             </div>
           </div>
         </fieldset>
@@ -3474,11 +3540,12 @@ export default function NuevoIngreso() {
               </div>
               <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.7fr)_auto]">
                 <div className="min-w-0">
-                  <Input id="ingreso-accesorio" list="accesorios_catalogo" value={nuevoAcc.descripcion}
-                    onChange={(e) => updateAccessory("descripcion", e.target.value)}
+                  <ComboInput id="ingreso-accesorio" inputClassName={FIELD_BASE_CLASS} value={nuevoAcc.descripcion}
+                    onChange={(value) => updateAccessory("descripcion", value)}
+                    options={(Array.isArray(accesCatalogo) ? accesCatalogo : []).map((item) => item.nombre)}
+                    toggleLabel="Ver los accesorios" emptyText="Ningún accesorio coincide con lo escrito."
                     onKeyDown={onAccessoryKeyDown} placeholder="Escriba y elija un accesorio"
                     aria-invalid={!!accessoryError} aria-describedby={accessoryError ? "ingreso-accesorio-error" : "ingreso-accesorio-ayuda"} />
-                  <datalist id="accesorios_catalogo">{(Array.isArray(accesCatalogo) ? accesCatalogo : []).map((item) => <option key={item.id} value={item.nombre} />)}</datalist>
                 </div>
                 <Input aria-label="Número de referencia del accesorio (opcional)" value={nuevoAcc.referencia}
                   onChange={(e) => updateAccessory("referencia", e.target.value)}
@@ -3596,24 +3663,20 @@ export default function NuevoIngreso() {
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
             <div className="md:col-span-6">
               <label className={FIELD_LABEL_CLASS}>Razón social</label>
-              <Input
-                list={clientesPerm && !isParticularIngreso ? "clientes_rs" : undefined}
+              <ComboInput
+                inputClassName={`${FIELD_BASE_CLASS} ${isParticularIngreso ? "bg-gray-50 text-gray-700 font-medium" : ""}`}
+                options={clientesPerm && !isParticularIngreso ? [
+                  ...clientesIngreso.map((c) => ({ value: c.razon_social, detail: [c.alias_interno, c.cod_empresa].filter(Boolean).join(" - ") })),
+                  ...clientesIngreso.filter((c) => c.alias_interno).map((c) => ({ value: c.alias_interno, detail: c.razon_social })),
+                ] : []}
                 value={clienteRsInput}
-                onChange={(e) => onClienteRsChange(e.target.value)}
+                onChange={onClienteRsChange}
                 readOnly={isParticularIngreso}
                 placeholder={isParticularIngreso ? "Particular" : "Escriba y elija de la lista"}
+                toggleLabel="Ver los clientes"
+                emptyText="Ningún cliente coincide con lo escrito."
                 required
               />
-              {clientesPerm && (
-                <datalist id="clientes_rs">
-                  {clientesIngreso.map((c) => (
-                    <option key={`rs-${c.id}`} value={c.razon_social} label={[c.alias_interno, c.cod_empresa].filter(Boolean).join(" - ")} />
-                  ))}
-                  {clientesIngreso.filter((c) => c.alias_interno).map((c) => (
-                    <option key={`alias-${c.id}`} value={c.alias_interno} label={c.razon_social} />
-                  ))}
-                </datalist>
-              )}
               {!isParticularIngreso && clienteRsInput && !rsMatch && (
                 <div className="text-xs text-red-600 mt-1">Debe seleccionar de la lista</div>
               )}
@@ -3719,12 +3782,9 @@ export default function NuevoIngreso() {
             {/* Marca (filtrada por tipo) */}
             <div className="md:col-span-3">
               <label htmlFor="ingreso-marca" className={FIELD_LABEL_CLASS}>Marca</label>
-              <Input id="ingreso-marca" list="marcas-list" value={marcaTxt} placeholder="Marca" onChange={(e) => onMarcaInput(e.target.value)} />
-              <datalist id="marcas-list">
-                {(tipoSel && marcasPorTipo.length ? marcasPorTipo : marcas).map((m) => (
-                  <option key={m.id} value={m.nombre} />
-                ))}
-              </datalist>
+              <ComboInput id="ingreso-marca" inputClassName={FIELD_BASE_CLASS} value={marcaTxt} placeholder="Marca" onChange={onMarcaInput}
+                options={(tipoSel && marcasPorTipo.length ? marcasPorTipo : marcas).map((m) => m.nombre)}
+                toggleLabel="Ver las marcas" emptyText="Ninguna marca coincide con lo escrito." />
               {marcaTxt && !marcaId && (
                 <div className="text-xs text-red-600 mt-1">Elija una marca de las sugeridas.</div>
               )}
@@ -3835,6 +3895,9 @@ export default function NuevoIngreso() {
                       <div className="mt-1 text-sm text-gray-700">{item.display.equipo}</div>
                       <div className="mt-1 text-sm text-gray-600">
                         Motivo: {item.display.motivo}
+                      </div>
+                      <div className="mt-1 text-xs text-gray-500">
+                        Faja de garantía: {item.display.fajaGarantia}
                       </div>
                       <div className="mt-1 text-xs text-gray-500">
                         Accesorios: {item.display.accesorios.length > 0 ? item.display.accesorios.join(", ") : "sin accesorios"}

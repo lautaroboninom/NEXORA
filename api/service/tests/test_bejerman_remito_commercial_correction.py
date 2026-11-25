@@ -176,7 +176,7 @@ class CommercialCorrectionSqlTests(SimpleTestCase):
             targets_from_delivery_order(order, order["items"])
 
     def test_redondeos_por_renglon_coinciden_con_el_constructor_sdk(self):
-        for sitiva in ("1", "5", "6"):
+        for sitiva in ("1", "3", "5", "6"):
             for price, discount, expected_net in (("3.3333", "0", "9.99"), ("0.05", "10", "0.12")):
                 with self.subTest(sitiva=sitiva, price=price, discount=discount):
                     order = _order()
@@ -200,6 +200,6 @@ class CommercialCorrectionSqlTests(SimpleTestCase):
                     before = deepcopy(order)
                     for item in before["items"]:
                         item["unitPrice"] = "0"
-                    with patch("service.bejerman_remito_commercial_correction.perform_bejerman_remito_price_fix", side_effect=lambda targets, **kwargs: _result(targets, factor="1.21" if sitiva in ("5", "6") else "1")):
+                    with patch("service.bejerman_remito_commercial_correction.perform_bejerman_remito_price_fix", side_effect=lambda targets, **kwargs: _result(targets, factor="1.21" if sitiva in ("3", "5", "6") else "1")):
                         result = sync_delivery_order_commercial_correction(before, order)
                     self.assertTrue(result["bejermanSync"]["pricesVerified"])

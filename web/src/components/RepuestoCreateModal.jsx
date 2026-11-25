@@ -8,9 +8,15 @@ import {
   getVariantesPorModelo,
   postRepuesto,
 } from "../lib/api";
+import SubrubroSelect from "./SubrubroSelect";
+import { buscarArticulosBejerman } from "../lib/repuestos-api";
+import { equiposSinCubrir, hayEquiposYaAgregados, motivoEquipoCubierto } from "../lib/repuestos-equipos";
 import { norm } from "../lib/ui-helpers";
 
 const Input = (props) => <input {...props} className="border rounded p-2 w-full" />;
+const subrubroBejerman = (row) => row?.subrubro
+  ? `Subrubro ${row.subrubro}${row.subrubro_nombre ? ` · ${row.subrubro_nombre}` : ""}`
+  : "Sin subrubro en Bejerman";
 const EMPTY_ADD_FORM = {
   subrubro_codigo: "", nombre: "", tipo_articulo: "nuevo", nro_parte: "", estado: "",
   stock_min: "", multiplicador: "", costo_valor: "", costo_moneda: "USD",
@@ -28,7 +34,16 @@ export default function RepuestoCreateModal({
   canManage = false,
   canEditCost = false,
   initialName = "",
+  // Valores sugeridos (por ejemplo, desde una solicitud del técnico); se pueden cambiar antes de crear.
+  initialSubrubro = "",
+  subrubroHint = "",
+  initialTipoArticulo = "nuevo",
+  initialEquipos = [],
+  submitLabel = "Crear repuesto",
   onCreated,
+  // Si se pasa, un artículo de Bejerman que ya tiene ficha en NEXORA ofrece usar esa ficha.
+  onUseExisting,
+  useExistingLabel = "Usar esa ficha",
   onClose,
 }) {
   const dialogId = useId();
@@ -38,7 +53,11 @@ export default function RepuestoCreateModal({
   const savingRef = useRef(false);
   const createdRef = useRef(null);
   closeRef.current = onClose;
-  const [addForm, setAddForm] = useState(() => ({ ...EMPTY_ADD_FORM, nombre: initialName }));
+  const [addForm, setAddForm] = useState(() => ({
+    ...EMPTY_ADD_FORM, nombre: initialName, subrubro_codigo: initialSubrubro || "",
+    tipo_articulo: initialTipoArticulo === "usado" ? "usado" : "nuevo",
+    estado: initialEquipos.map((line) => String(line || "").trim()).filter(Boolean).join("\n"),
+  }));
   const [addSaving, setAddSaving] = useState(false);
   const [created, setCreated] = useState(false);
   const [err, setErr] = useState("");
@@ -53,6 +72,14 @@ export default function RepuestoCreateModal({
   const [equipOptionsRequested, setEquipOptionsRequested] = useState(false);
   const [addEquipoInput, setAddEquipoInput] = useState("");
   const [addEquipoErr, setAddEquipoErr] = useState("");
+  const [bejermanQuery, setBejermanQuery] = useState(initialName);
+  const [bejerman, setBejerman] = useState({ loading: false, error: "", data: null, query: "" });
+  const [articulo, setArticulo] = useState(null);
+  const [fichaElegida, setFichaElegida] = useState(null);
+  // Sólo un repuesto nuevo tiene stock en Bejerman; el usado nunca se vincula.
+  const vinculado = canManage && addForm.tipo_articulo === "nuevo" ? articulo : null;
+  // Elegir una ficha que ya existe no la usa todavía: se confirma con el botón principal.
+  const fichaExistente = canManage && onUseExisting && addForm.tipo_articulo === "nuevo" ? fichaElegida : null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -62,7 +89,12 @@ export default function RepuestoCreateModal({
   useEffect(() => {
     let alive = true;
     getRepuestosSubrubros()
-      .then((rows) => { if (alive) setSubrubros(rows || []); })
+      .then((rows) => {
+        if (!alive) return;
+        setSubrubros(rows || []);
+        // Un subrubro sugerido que no existe no puede quedar elegido sin verse en la lista.
+        setAddForm((form) => (rows || []).some((row) => row.codigo === form.subrubro_codigo) ? form : { ...form, subrubro_codigo: "" });
+      })
       .catch((error) => { if (alive) setSubrubrosErr(error?.message || "No se pudieron cargar los subrubros."); })
       .finally(() => { if (alive) setSubrubrosLoading(false); });
     getRepuestosConfig()
@@ -78,6 +110,8 @@ export default function RepuestoCreateModal({
     dialogRef.current?.querySelector('[name="nombre"]')?.focus();
     const handleKeyDown = (event) => {
       if (event.key === "Escape") {
+        // Con una lista desplegada, Escape cierra sólo la lista: la maneja el propio campo.
+        if (document.activeElement?.getAttribute("aria-expanded") === "true") return;
         event.preventDefault();
         event.stopPropagation();
         if (!savingRef.current) closeRef.current?.();
@@ -153,7 +187,12 @@ export default function RepuestoCreateModal({
     return () => { alive = false; };
   }, [equipOptionsRequested]);
 
-  const equipOptionsIndex = useMemo(() => equipOptionsAll.map((raw) => ({ raw, norm: normalizeEquipoToken(raw) })), [equipOptionsAll]);
+  const addEquipoLines = useMemo(() => parseEquipoLines(addForm.estado), [addForm.estado]);
+  // Lo ya agregado, y todo lo que cuelga de ello, deja de ofrecerse: así se ve lo que falta.
+  const equipOptionsIndex = useMemo(
+    () => equiposSinCubrir(equipOptionsAll, addEquipoLines).map((raw) => ({ raw, norm: normalizeEquipoToken(raw) })),
+    [equipOptionsAll, addEquipoLines],
+  );
   const addEquipDropdownOpen = equipOpenId === "add";
   const equipOptionsLoadingUi = equipOptionsLoading;
   const addEquipoSuggestionsTop = equipOptionsIndex
@@ -161,7 +200,19 @@ export default function RepuestoCreateModal({
     .slice(0, 200)
     .map((option) => option.raw);
   const addEquipoMatch = equipOptionsIndex.find((option) => option.norm === normalizeEquipoToken(addEquipoInput))?.raw;
-  const addEquipoLines = parseEquipoLines(addForm.estado);
+  const addEquipoSoloAgregados = !addEquipoSuggestionsTop.length && hayEquiposYaAgregados(equipOptionsAll, addEquipoLines, addEquipoInput);
+
+  function agregarEquipoEscrito() {
+    if (!addEquipoInput.trim()) return;
+    if (!addEquipoMatch) {
+      const escrito = normalizeEquipoToken(addEquipoInput);
+      const existente = equipOptionsAll.find((option) => normalizeEquipoToken(option) === escrito);
+      setAddEquipoErr((existente && motivoEquipoCubierto(existente, addEquipoLines)) || "Seleccione un equipo de la lista.");
+      return;
+    }
+    addEquipoLineToAdd(addEquipoMatch);
+    setEquipOpenId(null);
+  }
 
   function addEquipoLineToAdd(value) {
     const nextValue = (value || "").trim();
@@ -186,16 +237,51 @@ export default function RepuestoCreateModal({
     if (!savingRef.current) onClose?.();
   }
 
+  async function buscarEnBejerman() {
+    const texto = bejermanQuery.trim();
+    if (texto.length < 2 || bejerman.loading) return;
+    setBejerman({ loading: true, error: "", data: null, query: texto });
+    try {
+      const data = await buscarArticulosBejerman(texto);
+      if (mountedRef.current) setBejerman({ loading: false, error: "", data, query: texto });
+    } catch (error) {
+      if (mountedRef.current) setBejerman({ loading: false, error: error?.message || "No se pudo buscar en Bejerman.", data: null, query: texto });
+    }
+  }
+
+  async function usarFichaExistente(ficha) {
+    if (savingRef.current || !onUseExisting) return;
+    savingRef.current = true;
+    setAddSaving(true);
+    setErr("");
+    try {
+      await onUseExisting(ficha);
+      if (mountedRef.current) onClose?.();
+    } catch (error) {
+      if (mountedRef.current) setErr(error?.message || "No se pudo usar esa ficha.");
+    } finally {
+      savingRef.current = false;
+      if (mountedRef.current) setAddSaving(false);
+    }
+  }
+
   async function saveAdd(event) {
     event.preventDefault();
     if (savingRef.current || createdRef.current) return;
-    const subrubroCodigo = (addForm.subrubro_codigo || "").trim();
-    const nombre = (addForm.nombre || "").trim();
-    if (!subrubroCodigo || !nombre) {
-      setErr("El subrubro y el nombre son obligatorios.");
+    if (fichaExistente) {
+      await usarFichaExistente(fichaExistente);
       return;
     }
-    const payload = { subrubro_codigo: subrubroCodigo, nombre, tipo_articulo: addForm.tipo_articulo || "nuevo" };
+    const subrubroCodigo = (addForm.subrubro_codigo || "").trim();
+    const nombre = (addForm.nombre || "").trim();
+    if (!nombre || (!vinculado && !subrubroCodigo)) {
+      setErr(vinculado ? "El nombre es obligatorio." : "El subrubro y el nombre son obligatorios.");
+      return;
+    }
+    // Vinculada, la ficha toma el código y el subrubro del artículo de Bejerman.
+    const payload = vinculado
+      ? { bejerman_codigo: vinculado.codigo, nombre, tipo_articulo: "nuevo" }
+      : { subrubro_codigo: subrubroCodigo, nombre, tipo_articulo: addForm.tipo_articulo || "nuevo" };
     if (canManage) {
       if (addForm.stock_min !== "") payload.stock_min = addForm.stock_min;
       if (addForm.multiplicador !== "") payload.multiplicador = addForm.multiplicador;
@@ -243,22 +329,27 @@ export default function RepuestoCreateModal({
           {err && <div role="alert" className="mb-3 rounded bg-red-100 p-3 text-sm text-red-700">{err}</div>}
           <fieldset disabled={addSaving || created}>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div>
+              {vinculado ? (
+                <div>
+                  <span className="text-xs text-gray-500">Subrubro</span>
+                  <div className="rounded border bg-gray-50 p-2 text-sm">{subrubroBejerman(vinculado)}</div>
+                  <div className="text-xs text-gray-500 mt-1">
+                    La ficha toma el código <span className="font-mono">{vinculado.codigo}</span> y el subrubro del artículo de Bejerman.
+                  </div>
+                </div>
+              ) : <div>
                 <label className="text-xs text-gray-500" htmlFor={`${dialogId}-subrubro`}>Subrubro *</label>
-                <select id={`${dialogId}-subrubro`}
-                  className="border rounded p-2 w-full"
+                <SubrubroSelect id={`${dialogId}-subrubro`}
                   value={addForm.subrubro_codigo}
-                  onChange={(e) =>
-                    setAddForm((s) => ({ ...s, subrubro_codigo: e.target.value }))
+                  options={subrubros}
+                  placeholder={subrubrosLoading ? "Cargando subrubros..." : "Escribí para buscar un subrubro"}
+                  onChange={(codigo) =>
+                    setAddForm((s) => ({ ...s, subrubro_codigo: codigo }))
                   }
-                >
-                  <option value="">Seleccionar subrubro</option>
-                  {subrubros.map((s) => (
-                    <option key={s.codigo} value={s.codigo}>
-                      {s.codigo} - {s.nombre}
-                    </option>
-                  ))}
-                </select>
+                />
+                {subrubroHint && initialSubrubro && addForm.subrubro_codigo === initialSubrubro && (
+                  <div className="text-xs text-blue-800 mt-1">{subrubroHint}</div>
+                )}
                 <div className="text-xs text-gray-500 mt-1">
                   Se asigna un código provisional de siete dígitos según el subrubro. El código oficial se vincula después para consultar el stock de Bejerman.
                 </div>
@@ -268,7 +359,7 @@ export default function RepuestoCreateModal({
                 {subrubrosErr && (
                   <div className="text-xs text-red-600 mt-1">{subrubrosErr}</div>
                 )}
-              </div>
+              </div>}
               <div className="md:col-span-2">
                 <label className="text-xs text-gray-500" htmlFor={`${dialogId}-nombre`}>Nombre *</label>
                 <Input id={`${dialogId}-nombre`}
@@ -359,7 +450,9 @@ export default function RepuestoCreateModal({
                     <p className="mt-1 text-xs text-gray-500">
                       {addForm.tipo_articulo === "usado"
                         ? "No se vincula con Bejerman. El stock arranca en 0 y se carga con Registrar conteo en el taller."
-                        : "Queda pendiente de vincular hasta asociarle el artículo de Bejerman."}
+                        : vinculado
+                          ? `Queda vinculado con el artículo ${vinculado.codigo} de Bejerman: el stock se lee de allí.`
+                          : "Si ya existe en Bejerman, buscalo abajo para vincularlo ahora. Si no, queda pendiente de vincular."}
                     </p>
                   </div>
                   <div>
@@ -371,6 +464,96 @@ export default function RepuestoCreateModal({
                       }
                     />
                   </div>
+                  {addForm.tipo_articulo === "nuevo" && (
+                    <section className="md:col-span-3 rounded border border-blue-200 bg-blue-50 p-3" aria-labelledby={`${dialogId}-bejerman`}>
+                      <h3 id={`${dialogId}-bejerman`} className="text-sm font-medium text-gray-900">Artículo de Bejerman</h3>
+                      {fichaExistente ? (
+                        <div className="mt-2 flex flex-wrap items-start justify-between gap-2 rounded border border-amber-300 bg-white p-2 text-sm">
+                          <div className="min-w-0">
+                            Ficha elegida: <span className="font-mono font-medium">{fichaExistente.codigo}</span> · {fichaExistente.nombre}
+                            <span className="block text-xs text-amber-800">
+                              No se crea una ficha nueva: al confirmar con «{useExistingLabel}» se usa esta y los datos de esta ventana no se guardan.
+                            </span>
+                          </div>
+                          <button type="button" className="text-xs text-red-600 underline" onClick={() => setFichaElegida(null)}>Quitar</button>
+                        </div>
+                      ) : vinculado ? (
+                        <div className="mt-2 flex flex-wrap items-start justify-between gap-2 rounded border bg-white p-2 text-sm">
+                          <div className="min-w-0">
+                            <span className="font-mono font-medium">{vinculado.codigo}</span> · {vinculado.nombre}
+                            <span className="block text-xs text-gray-500">
+                              {subrubroBejerman(vinculado)}{vinculado.controla_partida ? " · controla partida" : ""}{vinculado.controla_stock ? "" : " · no controla stock"}
+                            </span>
+                          </div>
+                          <button type="button" className="text-xs text-red-600 underline" onClick={() => setArticulo(null)}>Quitar</button>
+                        </div>
+                      ) : (
+                        <>
+                          <p className="mt-1 text-xs text-gray-600">Buscalo por código o descripción: la ficha se crea vinculada y su stock se lee de Bejerman.</p>
+                          <div className="mt-2 flex flex-wrap gap-2">
+                            <input
+                              className="border rounded p-2 flex-1 min-w-[220px] bg-white"
+                              aria-label="Código o descripción en Bejerman"
+                              placeholder="Código o descripción en Bejerman"
+                              value={bejermanQuery}
+                              onChange={(e) => setBejermanQuery(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key !== "Enter") return;
+                                e.preventDefault();
+                                buscarEnBejerman();
+                              }}
+                            />
+                            <button type="button" className="px-3 py-2 border rounded bg-white text-sm disabled:opacity-60"
+                              onClick={buscarEnBejerman} disabled={bejerman.loading || bejermanQuery.trim().length < 2}>
+                              {bejerman.loading ? "Buscando..." : "Buscar en Bejerman"}
+                            </button>
+                          </div>
+                          {bejerman.loading && <p className="mt-2 text-xs text-gray-500">Leyendo el maestro de Bejerman; tarda unos segundos.</p>}
+                          {bejerman.error && <p role="alert" className="mt-2 text-xs text-red-700">{bejerman.error}</p>}
+                          {bejerman.data && (bejerman.data.resultados?.length ? (
+                            <>
+                              {bejerman.data.resultados[0].parecido && (
+                                <p className="mt-2 text-xs text-amber-800">Ninguno tiene todas esas palabras: estos son los más parecidos.</p>
+                              )}
+                              <ul className="mt-2 max-h-56 overflow-auto divide-y rounded border bg-white text-sm">
+                                {bejerman.data.resultados.map((row) => {
+                                  const ficha = row.ficha;
+                                  const puedeUsarla = ficha && onUseExisting && ficha.activo && ficha.tipo_articulo !== "usado";
+                                  return (
+                                    <li key={row.codigo} className="flex flex-wrap items-center justify-between gap-2 p-2">
+                                      <div className="min-w-0">
+                                        <span className="font-mono font-medium">{row.codigo}</span> · {row.nombre}
+                                        <span className="block text-xs text-gray-500">{subrubroBejerman(row)}</span>
+                                        {ficha && (
+                                          <span className="block text-xs text-amber-800">
+                                            Ya tiene ficha en NEXORA: {ficha.codigo} · {ficha.nombre}{ficha.activo ? "" : " (inhabilitada)"}. No hace falta crear otra.
+                                          </span>
+                                        )}
+                                      </div>
+                                      {ficha ? (puedeUsarla && (
+                                        <button type="button" className="rounded border border-blue-600 bg-white px-3 py-1 text-xs text-blue-700" onClick={() => { setFichaElegida(ficha); setArticulo(null); setErr(""); }}>
+                                          Elegir esta ficha
+                                        </button>
+                                      )) : (
+                                        <button type="button" className="rounded border border-blue-600 bg-white px-3 py-1 text-xs text-blue-700" onClick={() => { setArticulo(row); setFichaElegida(null); setErr(""); }}>
+                                          Vincular con este
+                                        </button>
+                                      )}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                              {bejerman.data.total > bejerman.data.resultados.length && (
+                                <p className="mt-1 text-xs text-gray-500">Hay {bejerman.data.total} coincidencias: agregá palabras para acotar.</p>
+                              )}
+                            </>
+                          ) : (
+                            <p className="mt-2 text-xs text-amber-800">Ningún artículo de Bejerman coincide con «{bejerman.query}». Si no existe, creá la ficha sin vincular.</p>
+                          ))}
+                        </>
+                      )}
+                    </section>
+                  )}
                   <div className="md:col-span-3">
                     <label className="text-xs text-gray-500" htmlFor={`${dialogId}-equipo`}>
                       Equipo (Marca | Modelo | Variante)
@@ -399,27 +582,13 @@ export default function RepuestoCreateModal({
                           onKeyDown={(e) => {
                             if (e.key !== "Enter") return;
                             e.preventDefault();
-                            if (!addEquipoInput.trim()) return;
-                            if (!addEquipoMatch) {
-                              setAddEquipoErr("Seleccione un equipo de la lista.");
-                              return;
-                            }
-                            addEquipoLineToAdd(addEquipoMatch);
-                            setEquipOpenId(null);
+                            agregarEquipoEscrito();
                           }}
                         />
                         <button
                           className="px-3 py-2 border rounded text-xs disabled:opacity-60"
                           type="button"
-                          onClick={() => {
-                            if (!addEquipoInput.trim()) return;
-                            if (!addEquipoMatch) {
-                              setAddEquipoErr("Seleccione un equipo de la lista.");
-                              return;
-                            }
-                            addEquipoLineToAdd(addEquipoMatch);
-                            setEquipOpenId(null);
-                          }}
+                          onClick={agregarEquipoEscrito}
                         >
                           Agregar
                         </button>
@@ -443,7 +612,9 @@ export default function RepuestoCreateModal({
                             !equipOptionsErr &&
                             !addEquipoSuggestionsTop.length && (
                               <div className="p-2 text-xs text-gray-500">
-                                Sin resultados
+                                {addEquipoSoloAgregados
+                                  ? "Los equipos que coinciden ya están agregados."
+                                  : "Sin resultados"}
                               </div>
                             )}
                           {!equipOptionsLoadingUi &&
@@ -502,7 +673,7 @@ export default function RepuestoCreateModal({
               {created ? "Cerrar" : "Cancelar"}
             </button>
             <button className="rounded bg-blue-600 px-3 py-2 text-sm text-white disabled:opacity-60" type="submit" disabled={addSaving || created || subrubrosLoading}>
-              {addSaving ? "Guardando..." : "Crear repuesto"}
+              {addSaving ? "Guardando..." : fichaExistente ? useExistingLabel : submitLabel}
             </button>
           </div>
         </form>

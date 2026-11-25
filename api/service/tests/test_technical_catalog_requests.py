@@ -186,6 +186,30 @@ class TechnicalCatalogRequestsTests(TestCase):
         self.assertEqual(rows[0]['cantidad_realizada'], Decimal('1'))
         self.assertEqual(q('SELECT stock_on_hand FROM catalogo_repuestos WHERE id=%s', [self.part], one=True)['stock_on_hand'], 20)
 
+    def test_approval_associates_the_part_with_the_order_equipment(self):
+        brand = exec_returning("INSERT INTO marcas(nombre) VALUES ('Marca de solicitudes') RETURNING id")
+        model = exec_returning("INSERT INTO models(marca_id,nombre) VALUES (%s,'Modelo S-1') RETURNING id", [brand])
+        exec_void('UPDATE devices SET marca_id=%s,model_id=%s WHERE id=(SELECT device_id FROM ingresos WHERE id=%s)',
+                  [brand, model, self.ingreso])
+        request_id = self.request_item(kind='repuesto')
+        result = self.resolve(request_id, estado='aprobada', catalog_id=self.part)
+        self.assertEqual(result.status_code, 200, result.content)
+        # Sin esperar a que el técnico envíe la carga.
+        self.assertEqual(q('SELECT estado FROM catalogo_repuestos WHERE id=%s', [self.part], one=True)['estado'],
+                         'Marca de solicitudes | Modelo S-1')
+
+    def test_full_part_list_for_the_request_search(self):
+        exec_void("""INSERT INTO catalogo_repuestos(codigo,nombre,costo_neto,costo_moneda)
+            SELECT 'CAT-REQ-ALL-' || n, 'Repuesto de la lista completa ' || n, 0, 'ARS' FROM generate_series(1,60) n""")
+        self.client.force_authenticate(self.manager)
+        limited = self.client.get(self.base + 'repuestos/', {'q': 'lista completa'}).json()
+        full = self.client.get(self.base + 'repuestos/', {'todos': '1'}).json()
+        self.assertEqual(len(limited), 50)
+        active = q('SELECT COUNT(*) AS n FROM catalogo_repuestos WHERE activo', one=True)['n']
+        self.assertEqual(len(full), active)
+        self.assertTrue({'id', 'codigo', 'nombre', 'tipo_articulo'} <= set(full[0]))
+        self.assertFalse(set(full[0]) & {'costo_neto', 'precio_venta', 'multiplicador'})
+
     def test_rejection_needs_reason_and_only_closes_its_own_notice(self):
         first = self.request_item('Primer trabajo solicitado')
         second = self.request_item('Segundo trabajo solicitado')

@@ -63,6 +63,7 @@ import AltaEquiposPropiosPanel from "../components/AltaEquiposPropiosPanel.jsx";
 import { DesktopTableWrap, MobileDataCard, MobileDataField, MobileDataList } from "../components/Responsive.jsx";
 import { MobileSortControl, SortableTh } from "../components/TableSortControls.jsx";
 import VarianteInput from "../components/VarianteInput.jsx";
+import ComboInput from "../components/ComboInput.jsx";
 import { sortRows } from "../lib/table-sort.js";
 
 const TAB_ITEMS = [
@@ -612,19 +613,15 @@ function EditModal({ deviceId, onClose, onSaved, onResolveConflict, canEdit, cus
 
             <label className="block">
               <div className="text-sm text-gray-700 mb-1">Marca</div>
-              <input
-                list={`edit-device-marcas-list-${deviceId}`}
-                className="border rounded p-2 w-full"
+              <ComboInput
                 value={marcaTxt}
-                onChange={(e) => onMarcaInput(e.target.value)}
+                onChange={onMarcaInput}
+                options={(tipoSel && marcasPorTipo.length ? marcasPorTipo : marcas).map((m) => m.nombre)}
                 placeholder="Marca"
                 disabled={!canEdit || saving}
+                toggleLabel="Ver las marcas"
+                emptyText="Ninguna marca coincide con lo escrito."
               />
-              <datalist id={`edit-device-marcas-list-${deviceId}`}>
-                {(tipoSel && marcasPorTipo.length ? marcasPorTipo : marcas).map((m) => (
-                  <option key={m.id} value={m.nombre} />
-                ))}
-              </datalist>
               {marcaTxt && !marcaId && (
                 <div className="text-xs text-red-600 mt-1">Elija una marca de las sugeridas.</div>
               )}
@@ -2034,19 +2031,15 @@ function AddManagedDeviceModal({
 
       <label className="block">
         <div className="text-sm text-gray-700 mb-1">Marca *</div>
-        <input
-          list="managed-device-marcas-list"
-          className="border rounded p-2 w-full"
+        <ComboInput
           value={marcaTxt}
-          onChange={(e) => onMarcaInput(e.target.value)}
+          onChange={onMarcaInput}
+          options={(tipoSel && marcasPorTipo.length ? marcasPorTipo : marcas).map((m) => m.nombre)}
           placeholder="Marca"
           disabled={cabeceraBloqueada}
+          toggleLabel="Ver las marcas"
+          emptyText="Ninguna marca coincide con lo escrito."
         />
-        <datalist id="managed-device-marcas-list">
-          {(tipoSel && marcasPorTipo.length ? marcasPorTipo : marcas).map((m) => (
-            <option key={m.id} value={m.nombre} />
-          ))}
-        </datalist>
         {marcaTxt && !marcaId && (
           <div className="text-xs text-red-600 mt-1">Elija una marca de las sugeridas.</div>
         )}

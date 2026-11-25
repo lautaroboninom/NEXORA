@@ -2,6 +2,7 @@ import Row from "../../../components/Row";
 import StatusChip from "../../../components/StatusChip";
 import DerivadoBadge from "../../../components/DerivadoBadge.jsx";
 import VarianteInput from "../../../components/VarianteInput.jsx";
+import ComboInput from "../../../components/ComboInput.jsx";
 import { useMemo, useState, useEffect, useCallback } from "react";
 import {
   formatDateOnly as formatDateOnlyHelper,
@@ -820,6 +821,10 @@ export default function PrincipalTab(props) {
         .replace(/\s+/g, " "),
     [],
   );
+  const clienteOptions = useMemo(() => [
+    ...(clientes || []).map((c) => ({ value: c.razon_social, detail: [c.alias_interno, c.cod_empresa].filter(Boolean).join(" - ") })),
+    ...(clientes || []).filter((c) => c.alias_interno).map((c) => ({ value: c.alias_interno, detail: c.razon_social })),
+  ], [clientes]);
   const rsMatch = useMemo(() => {
     if (!clienteRsInput) return null;
     const needle = normClient(clienteRsInput);
@@ -1084,13 +1089,14 @@ export default function PrincipalTab(props) {
             <Row label="Razón social">
               {editBasics ? (
                 <>
-                  <input
-                    className="border rounded p-1 w-64"
-                    list={clientesPerm ? "service_clientes_rs" : undefined}
-                    autoComplete="off"
+                  <ComboInput
+                    className="w-64 max-w-full"
+                    inputClassName="border rounded p-1"
+                    options={clientesPerm ? clienteOptions : []}
+                    toggleLabel="Ver los clientes"
+                    emptyText="Ningún cliente coincide con lo escrito."
                     value={clienteRsInput}
-                    onChange={(e) => {
-                      const v = e.target.value;
+                    onChange={(v) => {
                       const selected = (clientes || []).find((c) => normClient(c?.razon_social) === normClient(v) || normClient(c?.alias_interno) === normClient(v));
                       setClienteRsInput(v);
                       const nextCod = selected?.cod_empresa || "";
@@ -1099,16 +1105,6 @@ export default function PrincipalTab(props) {
                     }}
                     placeholder="Elija de la lista"
                   />
-                  {clientesPerm && (
-                    <datalist id="service_clientes_rs">
-                      {(clientes || []).map((c) => (
-                        <option key={`rs-${c.id}`} value={c.razon_social} label={[c.alias_interno, c.cod_empresa].filter(Boolean).join(" - ")} />
-                      ))}
-                      {(clientes || []).filter((c) => c.alias_interno).map((c) => (
-                        <option key={`alias-${c.id}`} value={c.alias_interno} label={c.razon_social} />
-                      ))}
-                    </datalist>
-                  )}
                   {clientesPerm && clienteRsInput && !rsMatch && (
                     <div className="text-xs text-amber-700 mt-1">Seleccione una razón social válida de la lista.</div>
                   )}
@@ -2053,26 +2049,19 @@ export default function PrincipalTab(props) {
         </Row>
         <Row label="¿A quién?">
           <div>
-            <input
-              className="border rounded p-1 w-80"
-              list={clientesPerm ? "alquiler_clientes_rs" : undefined}
+            <ComboInput
+              className="w-80 max-w-full"
+              inputClassName="border rounded p-1"
+              options={clientesPerm ? clienteOptions : []}
               value={alquilerAInput}
-              onChange={(e) => { if (alquilerEditable) setAlquilerAInput(e.target.value); }}
+              onChange={(value) => { if (alquilerEditable) setAlquilerAInput(value); }}
               onBlur={() => commitAlquilerText("alquiler_a", alquilerAInput)}
               onKeyDown={blurOnEnter}
               disabled={!alquilerEditable}
               placeholder="Elija de la lista"
+              toggleLabel="Ver los clientes"
+              emptyText="Ningún cliente coincide con lo escrito."
             />
-            {clientesPerm && (
-              <datalist id="alquiler_clientes_rs">
-                {(clientes || []).map((c) => (
-                  <option key={`alq-rs-${c.id}`} value={c.razon_social} label={[c.alias_interno, c.cod_empresa].filter(Boolean).join(" - ")} />
-                ))}
-                {(clientes || []).filter((c) => c.alias_interno).map((c) => (
-                  <option key={`alq-alias-${c.id}`} value={c.alias_interno} label={c.razon_social} />
-                ))}
-              </datalist>
-            )}
             {alquilerEditable && clientesPerm && (alquilerAInput || "").trim() && !alquilerMatch && (
               <div className="text-xs text-amber-700 mt-1">Seleccione un cliente válido de la lista.</div>
             )}
@@ -2199,18 +2188,15 @@ export default function PrincipalTab(props) {
             )}
             {alquilerEditable && !isEntregadoOBaja && (
               <div className="mt-2 flex flex-wrap items-end gap-2">
-                <input
-                  className="border rounded p-2 min-w-[240px]"
-                  list="accesorios_catalogo"
+                <ComboInput
+                  className="min-w-[240px]"
                   placeholder="Descripción (elija de la lista)"
                   value={nuevoAccAlq.descripcion}
-                  onChange={(e) => setNuevoAccAlq((s) => ({ ...s, descripcion: e.target.value }))}
+                  options={accesCatalogo.map((a) => a.nombre)}
+                  onChange={(value) => setNuevoAccAlq((s) => ({ ...s, descripcion: value }))}
+                  toggleLabel="Ver los accesorios"
+                  emptyText="Ningún accesorio coincide con lo escrito."
                 />
-                <datalist id="accesorios_catalogo">
-                  {accesCatalogo.map((a) => (
-                    <option key={a.id} value={a.nombre} />
-                  ))}
-                </datalist>
                 <input
                   className="border rounded p-2 w-40"
                   placeholder="Nro de referencia (opcional)"

@@ -11,7 +11,7 @@ import { MobileSortControl, SortableTh } from "./TableSortControls.jsx";
 const COMPANIES = [{ value: "SEPID", label: "SEPID SA" }, { value: "MGBIO", label: "MG BIO" }, { value: "TEST", label: "Empresa de prueba" }];
 const TYPES = [
   ["RT", "Venta"], ["RTA", "Alquiler"], ["RTN", "Demo"], ["RSS", "Servicio técnico"],
-  ["RIS", "Ingreso servicio"], ["RDA", "Retorno alquiler"], ["RDN", "Retorno demo"],
+  ["RIS", "Ingreso servicio"], ["RDA", "Retorno alquiler"], ["RDN", "Retorno demo o equipo propio"],
 ];
 const OPERATIONS = [["MC", "Mercadería"], ["REP", "Reparación"], ["ALQ", "Alquiler"], ["DEMO", "Demostración"], ["BUSO", "Venta bien de uso"], ["FAB", "Fabricación"]];
 const PERIODS = [["30", "Últimos 30 días"], ["90", "Últimos 90 días"], ["year", "Este año"], ["all", "Todo el historial"], ["custom", "Elegir fechas"]];
