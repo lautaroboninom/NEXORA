@@ -1289,6 +1289,7 @@ class QuoteItemDetailView(APIView):
         )
         if not current_item:
             raise ValidationError("\u00cdtem no encontrado")
+        repair_bonus = bool(structured and technical.repair_bonification_active(current_quote_id))
         if "stock_deposito" in d or "stock_partida" in d:
             stock_deposito, stock_partida = parse_stock_assignment(d, current=current_item)
             sets.extend(["stock_deposito=%s", "stock_partida=%s"])
@@ -1383,8 +1384,14 @@ class QuoteItemDetailView(APIView):
                 raise ValidationError("precio_u debe ser numérico")
             if pv < 0:
                 raise ValidationError("precio_u no puede ser negativo")
+            if repair_bonus:
+                technical.update_repair_bonification_base_price(current_quote_id, item_id, pv)
+                pv = 0
             sets.append("precio_u=%s"); params.append(pv)
         elif auto_precio is not _QUOTE_COST_MISSING and auto_precio is not None:
+            if repair_bonus:
+                technical.update_repair_bonification_base_price(current_quote_id, item_id, auto_precio)
+                auto_precio = 0
             sets.append("precio_u=%s"); params.append(auto_precio)
 
         if sets:

@@ -221,7 +221,7 @@ class TechnicalInterventionAPITests(TestCase):
         exec_void('UPDATE technical_work_catalog SET precio=NULL WHERE id=%s',[self.work])
         self.save();self.send()
         quote=self.charge(modo_cobro='trabajos')
-        self.assertEqual(quote['technical']['motivo_bloqueo'],'Falta el precio de 1 trabajo. Completalo o cobrá por horas.')
+        self.assertEqual(quote['technical']['motivo_bloqueo'],'Falta el precio de 1 trabajo. Completalo, destildalo si no se cobra o cobrá por horas.')
         response=self.client.post(self.quote_base+'emitir/',{'technical_revision':quote['technical']['technical_revision']},format='json')
         self.assertEqual(response.status_code,400,response.content)
         quote=self.charge(precios_trabajos={str(self.work_line(quote)):'500'})
@@ -544,10 +544,65 @@ class TechnicalInterventionAPITests(TestCase):
     def test_no_fault_global_fee_and_bonus(self):
         self.save(sin_falla=True,minutos_estimados=0);self.send()
         quote=self.quote();self.assertEqual(Decimal(quote['mano_obra']),35)
+        # «bonificado» es el campo de las pantallas anteriores: deja el diagnóstico sin cobrar.
         response=self.client.patch(self.quote_base+'mano-obra-tecnica/',{'bonificado':True},format='json')
         self.assertEqual(response.status_code,200,response.content)
         self.assertEqual(Decimal(response.json()['mano_obra']),0)
+        self.assertFalse(response.json()['technical']['labor_snapshot']['diagnostico']['cobrar'])
         self.issue()
+
+    def test_no_fault_charges_by_work_starting_with_the_diagnostic_fee(self):
+        self.configure_work_price('500.00');self.save(sin_falla=True,minutos_estimados=0);self.send()
+        quote=self.quote();labor=quote['technical']['labor_snapshot']
+        part=next(row for row in quote['items'] if row['tipo']=='repuesto')
+        self.assertEqual(labor['modo_cobro'],'trabajos')
+        self.assertEqual(labor['diagnostico'],dict(cobrar=True,precio_catalogo='35.00',precio_revisado=None,precio='35.00'))
+        # El trabajo cargado queda sin cobrar hasta que el jefe lo tilda.
+        self.assertFalse(labor['trabajos'][0]['cobrar'])
+        self.assertEqual((Decimal(quote['mano_obra']),Decimal(quote['tot_trabajos'])),(Decimal(35),Decimal(0)))
+        self.assertIsNone(quote['technical']['motivo_bloqueo'])
+        line=str(self.work_line(quote))
+        quote=self.charge(cobrar_trabajos={line:True},precio_diagnostico='20')
+        self.assertEqual((Decimal(quote['mano_obra']),Decimal(quote['tot_trabajos'])),(Decimal(20),Decimal(500)))
+        self.assertEqual(next(row['descripcion'] for row in quote['items'] if row['tipo']=='mano_obra'),'Diagnóstico y limpieza')
+        # Sin nada tildado se cobran solo los repuestos, y el diagnóstico figura bonificado.
+        quote=self.charge(cobrar_trabajos={line:False},cobrar_diagnostico=False)
+        self.assertEqual(Decimal(quote['subtotal']),Decimal(part['subtotal']))
+        self.assertEqual(next(row['descripcion'] for row in quote['items'] if row['tipo']=='mano_obra'),'Diagnóstico y limpieza (bonificado)')
+        self.assertIsNone(quote['technical']['motivo_bloqueo'])
+        # El importe corregido se conserva hasta borrarlo, que vuelve a la tarifa general.
+        quote=self.charge(cobrar_diagnostico=True)
+        self.assertEqual(Decimal(quote['mano_obra']),20)
+        quote=self.charge(precio_diagnostico=None)
+        self.assertEqual(Decimal(quote['mano_obra']),35)
+        self.issue()
+
+    def test_unchecked_work_is_not_charged_and_needs_no_price(self):
+        exec_void('UPDATE technical_work_catalog SET precio=NULL WHERE id=%s',[self.work])
+        self.save();self.send();quote=self.charge(modo_cobro='trabajos')
+        self.assertTrue(quote['technical']['labor_snapshot']['trabajos'][0]['cobrar'])
+        self.assertIn('Falta el precio de 1 trabajo',quote['technical']['motivo_bloqueo'])
+        quote=self.charge(cobrar_trabajos={str(self.work_line(quote)):False})
+        self.assertIsNone(quote['technical']['motivo_bloqueo'])
+        self.assertEqual(Decimal(quote['tot_trabajos']),0)
+        self.assertEqual(Decimal(quote['subtotal']),Decimal(quote['tot_repuestos']))
+        response=self.client.patch(self.quote_base+'mano-obra-tecnica/',{'cobrar_trabajos':{'999999':True}},format='json')
+        self.assertEqual(response.status_code,400,response.content)
+        response=self.client.patch(self.quote_base+'mano-obra-tecnica/',{'cobrar_trabajos':{str(self.work_line(quote)):'si'}},format='json')
+        self.assertEqual(response.status_code,400,response.content)
+        self.issue()
+
+    def test_previous_no_fault_calculation_moves_to_work_charging(self):
+        self.configure_work_price('500.00');self.save(sin_falla=True,minutos_estimados=0);self.send();quote=self.quote()
+        # Así quedaba guardado antes: fijo por horas con la tarifa general bonificada y sin «diagnostico».
+        exec_void("""UPDATE quotes SET labor_snapshot=(labor_snapshot-'diagnostico')
+                     ||'{"modo_cobro":"horas","bonificado":true,"importe":"0.00"}'::jsonb WHERE id=%s""",[quote['quote_id']])
+        quote=self.charge()
+        labor=quote['technical']['labor_snapshot']
+        self.assertEqual(labor['modo_cobro'],'trabajos')
+        self.assertFalse(labor['diagnostico']['cobrar'])
+        self.assertFalse(labor['trabajos'][0]['cobrar'])
+        self.assertEqual((Decimal(quote['mano_obra']),Decimal(quote['tot_trabajos'])),(Decimal(0),Decimal(0)))
 
     def test_pending_request_requires_resolution(self):
         self.save()

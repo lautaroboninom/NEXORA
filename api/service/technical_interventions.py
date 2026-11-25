@@ -107,6 +107,8 @@ def can_edit(user, ingreso):
 def ingreso_data(ingreso_id, user=None, *, write=False, lock=False):
     row = q("""SELECT i.id, i.asignado_a, i.estado::text, i.resolucion, i.descripcion_problema,
                COALESCE(i.trabajos_realizados,'') AS trabajos_historicos,
+               COALESCE(i.garantia_fabrica,FALSE) AS garantia_fabrica,
+               COALESCE(i.garantia_reparacion,FALSE) AS garantia_reparacion,
                COALESCE(NULLIF(d.tipo_equipo,''), m.tipo_equipo,'') AS tipo_equipo, COALESCE(b.nombre,'') AS marca,
                COALESCE(m.nombre,'') AS modelo, m.id AS modelo_id,
                COALESCE(NULLIF(i.equipo_variante,''), NULLIF(d.variante,''), m.variante,'') AS variante
@@ -465,16 +467,26 @@ def save_rate(scope, first, following, third, rate_id=None, *, keep_third=False)
 
 
 LABOR_MODES = ('horas','trabajos')
-LABOR_FIELDS = {'minutos_presupuestados','bonificado','modo_cobro','precios_trabajos'}
+# «bonificado» es el campo de las pantallas anteriores: equivale a no cobrar el diagnóstico y limpieza.
+LABOR_FIELDS = {'minutos_presupuestados','bonificado','bonificar_reparacion','modo_cobro','precios_trabajos',
+                'cobrar_trabajos','cobrar_diagnostico','precio_diagnostico'}
+NO_FAULT_LABEL = 'Diagnóstico y limpieza'
 
 
-def _work_prices(quote_id, previous, changes):
-    """Trabajos de la versión con su precio: el que el jefe corrigió en este presupuesto o,
-    si no lo corrigió, el del catálogo. Un precio corregido se conserva aunque se cobre por horas."""
+def _work_prices(quote_id, previous, changes, charges=None, *, default_charge=True, reset_charges=False):
+    """Trabajos de la versión con su precio y si se cobran. El precio es el que el jefe corrigió en
+    este presupuesto o, si no lo corrigió, el del catálogo, y se conserva aunque se cobre por horas o
+    el trabajo quede sin cargo. Qué se cobra lo elige el jefe: de entrada, todos los trabajos de una
+    reparación y ninguno de una orden sin falla, que empieza cobrando el diagnóstico y limpieza."""
+    charges = {} if charges is None else charges
     if not isinstance(changes,dict):
         raise ValidationError("Indicá los precios de los trabajos por renglón.")
+    if not isinstance(charges,dict):
+        raise ValidationError("Indicá por renglón qué trabajos se cobran.")
     reviewed = {int(row['technical_item_id']):Decimal(str(row['precio_revisado']))
                 for row in previous.get('trabajos') or [] if row.get('precio_revisado') is not None}
+    charged = {} if reset_charges else {int(row['technical_item_id']):row['cobrar']
+                                        for row in previous.get('trabajos') or [] if isinstance(row.get('cobrar'),bool)}
     rows = q("""SELECT qi.technical_item_id,qi.descripcion,qi.qty,w.precio
                   FROM quote_items qi
                   LEFT JOIN technical_intervention_items t ON t.id=qi.technical_item_id
@@ -487,6 +499,13 @@ def _work_prices(quote_id, previous, changes):
         if item_id not in known:
             raise ValidationError("El trabajo no pertenece a este presupuesto. Recargá la página.")
         reviewed[item_id] = None if value in (None,'') else decimal_value(value,'Precio del trabajo')
+    for key,value in charges.items():
+        item_id = catalog_identifier(key)
+        if item_id not in known:
+            raise ValidationError("El trabajo no pertenece a este presupuesto. Recargá la página.")
+        if not isinstance(value,bool):
+            raise ValidationError("Indicá si cada trabajo se cobra con verdadero o falso.")
+        charged[item_id] = value
     lines = []
     for row in rows:
         catalog = row['precio']
@@ -494,6 +513,7 @@ def _work_prices(quote_id, previous, changes):
         price = own if own is not None else catalog
         quantity = Decimal(str(row['qty']))
         lines.append(dict(technical_item_id=row['technical_item_id'],descripcion=row['descripcion'],cantidad=str(quantity),
+                          cobrar=charged.get(row['technical_item_id'],default_charge),
                           precio_catalogo=None if catalog is None else str(catalog),
                           precio_revisado=None if own is None else str(own),
                           precio=None if price is None else str(price),
@@ -501,20 +521,53 @@ def _work_prices(quote_id, previous, changes):
     return lines
 
 
+def _no_fault_fee(previous, overrides):
+    """Diagnóstico y limpieza de una orden sin falla. Se cobra de entrada con la tarifa general;
+    el jefe puede corregir el importe para esta orden o no cobrarlo."""
+    before = previous.get('diagnostico') if isinstance(previous.get('diagnostico'),dict) else {}
+    catalog = q("SELECT diagnostico_limpieza FROM technical_billing_config WHERE id=1",one=True)['diagnostico_limpieza']
+    charge = before.get('cobrar')
+    if not isinstance(charge,bool):
+        # Los cálculos anteriores guardaban aparte si el diagnóstico y limpieza estaba bonificado.
+        charge = not bool(previous.get('bonificado'))
+    if 'cobrar_diagnostico' in overrides:
+        charge = overrides['cobrar_diagnostico']
+    elif 'bonificado' in overrides:
+        charge = not overrides['bonificado'] if isinstance(overrides['bonificado'],bool) else None
+    if not isinstance(charge,bool):
+        raise ValidationError("Indicá si se cobra el diagnóstico y limpieza con verdadero o falso.")
+    own = before.get('precio_revisado')
+    if 'precio_diagnostico' in overrides:
+        value = overrides['precio_diagnostico']
+        own = None if value in (None,'') else decimal_value(value,'Importe de diagnóstico y limpieza')
+    own = None if own is None else Decimal(str(own))
+    price = own if own is not None else catalog
+    return dict(cobrar=charge,precio_catalogo=None if catalog is None else str(catalog),
+                precio_revisado=None if own is None else str(own),precio=None if price is None else str(price))
+
+
 def labor_block_reason(labor):
     """Lo que falta resolver de la forma de cobro antes de emitir, o None si está completa."""
     if not labor:
         return "Falta calcular la forma de cobro. Tocá «Actualizar cálculo» antes de emitir."
+    if labor.get('bonificar_reparacion'):
+        return None
     if labor.get('modo_cobro') == 'trabajos':
-        missing = sum(1 for row in labor.get('trabajos') or [] if row.get('precio') is None)
+        fee = labor.get('diagnostico') if isinstance(labor.get('diagnostico'),dict) else {}
+        if fee.get('cobrar') and fee.get('precio') is None:
+            return ("Falta el importe de diagnóstico y limpieza. Escribilo en este presupuesto o configuralo "
+                    "en «Trabajos, tarifas y solicitudes de alta».")
+        # Los cálculos anteriores a poder elegir qué se cobra no indican «cobrar»: se cobraban todos.
+        missing = sum(1 for row in labor.get('trabajos') or [] if row.get('cobrar',True) and row.get('precio') is None)
         if missing:
             return (("Falta el precio de 1 trabajo" if missing == 1 else f"Falta el precio de {missing} trabajos")
-                    + ". Completalo o cobrá por horas.")
+                    + ". Completalo, destildalo si no se cobra o cobrá por horas.")
         return None
     if labor.get('modo_cobro','horas') != 'horas':
         return "Revisá la forma de cobro y tocá «Actualizar cálculo» antes de emitir."
     if labor.get('tarifa_pendiente'):
-        if labor.get('sin_falla'):
+        # Un cálculo anterior de una orden sin falla cobraba por horas la tarifa general.
+        if labor.get('sin_falla') and 'diagnostico' not in labor:
             return "Falta configurar el importe de diagnóstico y limpieza en «Trabajos, tarifas y solicitudes de alta»."
         return "Falta configurar la tarifa de mano de obra en «Trabajos, tarifas y solicitudes de alta»."
     if labor.get('horas_pendientes'):
@@ -522,63 +575,172 @@ def labor_block_reason(labor):
     return None
 
 
+def _quote_item_price_rows(quote_id):
+    return q("""SELECT id,technical_item_id,tipo,repuesto_id,repuesto_codigo,descripcion,precio_u,costo_u_neto
+                  FROM quote_items WHERE quote_id=%s ORDER BY id""",[quote_id]) or []
+
+
+def _quote_item_price_keys(rows):
+    counts = {}
+    keys = {}
+    for row in rows:
+        row_id = str(row['id'])
+        if row.get('technical_item_id') is not None:
+            keys[row_id] = f"technical:{row['technical_item_id']}"
+            continue
+        identity = json.dumps([row.get('tipo'),row.get('repuesto_id'),row.get('repuesto_codigo'),row.get('descripcion')],
+                              ensure_ascii=False,separators=(',',':'))
+        ordinal = counts.get(identity,0)
+        counts[identity] = ordinal + 1
+        keys[row_id] = f"line:{identity}:{ordinal}"
+    return keys
+
+
+def _ensure_bonus_repuesto_cost(row, base_price):
+    if row.get('tipo') != 'repuesto' or row.get('costo_u_neto') is not None:
+        return
+    from .repuestos import get_repuestos_config
+    from .views.quotes_views import _resolve_repuesto_data
+    _rid,_code,_name,cost,_price,_multiplier = _resolve_repuesto_data(row.get('repuesto_id'),row.get('repuesto_codigo'))
+    if cost is None:
+        global_multiplier = get_repuestos_config().get('multiplicador_general')
+        try:
+            multiplier = Decimal(str(global_multiplier))
+            price = Decimal(str(base_price))
+            if multiplier > 0 and price > 0:
+                cost = (price / multiplier).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
+        except (InvalidOperation,TypeError,ValueError):
+            cost = None
+    if cost is None:
+        raise ValidationError(f"El repuesto «{row.get('descripcion') or row.get('repuesto_codigo') or 'sin código'}» no tiene costo neto. Cargalo antes de bonificar para conservar el análisis financiero.")
+    exec_void("UPDATE quote_items SET costo_u_neto=%s WHERE id=%s",[cost,row['id']])
+
+
+def _sync_repair_bonus_prices(quote_id, previous_prices, enabled):
+    saved = dict(previous_prices) if isinstance(previous_prices,dict) else {}
+    rows = _quote_item_price_rows(quote_id)
+    keys = _quote_item_price_keys(rows)
+    for row in rows:
+        key = keys[str(row['id'])]
+        managed_by_labor = row.get('tipo') == 'mano_obra' or (
+            row.get('tipo') == 'servicio' and row.get('technical_item_id') is not None
+        )
+        if enabled:
+            if not managed_by_labor and key not in saved:
+                saved[key] = str(row.get('precio_u') if row.get('precio_u') is not None else 0)
+            base_price = saved.get(key, row.get('precio_u') or 0)
+            _ensure_bonus_repuesto_cost(row, base_price)
+            exec_void("UPDATE quote_items SET precio_u=0 WHERE quote_id=%s AND id=%s",[quote_id,row['id']])
+        elif not managed_by_labor and key in saved:
+            exec_void("UPDATE quote_items SET precio_u=%s WHERE quote_id=%s AND id=%s",
+                      [saved[key],quote_id,row['id']])
+    return saved if enabled else {}
+
+
+def repair_bonification_active(quote_id):
+    row = q("SELECT labor_snapshot FROM quotes WHERE id=%s",[quote_id],one=True) or {}
+    return bool(json_object(row.get('labor_snapshot')).get('bonificar_reparacion'))
+
+
+def update_repair_bonification_base_price(quote_id, item_id, price):
+    row = q("SELECT labor_snapshot FROM quotes WHERE id=%s",[quote_id],one=True) or {}
+    labor = json_object(row.get('labor_snapshot'))
+    if not labor.get('bonificar_reparacion'):
+        return False
+    rows = _quote_item_price_rows(quote_id)
+    key = _quote_item_price_keys(rows).get(str(item_id))
+    if key is None:
+        return False
+    saved = labor.get('precios_sin_bonificacion')
+    saved = dict(saved) if isinstance(saved,dict) else {}
+    saved[key] = str(price)
+    labor['precios_sin_bonificacion'] = saved
+    exec_void("UPDATE quotes SET labor_snapshot=%s::jsonb WHERE id=%s",[_json(labor),quote_id])
+    return True
+
 def _labor(ingreso_id, quote_id, overrides=None):
     """Calcula las dos formas de cobro y deja en el presupuesto la elegida: por horas (la mano
-    de obra con la tarifa del equipo) o por trabajos (el precio de cada trabajo realizado). En
-    las dos se suman los repuestos. Mientras el jefe no elija otra cosa, se cobra por horas."""
+    de obra con la tarifa del equipo) o por trabajos (el precio de cada trabajo que el jefe tilda
+    para cobrar). En las dos se suman los repuestos. Mientras el jefe no elija otra cosa, una
+    reparación se cobra por horas y una orden sin falla, por trabajos con el diagnóstico y
+    limpieza: es la misma pantalla, con ese renglón de más."""
     data = detail(ingreso_id)
     ingreso = ingreso_data(ingreso_id)
     previous = json_object(q("SELECT labor_snapshot FROM quotes WHERE id=%s",[quote_id],one=True)['labor_snapshot'])
     overrides = overrides or {}
     if set(overrides) - LABOR_FIELDS:
         raise ValidationError("Cambió la forma de cobro del presupuesto. Recargá la página y volvé a revisarla.")
+    no_fault = bool(data['sin_falla'])
+    # Antes, una orden sin falla quedaba fija por horas con la tarifa general. Ese cálculo, y el de
+    # una orden que pasó a ser sin falla o dejó de serlo, vuelven a la forma de cobro de su tipo.
+    legacy_no_fault = bool(previous.get('sin_falla')) and 'diagnostico' not in previous
+    kind_changed = 'sin_falla' in previous and bool(previous['sin_falla']) != no_fault
     minutes = minutes_value(overrides.get('minutos_presupuestados',previous.get('minutos_presupuestados',data['minutos_estimados'])))
-    bonified = overrides.get('bonificado',previous.get('bonificado',False) if data['sin_falla'] else False)
-    if not isinstance(bonified,bool):
-        raise ValidationError("Bonificado debe ser verdadero o falso.")
-    if bonified and not data['sin_falla']:
-        raise ValidationError("La bonificación prevista corresponde al diagnóstico y limpieza sin falla.")
-    mode = overrides.get('modo_cobro',previous.get('modo_cobro'))
+    repair_bonus = overrides.get('bonificar_reparacion',previous.get('bonificar_reparacion',False))
+    if not isinstance(repair_bonus,bool):
+        raise ValidationError("La bonificación de la reparación debe ser verdadera o falsa.")
+
+    mode = overrides.get('modo_cobro',None if legacy_no_fault or kind_changed else previous.get('modo_cobro'))
     if mode not in LABOR_MODES:
         if 'modo_cobro' in overrides:
             raise ValidationError("Elegí cobrar por horas o por trabajos.")
-        mode = 'horas'
-    if data['sin_falla']:
-        mode = 'horas'
-    works = _work_prices(quote_id,previous,overrides.get('precios_trabajos') or {})
-    result = dict(modo_cobro=mode,minutos_presupuestados=minutes,bonificado=bonified,sin_falla=data['sin_falla'],
-                  tipo_equipo=ingreso['tipo_equipo'],trabajos=works,horas_pendientes=False)
-    if data['sin_falla']:
-        value = q("SELECT diagnostico_limpieza FROM technical_billing_config WHERE id=1",one=True)['diagnostico_limpieza']
-        if value is None:
-            result.update(tarifa_pendiente=True,importe_horas=None)
-        else:
-            result.update(tarifa_pendiente=False,tarifa_diagnostico=str(value),importe_horas=str(Decimal('0.00') if bonified else value))
+        mode = 'trabajos' if no_fault else 'horas'
+    works = _work_prices(quote_id,previous,overrides.get('precios_trabajos') or {},overrides.get('cobrar_trabajos'),
+                         default_charge=not no_fault,reset_charges=kind_changed)
+    fee = _no_fault_fee(previous,overrides) if no_fault else None
+    bonus_reasons = []
+    if ingreso.get('garantia_fabrica'):
+        bonus_reasons.append('garantía de fábrica')
+    if ingreso.get('garantia_reparacion'):
+        bonus_reasons.append('garantía de reparación')
+    result = dict(modo_cobro=mode,minutos_presupuestados=minutes,bonificado=bool(fee) and not fee['cobrar'],
+                  bonificar_reparacion=repair_bonus,garantia=' y '.join(bonus_reasons) or None,
+                  motivo_bonificacion=(' y '.join(bonus_reasons) if bonus_reasons else 'Bonificación manual') if repair_bonus else None,
+                  sin_falla=no_fault,tipo_equipo=ingreso['tipo_equipo'],trabajos=works,diagnostico=fee)
+    if fee:
+        result['tarifa_diagnostico'] = fee['precio_catalogo']
+    rate = matching_rate(ingreso)
+    if rate is None:
+        result.update(tarifa_pendiente=True,importe_horas=None)
     else:
-        rate = matching_rate(ingreso)
-        if rate is None:
-            result.update(tarifa_pendiente=True,importe_horas=None)
-        else:
-            result.update(tarifa_pendiente=False,primera_hora=str(rate['primera_hora']),hora_adicional=str(rate['hora_adicional']),
-                          hora_desde_septima=str(rate['hora_desde_septima'] if rate['hora_desde_septima'] is not None else rate['hora_adicional']),
-                          tarifa_tipo_equipo=rate['tipo_equipo'],marca_tarifa=rate['marca'],alcance_tarifa=rate_scope_label(rate),
-                          importe_horas=None if minutes == 0 else
-                              str(calculate_labor(minutes,rate['primera_hora'],rate['hora_adicional'],rate['hora_desde_septima'])))
-        result['horas_pendientes'] = minutes == 0
-    subtotals = [Decimal(row['subtotal']) for row in works if row['subtotal'] is not None]
-    result['importe_trabajos'] = str(sum(subtotals,Decimal('0.00'))) if len(subtotals) == len(works) else None
+        result.update(tarifa_pendiente=False,primera_hora=str(rate['primera_hora']),hora_adicional=str(rate['hora_adicional']),
+                      hora_desde_septima=str(rate['hora_desde_septima'] if rate['hora_desde_septima'] is not None else rate['hora_adicional']),
+                      tarifa_tipo_equipo=rate['tipo_equipo'],marca_tarifa=rate['marca'],alcance_tarifa=rate_scope_label(rate),
+                      importe_horas=None if minutes == 0 else
+                          str(calculate_labor(minutes,rate['primera_hora'],rate['hora_adicional'],rate['hora_desde_septima'])))
+    result['horas_pendientes'] = minutes == 0
+    # Por trabajos se suma solo lo tildado; sin nada tildado se cobran únicamente los repuestos.
+    charged = [row['subtotal'] for row in works if row['cobrar']] + ([fee['precio']] if fee and fee['cobrar'] else [])
+    result['importe_trabajos'] = (None if any(value is None for value in charged)
+                                  else str(sum((Decimal(value) for value in charged),Decimal('0.00'))))
     result['importe'] = result['importe_horas'] if mode == 'horas' else result['importe_trabajos']
-    exec_void("UPDATE quotes SET labor_snapshot=%s::jsonb WHERE id=%s",[_json(result),quote_id])
+    if repair_bonus:
+        result['importe_sin_bonificacion'] = result['importe']
+        result['importe'] = '0.00'
     exec_void("DELETE FROM quote_items WHERE quote_id=%s AND tipo='mano_obra'",[quote_id])
-    # Por horas, los trabajos quedan como detalle sin cargo; por trabajos, cada uno lleva su precio.
+    # Por horas, los trabajos quedan como detalle sin cargo; por trabajos, cada trabajo que se cobra lleva su precio.
     for row in works:
-        price = row['precio'] if mode == 'trabajos' and row['precio'] is not None else 0
+        price = row['precio'] if mode == 'trabajos' and row['cobrar'] and row['precio'] is not None else 0
+        if repair_bonus:
+            price = 0
         exec_void("UPDATE quote_items SET precio_u=%s WHERE quote_id=%s AND technical_item_id=%s",[price,quote_id,row['technical_item_id']])
-    if mode == 'horas':
+    if repair_bonus:
+        label, price = 'Reparación bonificada', 0
+    elif mode == 'horas':
         hours = format(Decimal(minutes)/60, '.2f').rstrip('0').rstrip('.').replace('.',',')
-        label = 'Diagnóstico y limpieza' + (' (bonificado)' if bonified else '') if data['sin_falla'] else f"Mano de obra ({hours} h)"
+        label, price = f"Mano de obra ({hours} h)", result['importe'] or 0
+    elif fee:
+        # Sin cobrarlo, el diagnóstico y limpieza sigue figurando como bonificado.
+        label, price = (NO_FAULT_LABEL, fee['precio'] or 0) if fee['cobrar'] else (f"{NO_FAULT_LABEL} (bonificado)", 0)
+    else:
+        label = None
+    if label:
         exec_void("INSERT INTO quote_items(quote_id,tipo,descripcion,qty,precio_u) VALUES (%s,'mano_obra',%s,1,%s)",
-                  [quote_id,label,result['importe_horas'] or 0])
+                  [quote_id,label,price])
+    result['precios_sin_bonificacion'] = _sync_repair_bonus_prices(
+        quote_id, previous.get('precios_sin_bonificacion'), repair_bonus
+    )
+    exec_void("UPDATE quotes SET labor_snapshot=%s::jsonb WHERE id=%s",[_json(result),quote_id])
     return result
 
 
@@ -606,7 +768,7 @@ def sync_draft(ingreso_id, quote_id):
             exec_void("""INSERT INTO quote_items(quote_id,tipo,descripcion,qty,precio_u,technical_item_id)
                          VALUES (%s,'servicio',%s,%s,0,%s)""",[quote_id,item['descripcion'],quantity,item['id']])
     # Una nueva estimación técnica reemplaza el tiempo sugerido, que el jefe vuelve a revisar.
-    # La forma de cobro y los precios que el jefe corrigió en los trabajos se conservan.
+    # La forma de cobro, qué trabajos se cobran y los precios que el jefe corrigió se conservan.
     _labor(ingreso_id,quote_id,{'minutos_presupuestados':snapshot['minutos_estimados']})
     exec_void("UPDATE quotes SET technical_revision=%s,technical_snapshot=%s::jsonb WHERE id=%s",[snapshot['scope_revision'],_json(snapshot),quote_id])
     _refresh_quote_totals(quote_id)

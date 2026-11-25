@@ -2,6 +2,51 @@
 // El mensaje viaja con la versión instalada y se muestra después de iniciar sesión.
 export const RELEASE_NOTES = [
   {
+    id: "2026.11.25.6",
+    date: "2026-11-25",
+    title: "Elegí qué trabajos se cobran en el presupuesto",
+    intro: "En el cobro por trabajos ahora tildás qué se cobra y le ponés el precio a cada trabajo. Las órdenes sin falla se presupuestan en la misma pantalla que una reparación.",
+    sections: [
+      {
+        title: "Cobro por trabajos",
+        items: [
+          "Cada trabajo realizado tiene una casilla: si la tildás, se cobra con el precio que escribas; si no, figura sin cargo.",
+          "Si no tildás ningún trabajo, el presupuesto cobra solo los repuestos.",
+          "En una reparación, de entrada se cobran todos los trabajos, como hasta ahora.",
+        ],
+      },
+      {
+        title: "Órdenes sin falla (controlado sin defecto)",
+        items: [
+          "La pestaña Presupuesto ya no cambia: se ven las dos formas de cobro, por horas y por trabajos, como en cualquier reparación.",
+          "El cobro por trabajos suma el renglón «Diagnóstico y limpieza» con la tarifa general, tildado de entrada. Podés cambiarle el importe para esa orden o destildarlo para no cobrarlo.",
+          "Si además se hizo una calibración, un mantenimiento preventivo u otro trabajo, tildalo y ponele el precio.",
+        ],
+      },
+      {
+        title: "Bonificar reparación",
+        items: [
+          "La opción está en la sección Mano de obra, arriba de las formas de cobro. Si el equipo tiene garantía de fábrica o de reparación, lo indica ahí mismo.",
+        ],
+      },
+    ],
+  },
+  {
+    id: "2026.11.19.4",
+    date: "2026-11-19",
+    title: "Bonificar reparaciones",
+    intro: "Se puede dejar en $0 cualquier presupuesto de reparación y conservar los costos de los repuestos para el análisis financiero.",
+    sections: [
+      {
+        title: "Una bonificación para cualquier caso",
+        items: [
+          "La opción está disponible aunque el equipo esté fuera de garantía.",
+          "Al activarla, el presupuesto y su PDF quedan en $0; el costo neto de los repuestos sigue registrado.",
+        ],
+      },
+    ],
+  },
+  {
     id: "2026.11.16.1",
     date: "2026-11-16",
     title: "Órdenes de producción MoviVac",
