@@ -16,7 +16,7 @@ from rest_framework.test import APIClient
 
 from service.auth import issue_token
 from service.models import User
-from service.views.colas_views import _ids, _sql_pendientes_presupuesto
+from service.views.colas_views import _ids, _sql_listos_para_liberar, _sql_pendientes_presupuesto
 
 
 @skipUnless(connection.vendor == "postgresql", "Requiere PostgreSQL")
@@ -133,6 +133,64 @@ class PendientesPresupuestoTests(TestCase):
         colas_resp = self.client.get("/api/colas/novedades/", HTTP_HOST="localhost")
         self.assertEqual(colas_resp.status_code, 200)
         self.assertIn(ingreso_id, colas_resp.data.get("colas", {}).get("pendientes_presupuesto", []))
+
+    def test_demo_controlada_sin_defecto_no_aparece_en_pendientes_aunque_haya_presupuesto_heredado(self):
+        for motivo, remito in (("devolución demo", None), ("reparación", "RDN R 00004-00005400")):
+            with self.subTest(motivo=motivo):
+                ingreso_id = self._crear_equipo_e_ingreso(
+                    numero_interno="", motivo=motivo, estado="controlado_sin_defecto",
+                    presupuesto_estado="pendiente", ubicacion_nombre="Taller",
+                )
+                if remito:
+                    with connection.cursor() as cur:
+                        cur.execute("UPDATE ingresos SET remito_ingreso=%s WHERE id=%s", [remito, ingreso_id])
+                response = self.client.get("/api/presupuestos/pendientes/", HTTP_HOST="localhost")
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn(ingreso_id, [row["id"] for row in response.data])
+                with connection.cursor() as cur:
+                    self.assertNotIn(ingreso_id, _ids(cur, _sql_pendientes_presupuesto(), []))
+
+    def test_demo_reparada_sigue_en_pendientes_de_presupuesto(self):
+        ingreso_id = self._crear_equipo_e_ingreso(
+            numero_interno="", motivo="devolución demo", estado="reparado",
+            presupuesto_estado="pendiente", ubicacion_nombre="Taller",
+        )
+        response = self.client.get("/api/presupuestos/pendientes/", HTTP_HOST="localhost")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(ingreso_id, [row["id"] for row in response.data])
+        with connection.cursor() as cur:
+            self.assertIn(ingreso_id, _ids(cur, _sql_pendientes_presupuesto(), []))
+
+    def test_demo_y_rdn_no_aparecen_listos_para_liberar_con_presupuesto_cerrado(self):
+        for motivo, remito in (("devolución demo", None), ("reparación", "RDN R 00004-00005400")):
+            for estado in ("reparado", "controlado_sin_defecto", "no_se_repara"):
+                with self.subTest(motivo=motivo, estado=estado):
+                    ingreso_id = self._crear_equipo_e_ingreso(
+                        numero_interno="", motivo=motivo, estado=estado,
+                        presupuesto_estado="no_aplica", ubicacion_nombre="Taller",
+                    )
+                    if remito:
+                        with connection.cursor() as cur:
+                            cur.execute("UPDATE ingresos SET remito_ingreso=%s WHERE id=%s", [remito, ingreso_id])
+                    response = self.client.get("/api/ingresos/aprobados-reparados/", HTTP_HOST="localhost")
+                    self.assertEqual(response.status_code, 200)
+                    self.assertNotIn(ingreso_id, [row["id"] for row in response.data])
+                    with connection.cursor() as cur:
+                        self.assertNotIn(ingreso_id, _ids(cur, _sql_listos_para_liberar(), ["Taller"]))
+
+    def test_retiro_excluye_la_demo_propia_y_conserva_la_venta_al_comprador(self):
+        demo_id = self._crear_equipo_e_ingreso(
+            numero_interno="", motivo="devolución demo", estado="liberado",
+            presupuesto_estado="no_aplica", ubicacion_nombre="Taller",
+        )
+        venta_id = self._crear_equipo_e_ingreso(
+            numero_interno="", motivo="devolución demo", estado="vendido_pendiente_entrega",
+            presupuesto_estado="no_aplica", ubicacion_nombre="Taller",
+        )
+        response = self.client.get("/api/listos-para-retiro/", HTTP_HOST="localhost")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(demo_id, [row["id"] for row in response.data])
+        self.assertIn(venta_id, [row["id"] for row in response.data])
 
     def test_equipo_propio_reparado_y_alquilado_sigue_pendiente_de_presupuesto(self):
         """El alquiler nuevo no salda el presupuesto por la reparación anterior."""

@@ -6,6 +6,7 @@ import {
   getReleaseFlow,
   isCompanyOwnedEquipment,
   isUnsoldDemoReturn,
+  isUnsoldOwnReturn,
   offersReleaseOrderOnApproval,
 } from "./release-flow.js";
 import { classifyReleaseSelection } from "./release-bulk.js";
@@ -278,11 +279,25 @@ test("el lote deja afuera la devolución de demo", () => {
   assert.match(blocked[0].reason, /no se libera/);
 });
 
-test("isCompanyOwnedEquipment coincide con la etiqueta «Propiedad» de la hoja de servicio", () => {
+test("isCompanyOwnedEquipment reconoce demos, equipos MG y devoluciones RDN", () => {
   assert.equal(isCompanyOwnedEquipment({ motivo: "devolución demo" }), true);
   assert.equal(isCompanyOwnedEquipment({ numero_interno: "MG 1234" }), true);
   assert.equal(isCompanyOwnedEquipment({ motivo: "reparación" }), false);
   assert.equal(isCompanyOwnedEquipment({}), false);
+  assert.equal(isCompanyOwnedEquipment({ remito_ingreso: "RDN R 00004-00005400" }), true);
+});
+
+test("el RDN es propio aunque el motivo no diga demo y no se libera individualmente ni por lote", () => {
+  const rdn = { id: 29917, estado: "reparado", motivo: "reparación", presupuesto_estado: "aprobado", remito_ingreso: " rdn R 00004-00005400 " };
+  assert.equal(isUnsoldOwnReturn(rdn), true);
+  assert.equal(getReleaseFlow(rdn).canSubmit, false);
+  assert.match(getReleaseFlow(rdn).blockedReason, /RDN/);
+  assert.equal(offersReleaseOrderOnApproval(rdn), false);
+  assert.equal(classifyReleaseSelection([rdn]).ready.length, 0);
+  assert.equal(isUnsoldOwnReturn({ ...rdn, estado: "vendido_pendiente_entrega" }), false);
+  assert.equal(getReleaseFlow({ ...rdn, estado: "vendido_pendiente_entrega" }).canSubmit, true);
+  assert.equal(isUnsoldOwnReturn({ ...rdn, remito_ingreso: "RIS R 00004-00005400" }), false);
+  assert.equal(isUnsoldOwnReturn({ ...rdn, remito_ingreso: "RDNX" }), false);
 });
 
 test("confirmApprovalPrintMessage adapta el texto a reparados, controlados sin defecto y lotes mixtos", () => {

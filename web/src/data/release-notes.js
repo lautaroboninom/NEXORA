@@ -2,6 +2,22 @@
 // El mensaje viaja con la versión instalada y se muestra después de iniciar sesión.
 export const RELEASE_NOTES = [
   {
+    id: "2026.11.26.1",
+    date: "2026-11-26",
+    title: "Devoluciones de demo: regreso a Ventas",
+    intro: "Los equipos que vuelven de una demo o ingresan con RDN son propios y ya no aparecen en «Listos para liberar» ni en «Listos para retiro».",
+    sections: [
+      {
+        title: "Al terminar la revisión técnica",
+        items: [
+          "Al marcar «Reparado» o «Controlado sin defecto», aparece un aviso para llevar el equipo al sector Ventas y dejarlo disponible para una nueva demo o para su venta.",
+          "Si el equipo fue reparado, el presupuesto pendiente sigue en «Pendientes de presupuesto». Si quedó «Controlado sin defecto», no aparece en esa cola.",
+          "Cuando se registra una venta, el equipo continúa por el circuito de entrega al comprador.",
+        ],
+      },
+    ],
+  },
+  {
     id: "2026.11.25.10",
     date: "2026-11-25",
     title: "Estado obligatorio de las fajas al ingresar un equipo",

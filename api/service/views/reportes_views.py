@@ -14,6 +14,7 @@ from ..release_gate import (
     devolucion_demo_bloquea_salida,
     motivo_del_bloqueo,
     presupuesto_bloquea_salida,
+    retorno_propio_bloquea_salida,
 )
 from ..rejected_budget import get_rejected_quote_summary, get_stored_rejected_budget_fields, has_rejected_budget_charge_schema
 from ..bejerman_sync import (
@@ -111,6 +112,7 @@ class RemitoSalidaPdfView(APIView):
                    i.estado,
                    COALESCE(i.presupuesto_estado::text, '') AS presupuesto_estado,
                    COALESCE(i.motivo::text, '') AS motivo,
+                   i.remito_ingreso,
                    LOWER(COALESCE(to_jsonb(i)->>'cambio_destino_viejo', '')) AS cambio_destino_viejo,
                    COALESCE((to_jsonb(i)->>'cambio_sin_entrega')::boolean, FALSE) AS cambio_sin_entrega,
                    (SELECT o.order_number
@@ -172,6 +174,12 @@ class RemitoSalidaPdfView(APIView):
         if devolucion_demo_bloquea_salida(estado_actual, cur_row.get("motivo")):
             return Response(
                 {"detail": MOTIVO_BLOQUEO_DEVOLUCION_DEMO, "code": "devolucion_demo"},
+                status=409,
+            )
+
+        if retorno_propio_bloquea_salida(estado_actual, cur_row.get("motivo"), cur_row.get("remito_ingreso")):
+            return Response(
+                {"detail": "El equipo ingresó con RDN y es propio. No corresponde liberarlo para retiro.", "code": "equipo_propio"},
                 status=409,
             )
 

@@ -16,7 +16,7 @@ from rest_framework.views import APIView
 
 from ..permissions import user_has_permission
 from ..mg_codes import sql_is_mg_code
-from ..release_gate import sql_presupuesto_bloquea_salida
+from ..release_gate import sql_presupuesto_bloquea_salida, sql_retorno_propio_bloquea_salida
 
 
 # Las colas viven en el taller: es el mismo recorte por ubicación que hacen las
@@ -72,6 +72,7 @@ def _sql_pendientes_presupuesto() -> str:
       FROM ingresos t
       JOIN devices d ON d.id = t.device_id{quote_join}
      WHERE (COALESCE(t.presupuesto_estado, 'pendiente') = 'pendiente' {technical_extra})
+       AND NOT (t.estado = 'controlado_sin_defecto' AND {sql_retorno_propio_bloquea_salida('t')})
        -- Es el mismo recorte que PendientesPresupuestoView: ni una nueva salida de
        -- alquiler ni la baja del equipo resuelven el presupuesto pendiente.
        AND t.estado NOT IN ('ingresado','entregado','liberado','no_se_repara',
@@ -101,6 +102,7 @@ def _sql_listos_para_liberar() -> str:
      WHERE LOWER(loc.nombre) = LOWER(%s)
        AND t.estado IN ('reparado','controlado_sin_defecto','no_se_repara')
        AND NOT {sql_presupuesto_bloquea_salida("t")}
+       AND NOT {sql_retorno_propio_bloquea_salida("t")}
 """
 
 

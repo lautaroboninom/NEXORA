@@ -6,6 +6,8 @@ se emite por $0 y se aprueba. Marcar garantía no resuelve un presupuesto pendie
 Las órdenes de salida ya emitidas conservan su reimpresión.
 """
 
+import re
+
 ESTADOS_SALIDA_YA_EMITIDA = frozenset(
     {
         "liberado",
@@ -47,6 +49,28 @@ def devolucion_demo_bloquea_salida(estado: str | None, motivo: str | None) -> bo
     if _texto(estado) in ESTADOS_VENTA:
         return False
     return _texto(motivo) in MOTIVOS_DEVOLUCION_DEMO
+
+
+def retorno_propio_bloquea_salida(estado, motivo, remito_ingreso=None) -> bool:
+    """Una devolución de demo o un RDN pertenece a la empresa hasta su venta."""
+    if _texto(estado) in ESTADOS_VENTA:
+        return False
+    return devolucion_demo_bloquea_salida(estado, motivo) or bool(
+        re.match(r"^rdn(?:\s|$)", _texto(remito_ingreso))
+    )
+
+
+def sql_retorno_propio_bloquea_salida(ingreso_alias: str = "t") -> str:
+    """Mismo recorte para las listas y sus contadores, incluso sin número MG."""
+    motivos = ", ".join(f"'{motivo}'" for motivo in sorted(MOTIVOS_DEVOLUCION_DEMO))
+    ventas = ", ".join(f"'{estado}'" for estado in sorted(ESTADOS_VENTA))
+    return f"""(
+        LOWER(BTRIM(COALESCE({ingreso_alias}.estado::text,''))) NOT IN ({ventas})
+        AND (
+            LOWER(BTRIM(COALESCE({ingreso_alias}.motivo::text,''))) IN ({motivos})
+            OR LOWER(BTRIM(COALESCE({ingreso_alias}.remito_ingreso,''))) ~ '^rdn([[:space:]]|$)'
+        )
+    )"""
 
 
 def presupuesto_bloquea_salida(

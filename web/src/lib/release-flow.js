@@ -58,7 +58,7 @@ export function normalizeReleaseValue(value) {
 // mostrando al cliente que la devolvió (OS 29918). Si ya se vendió, vuelve a ser del
 // comprador y sí se libera.
 export function isCompanyOwnedEquipment(row = {}) {
-  return propiedadEquipoLabelOf(row) === "MG BIO";
+  return propiedadEquipoLabelOf(row) === "MG BIO" || isUnsoldOwnReturn(row);
 }
 
 // Espejo de `devolucion_demo_bloquea_salida` en service/release_gate.py: la devolución de
@@ -69,6 +69,11 @@ export const DEMO_RETURN_RELEASE_BLOCK =
 
 export function isUnsoldDemoReturn(row = {}) {
   return isDemoReturn(row) && !isMgInactiveBySale(row);
+}
+
+export function isUnsoldOwnReturn(row = {}) {
+  if (isMgInactiveBySale(row)) return false;
+  return isDemoReturn(row) || /^rdn(?:\s|$)/i.test(String(row?.remito_ingreso || "").trim());
 }
 
 export function offersReleaseOrderOnApproval(row = {}) {
@@ -137,10 +142,12 @@ export function getReleaseFlow(row = {}, { canManageResolution = false } = {}) {
     blockedReason = "El equipo sigue derivado. Marcá la derivación como devuelta antes de liberarlo.";
   } else if (swap.releaseBlockedReason && !isReprint) {
     blockedReason = swap.releaseBlockedReason;
-  } else if (isUnsoldDemoReturn(row) && !isReprint) {
+  } else if (isUnsoldOwnReturn(row) && !isReprint) {
     // Antes que el presupuesto, igual que el backend: con el presupuesto pendiente el
     // mensaje de presupuesto empujaba a emitir uno para un equipo que no sale.
-    blockedReason = DEMO_RETURN_RELEASE_BLOCK;
+    blockedReason = isUnsoldDemoReturn(row)
+      ? DEMO_RETURN_RELEASE_BLOCK
+      : "El equipo ingresó con RDN y es propio. No corresponde liberarlo para retiro.";
   } else if (CLOSED_STATES.has(estado) && !isReprint) {
     blockedReason = `El equipo ya está en estado ${estadoLabel(estado)}.`;
   } else if (["presupuestado", "emitido"].includes(presupuesto) && !isReprint) {

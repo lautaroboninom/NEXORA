@@ -1,5 +1,5 @@
 import TechnicalInterventionEditor from "../../../components/TechnicalInterventionEditor";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import ComboInput from "../../../components/ComboInput.jsx";
 
 import IngresoPhotos from "../../../components/IngresoPhotos";
@@ -22,7 +22,7 @@ import {
   postQuitarReparar,
 } from "../../../lib/api";
 import { isSaleTicketState } from "../../../lib/ui-helpers";
-import { isUnsoldDemoReturn } from "../../../lib/release-flow";
+import { isUnsoldOwnReturn } from "../../../lib/release-flow";
 import { describeSwapSummary } from "../../../lib/device-swap.js";
 import GarantiaNotice from "../GarantiaNotice";
 
@@ -101,6 +101,8 @@ export default function DiagnosticoTab({
   onOpenSwapModal,
 }) {
   const [technicalDirty, setTechnicalDirty] = useState(false);
+  const [demoReadyNoticeOpen, setDemoReadyNoticeOpen] = useState(false);
+  const demoReadyDialogRef = useRef(null);
   const [addingAcc, setAddingAcc] = useState(false);
   const [deletingAccId, setDeletingAccId] = useState(null);
   const [savingAll, setSavingAll] = useState(false);
@@ -117,6 +119,14 @@ export default function DiagnosticoTab({
   const [rejectedChargeModalError, setRejectedChargeModalError] = useState("");
   const [rejectedChargeReferenceWarning, setRejectedChargeReferenceWarning] = useState("");
   const [rejectedQuoteReference, setRejectedQuoteReference] = useState(null);
+
+  useEffect(() => {
+    const dialog = demoReadyDialogRef.current;
+    if (demoReadyNoticeOpen && !dialog?.open) dialog?.showModal();
+    if (!demoReadyNoticeOpen && dialog?.open) dialog.close();
+  }, [demoReadyNoticeOpen]);
+
+  useEffect(() => setDemoReadyNoticeOpen(false), [id]);
 
   const estadoLower = (data?.estado || "").toLowerCase();
   const isEntregadoOBaja = ["entregado", "baja"].includes(estadoLower) || isSaleTicketState(estadoLower);
@@ -195,10 +205,9 @@ export default function DiagnosticoTab({
       setSavingResol(true);
       await postCerrarReparacion(id, payload);
       await refreshIngreso();
-      // La devolución de una demo es nuestra: no se libera, vuelve a VAL. Abrir el modal
-      // sólo mostraba el bloqueo.
-      if (isUnsoldDemoReturn(data)) {
-        setToastMsg?.("Resolución guardada. Devolución de demo: no se libera, vuelve al depósito VAL.");
+      // Las devoluciones de demo y los RDN son propios: no se liberan para retiro.
+      if (isUnsoldOwnReturn(data)) {
+        setToastMsg?.("Resolución guardada. El equipo es propio y no se libera para retiro.");
         setTimeout(() => setToastMsg?.(""), 3000);
         setErr("");
         return true;
@@ -287,6 +296,7 @@ export default function DiagnosticoTab({
     try {
       setSavingAll(true);
       const resp = await postMarcarControladoSinDefecto(id);
+      if (isUnsoldOwnReturn(data)) setDemoReadyNoticeOpen(true);
       await refreshIngreso();
       const movedMsg = resp && resp.auto_moved
         ? `Marcado como controlado sin defecto. Movido a ${resp.ubicacion_nombre || resp.auto_moved_to || "Estantería de Alquiler"}`
@@ -306,6 +316,7 @@ export default function DiagnosticoTab({
     try {
       setMarcandoReparado(true);
       const resp = await postMarcarReparado(id);
+      if (isUnsoldOwnReturn(data)) setDemoReadyNoticeOpen(true);
       await refreshIngreso();
       if (typeof setShowReparadoToast === "function") {
         setShowReparadoToast(true);
@@ -681,6 +692,23 @@ export default function DiagnosticoTab({
           disabled={typeof canEditDiag === "boolean" ? !canEditDiag : false}
         />
       </Row>
+
+      <dialog
+        ref={demoReadyDialogRef}
+        className="w-full max-w-lg rounded-lg p-6 shadow-xl backdrop:bg-black/60"
+        aria-labelledby="demo-ready-title"
+        aria-describedby="demo-ready-description"
+        onClose={() => setDemoReadyNoticeOpen(false)}
+      >
+        <h2 id="demo-ready-title" className="mb-3 text-xl font-semibold">Llevar el equipo a Ventas</h2>
+        <p id="demo-ready-description">
+          La revisión técnica terminó. Llevá el equipo al sector Ventas para que vuelva a estar
+          disponible para una nueva demo o para su venta.
+        </p>
+        <form method="dialog" className="mt-5 flex justify-end">
+          <button autoFocus type="submit" className="rounded bg-blue-600 px-4 py-2 text-white">Entendido</button>
+        </form>
+      </dialog>
 
       <RejectedBudgetChargeModal
         open={rejectedChargeModalOpen}

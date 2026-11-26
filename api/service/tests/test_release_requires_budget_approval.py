@@ -17,7 +17,9 @@ from service.release_gate import (
     ESTADOS_SALIDA_YA_EMITIDA,
     devolucion_demo_bloquea_salida,
     presupuesto_bloquea_salida,
+    retorno_propio_bloquea_salida,
     sql_presupuesto_bloquea_salida,
+    sql_retorno_propio_bloquea_salida,
 )
 from service.views.reportes_views import RemitoSalidaPdfView
 
@@ -86,6 +88,9 @@ class PresupuestoBloqueaSalidaTests(SimpleTestCase):
         self.assertIn(filtro, _sql_listos_para_liberar())
         self.assertNotIn("garantia", filtro)
         self.assertNotIn("numero_interno", filtro)
+        filtro_propio = "AND NOT " + sql_retorno_propio_bloquea_salida("t")
+        self.assertIn(filtro_propio, cursor.execute.call_args.args[0])
+        self.assertIn(filtro_propio, _sql_listos_para_liberar())
 
 
 class OrdenDeSalidaConPresupuestoSinAprobarTests(SimpleTestCase):
@@ -311,6 +316,62 @@ class DevolucionDemoNoSeLiberaTests(SimpleTestCase):
             with self.subTest(motivo=motivo):
                 self.assertFalse(devolucion_demo_bloquea_salida("controlado_sin_defecto", motivo))
 
+    def test_rdn_sin_motivo_demo_tambien_es_propio_hasta_la_venta(self):
+        for remito in ("RDN R 00004-00005400", " rdn 00007-747 ", "RDN"):
+            self.assertTrue(retorno_propio_bloquea_salida("reparado", "reparación", remito))
+            self.assertFalse(retorno_propio_bloquea_salida("vendido_pendiente_entrega", "reparación", remito))
+        for remito in (None, "", "RDA R 00004-00005400", "RIS R 00004-00005400", "RDNX"):
+            self.assertFalse(retorno_propio_bloquea_salida("reparado", "reparación", remito))
+
+    def test_rdn_no_se_libera_aunque_el_presupuesto_este_cerrado(self):
+        with (
+            patch("service.views.reportes_views.q", return_value={
+                "estado": "reparado", "presupuesto_estado": "aprobado",
+                "motivo": "reparación", "remito_ingreso": "RDN R 00004-00005400",
+            }),
+            patch("service.views.reportes_views._set_audit_user"),
+            patch("service.views.reportes_views.require_roles"),
+            patch("service.views.reportes_views.get_active_derivation", return_value=None),
+            patch("service.views.reportes_views.exec_void") as escritura,
+            patch("service.views.reportes_views.render_remito_salida_pdf") as pdf,
+            patch("service.views.reportes_views.ensure_service_release_order_for_ingreso") as orden,
+        ):
+            response = _without_atomic(RemitoSalidaPdfView.get)(RemitoSalidaPdfView(), _request(), 29917)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["code"], "equipo_propio")
+        escritura.assert_not_called()
+        pdf.assert_not_called()
+        orden.assert_not_called()
+
+    def test_reparado_demo_conserva_el_presupuesto_pendiente_y_encola_val(self):
+        from service.views.ingresos_views import MarcarReparadoView
+
+        def fake_q(sql, params=None, one=False):
+            if "presupuesto_estado" in sql:
+                return {"estado": "diagnosticado", "presupuesto_estado": "pendiente"}
+            return {"asignado_a": 7, "motivo": "devolución demo", "permite_reparacion": True}
+
+        with (
+            patch("service.views.ingresos_views.require_roles"),
+            patch("service.views.ingresos_views._ingresos_has_permite_reparacion_col", return_value=True),
+            patch("service.views.ingresos_views._rol", return_value="jefe"),
+            patch("service.views.ingresos_views.q", side_effect=fake_q),
+            patch("service.views.ingresos_views._set_audit_user"),
+            patch("service.views.ingresos_views.exec_void") as escritura,
+            patch("service.views.ingresos_views.registrar_ingreso_event"),
+            patch("service.views.ingresos_views.move_ingreso_to_rental_shelf", return_value={"applies": False}),
+            patch("service.views.ingresos_views.ingreso_is_demo_return", return_value=True),
+            patch("service.views.ingresos_views.enqueue_demo_ready_transfer_for_ingreso") as traslado,
+            patch("service.views.ingresos_views.marcar_quote_no_aplica") as no_aplica,
+            patch("service.views.ingresos_views.transaction.atomic"),
+            patch("service.views.ingresos_views.notify_movivac_reparado"),
+        ):
+            response = MarcarReparadoView().post(_request(), 29917)
+        self.assertEqual(response.status_code, 200)
+        traslado.assert_called_once_with(29917, actor_user_id=7)
+        no_aplica.assert_not_called()
+        self.assertFalse(any("presupuesto_estado=" in call.args[0] for call in escritura.call_args_list))
+
     def test_la_orden_de_salida_rechaza_la_demo_sin_efectos(self):
         # También con el presupuesto pendiente: el motivo es la demo, no el presupuesto.
         for estado in ("reparado", "controlado_sin_defecto", "no_se_repara"):
@@ -384,13 +445,13 @@ class DevolucionDemoNoSeLiberaTests(SimpleTestCase):
         self.assertEqual(response.status_code, 200)
         escritura.assert_not_called()
 
-    def _marcar_controlado(self, *, es_demo):
+    def _marcar_controlado(self, *, es_demo, remito_ingreso=None):
         from service.views.ingresos_views import MarcarControladoSinDefectoView
 
         def fake_q(sql, params=None, one=False):
             if "presupuesto_estado" in sql:
                 return {"estado": "diagnosticado", "presupuesto_estado": "pendiente"}
-            return {"asignado_a": 7, "motivo": "devolución demo" if es_demo else "reparación", "permite_reparacion": True}
+            return {"asignado_a": 7, "motivo": "devolución demo" if es_demo else "reparación", "permite_reparacion": True, "remito_ingreso": remito_ingreso}
 
         with (
             patch("service.views.ingresos_views.require_roles"),
@@ -425,5 +486,11 @@ class DevolucionDemoNoSeLiberaTests(SimpleTestCase):
         self.assertEqual(resp.status_code, 200)
         no_aplica.assert_not_called()
         self.assertFalse(any("presupuesto_estado" in sql for sql in updates), updates)
+
+    def test_controlado_rdn_sin_numero_mg_tampoco_necesita_presupuesto(self):
+        resp, no_aplica, updates = self._marcar_controlado(es_demo=False, remito_ingreso="RDN R 00004-00005400")
+        self.assertEqual(resp.status_code, 200)
+        no_aplica.assert_called_once_with(29918)
+        self.assertTrue(any("presupuesto_estado='no_aplica'" in sql for sql in updates))
 
 

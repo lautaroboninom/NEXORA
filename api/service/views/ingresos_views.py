@@ -60,7 +60,11 @@ from ..device_identity import (
     ingreso_identity_lock_keys,
     resolve_ingreso_device,
 )
-from ..release_gate import sql_presupuesto_bloquea_salida
+from ..release_gate import (
+    retorno_propio_bloquea_salida,
+    sql_presupuesto_bloquea_salida,
+    sql_retorno_propio_bloquea_salida,
+)
 from ..entrega_rss_gate import verificar_rss_de_entrega
 from ..rejected_budget import (
     ensure_rejected_budget_charge_schema,
@@ -1897,6 +1901,7 @@ class PendientesPresupuestoView(APIView):
                 )
                 LEFT JOIN locations loc ON loc.id = t.ubicacion_id
                 WHERE (COALESCE(t.presupuesto_estado, 'pendiente') = 'pendiente' {technical_extra})
+                  AND NOT (t.estado = 'controlado_sin_defecto' AND {sql_retorno_propio_bloquea_salida('t')})
                   -- Al volver a alquilar un equipo propio, la OS que documenta la
                   -- reparación puede pasar a estado "alquilado". Eso no resuelve el
                   -- presupuesto por los daños del alquiler anterior: debe seguir en
@@ -4336,6 +4341,7 @@ class ListosParaRetiroView(APIView):
                 ) ev ON ev.ingreso_id = t.id
                 WHERE LOWER(loc.nombre) = LOWER(%s)
                   AND t.estado IN ('liberado','vendido_pendiente_entrega')
+                  AND NOT {sql_retorno_propio_bloquea_salida('t')}
                 ORDER BY
                   LOWER(COALESCE(c.razon_social, '')) ASC,
                   t.id DESC
@@ -4683,6 +4689,7 @@ class AprobadosYReparadosView(APIView):
                 -- El presupuesto debe estar cerrado, también en garantía o sin cargo:
                 -- aprobado, rechazado o marcado explícitamente como no_aplica.
                 AND NOT {gate_presupuesto_sql}
+                AND NOT {sql_retorno_propio_bloquea_salida('t')}
               ORDER BY (ev.fecha_reparado IS NULL) ASC, ev.fecha_reparado ASC, t.fecha_ingreso ASC;
             """,
                 ["taller"],
@@ -9281,7 +9288,7 @@ class MarcarControladoSinDefectoView(APIView):
             if _rol(request) in ("tecnico", "jefe_veedor"):
                 row = q(
                     f"""
-                    SELECT asignado_a, motivo, {permite_reparacion_sql}
+                    SELECT asignado_a, motivo, remito_ingreso, {permite_reparacion_sql}
                       FROM ingresos
                      WHERE id=%s
                     """,
@@ -9303,7 +9310,7 @@ class MarcarControladoSinDefectoView(APIView):
         if _rol(request) not in ("tecnico", "jefe_veedor"):
             row = q(
                 f"""
-                SELECT motivo, {permite_reparacion_sql}
+                SELECT motivo, remito_ingreso, {permite_reparacion_sql}
                   FROM ingresos
                  WHERE id=%s
                 """,
@@ -9338,7 +9345,9 @@ class MarcarControladoSinDefectoView(APIView):
         # nombre del cliente que la devolvió. Sin esta segunda condición la OS 29918 quedó
         # con el presupuesto 'pendiente', a la vista en la cola de presupuestos (13/11/2026).
         mg_ctx = _fetch_ingreso_device_mg_context(ingreso_id)
-        es_propio_mg = bool(mg_ctx and mg_ctx.get("es_propietario_mg"))
+        es_propio_mg = bool(mg_ctx and mg_ctx.get("es_propietario_mg")) or retorno_propio_bloquea_salida(
+            _prev_estado, row.get("motivo"), row.get("remito_ingreso")
+        )
         if not es_propio_mg:
             try:
                 es_propio_mg = ingreso_is_demo_return(ingreso_id)
