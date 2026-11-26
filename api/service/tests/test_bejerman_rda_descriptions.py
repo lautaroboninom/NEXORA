@@ -6,9 +6,11 @@ from django.test import SimpleTestCase, override_settings
 from requests import Response
 
 from service import bejerman_catalog_cache
+from service.bejerman_alquiler_altas import RentalAltaLookupError
 from service.bejerman_ris import (
     BejermanRisError, _apply_bejerman_article_descriptions,
     _build_service_ingress_request, _emit_payload_to_bejerman,
+    _register_payload_to_bejerman,
 )
 from service.bejerman_sdk import (
     BejermanSDKClient, BejermanSdkResponseError, BejermanSdkUnavailable,
@@ -140,3 +142,82 @@ class RdaMasterDescriptionTests(SimpleTestCase):
             payload = _payload()
             self.assertEqual(_apply_bejerman_article_descriptions(payload, fake), payload)
         fake.list_articulos.assert_not_called()
+
+
+ALTA_TEXT = "Concentrador de oxígeno portátil (texto del alta)"
+ALTA_KEY = ("1115001", "SN-RIS-001")
+
+
+@override_settings(
+    BEJERMAN_RIS_NEGATIVE_SDK_QUANTITY_TYPES="RD,RDN,RDA",
+    BEJERMAN_RIS_STOCK_VERIFY_ATTEMPTS=1,
+    BEJERMAN_RIS_STOCK_VERIFY_DELAY_MS=0,
+)
+class RdaCopiesAltaDescriptionTests(SimpleTestCase):
+    """La baja copia el texto del alta: la consulta de cobranzas agrupa por descripción.
+
+    Caso real: RDA 00001-00026571 salió como «BPAP BMC BPAP G3 B30VT» y el alta decía
+    «BPAP BMC G3 B30VT»; el equipo siguió figurando en poder de OXIHC.
+    """
+
+    def _emit(self, fake, payload, **lookup):
+        with patch("service.bejerman_ris.BejermanSDKClient", return_value=fake), \
+             patch("service.bejerman_ris.resolve_customer_document_fields", return_value=CUSTOMER_FIELDS), \
+             patch("service.bejerman_ris._ensure_equipment_remito_not_duplicated"), \
+             patch("service.bejerman_ris.open_alta_descriptions", **lookup) as mocked:
+            result = _emit_payload_to_bejerman(payload)
+        return result, mocked
+
+    @staticmethod
+    def _article_descriptions(comprobante):
+        return [i["Item_DescripArticulo"] for i in comprobante["Comprobante_Items"] if i["Item_Tipo"] == "A"]
+
+    def test_emision_copia_la_descripcion_del_alta(self):
+        fake = FakeRemitoContractClient()
+        (request_payload, _), mocked = self._emit(fake, rda_payload(), return_value={ALTA_KEY: ALTA_TEXT})
+        mocked.assert_called_once_with("SEPID", "NXTESTCLI", ["SN-RIS-001"], operation="ALQ")
+        self.assertEqual(self._article_descriptions(request_payload["comprobante"]), [ALTA_TEXT])
+        self.assertEqual(self._article_descriptions(fake.comprobantes[-1]), [ALTA_TEXT])
+
+    def test_sin_alta_en_bejerman_usa_el_maestro_como_antes(self):
+        fake = FakeRemitoContractClient()
+        (request_payload, _), _ = self._emit(fake, rda_payload(), return_value={})
+        self.assertEqual(self._article_descriptions(request_payload["comprobante"]), ["Concentrador de oxígeno"])
+
+    def test_entorno_sin_canal_sql_sigue_como_antes(self):
+        fake = FakeRemitoContractClient()
+        (request_payload, _), _ = self._emit(fake, rda_payload(), return_value=None)
+        self.assertEqual(self._article_descriptions(request_payload["comprobante"]), ["Concentrador de oxígeno"])
+
+    def test_canal_caido_no_emite_ni_toca_stock(self):
+        fake = FakeRemitoContractClient()
+        with self.assertRaisesRegex(BejermanRisError, "alta del alquiler"):
+            self._emit(fake, rda_payload(), side_effect=RentalAltaLookupError("sin respuesta"))
+        self.assertEqual(fake.comprobantes, [])
+        self.assertEqual(fake.stock_comprobantes, [])
+
+    def test_ris_no_consulta_el_alta(self):
+        fake = FakeRemitoContractClient()
+        _, mocked = self._emit(fake, _payload(), return_value={})
+        mocked.assert_not_called()
+
+    def _register(self, fake, **lookup):
+        payload = rda_payload()
+        payload["ingresoIds"] = [payload["ingresoId"]]
+        with patch("service.bejerman_ris.BejermanSDKClient", return_value=fake), \
+             patch("service.bejerman_ris.resolve_customer_document_fields", return_value=CUSTOMER_FIELDS), \
+             patch("service.bejerman_ris.open_alta_descriptions", **lookup):
+            return _register_payload_to_bejerman(payload, "RDA R 00001-00090010", payload["ingresoIds"])
+
+    def test_registro_manual_copia_la_descripcion_del_alta(self):
+        # Los remitos del talonario (punto 00001) que se registran desde NEXORA.
+        fake = FakeRemitoContractClient()
+        request_payload, _ = self._register(fake, return_value={ALTA_KEY: ALTA_TEXT})
+        self.assertEqual(self._article_descriptions(request_payload["comprobante"]), [ALTA_TEXT])
+
+    def test_registro_manual_con_canal_caido_no_da_de_alta_stock(self):
+        fake = FakeRemitoContractClient()
+        with self.assertRaisesRegex(BejermanRisError, "alta del alquiler"):
+            self._register(fake, side_effect=RentalAltaLookupError("sin respuesta"))
+        self.assertEqual(fake.stock_comprobantes, [])
+        self.assertEqual(fake.comprobantes, [])

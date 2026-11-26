@@ -15,6 +15,7 @@ from django.db import connection, transaction
 from django.utils import timezone
 
 from . import bejerman_catalog_cache
+from .bejerman_alquiler_altas import RentalAltaLookupError, alta_key, open_alta_descriptions
 from .device_identity import DeviceIdentityConflict, equipment_type_key, resolve_ingreso_device
 from .ingreso_alquiler_cliente import alquiler_de_otro_cliente
 from .bejerman_article_rename import article_renamed_away_from_model
@@ -2964,6 +2965,77 @@ def _apply_bejerman_article_descriptions(payload: dict[str, Any], client: Bejerm
     return out
 
 
+def _apply_rental_alta_descriptions(payload: dict[str, Any]) -> dict[str, Any]:
+    """La baja de alquiler copia la descripción del renglón de alta en Bejerman.
+
+    La consulta de cobranzas agrupa por cliente, artículo, descripción y partida: con
+    otro texto, el -1 de la baja no salda el +1 del alta y el equipo sigue figurando
+    en poder del cliente (ver `bejerman_alquiler_altas`). Pisa la descripción que dejó
+    `_apply_bejerman_article_descriptions`, que queda como respaldo cuando Bejerman no
+    tiene ningún alta de ese equipo para ese cliente.
+
+    Va sólo al emitir o registrar, no en la validación previa: es una consulta por el
+    canal SQL y la validación se repite a cada cambio de la pantalla.
+    """
+    profile = payload.get("documentProfile") if isinstance(payload.get("documentProfile"), dict) else {}
+    if _clean_upper(profile.get("type")) != "RDA":
+        return payload
+    items = _payload_equipment_items(payload)
+    if not items:
+        return payload
+    customer_code = _clean(payload.get("customerCode"))
+    if not customer_code and _clean(payload.get("propietarioNombre")) and _clean(payload.get("propietarioDoc")):
+        # Un particular sale con el código de cliente ocasional, y su alta también.
+        customer_code = BEJERMAN_OCCASIONAL_CUSTOMER_CODE
+    partidas = [_clean(resolve_equipment_partida(item)) for item in items]
+    company_key = _clean(payload.get("companyKey")) or "SEPID"
+    try:
+        descriptions = open_alta_descriptions(
+            company_key,
+            customer_code,
+            partidas,
+            operation=_clean_upper(profile.get("operation")) or "ALQ",
+        )
+    except RentalAltaLookupError as exc:
+        raise BejermanRisError(
+            "No se emitió el RDA: no se pudo leer en Bejerman el alta del alquiler para copiar su "
+            f"descripción, y sin ella la baja no descuenta el equipo de la cuenta del cliente. "
+            f"Reintente en unos minutos. Detalle: {exc}"
+        ) from exc
+    if descriptions is None:
+        logger.warning(
+            "bejerman_rda_alta_lookup_unavailable",
+            extra={"company_key": company_key, "partidas": partidas},
+        )
+        return payload
+    resolved: list[dict[str, Any]] = []
+    for item, partida in zip(items, partidas):
+        description = descriptions.get(alta_key(item.get("articleCode"), partida)) if partida else None
+        if description:
+            item = {
+                **item,
+                "mappedArticleName": description,
+                "bejermanMasterDescription": description,
+                "rentalAltaDescription": description,
+            }
+        else:
+            logger.info(
+                "bejerman_rda_without_alta_to_copy",
+                extra={
+                    "company_key": company_key,
+                    "customer_code": customer_code,
+                    "article_code": _clean(item.get("articleCode")),
+                    "partida": partida,
+                },
+            )
+        resolved.append(item)
+    out = dict(payload)
+    out["equipment"] = resolved[0]
+    if isinstance(payload.get("equipments"), list):
+        out["equipments"] = resolved
+    return out
+
+
 def _stock_article_candidates_for_payload(
     payload: dict[str, Any],
     context: dict[str, Any],
@@ -4764,6 +4836,7 @@ def _register_payload_to_bejerman(
         client = BejermanSDKClient(company_key=payload["companyKey"], actor_user_id=user_id)
         payload = _apply_bejerman_partida_articles(payload, client)
         payload = _apply_bejerman_article_descriptions(payload, client)
+        payload = _apply_rental_alta_descriptions(payload)
         if not skip_duplicate_checks:
             duplicate_remote = _remote_ris_duplicate(document, payload["companyKey"], client)
             if duplicate_remote:
@@ -5007,6 +5080,7 @@ def _emit_payload_to_bejerman(payload: dict[str, Any], user_id: int | None = Non
         client = BejermanSDKClient(company_key=payload["companyKey"], actor_user_id=user_id)
         payload = _apply_bejerman_partida_articles(payload, client)
         payload = _apply_bejerman_article_descriptions(payload, client)
+        payload = _apply_rental_alta_descriptions(payload)
         _ensure_equipment_remito_not_duplicated(payload, _payload_ingreso_ids(payload), client)
         payload, customer_fields = _resolve_or_build_customer_fields(client, payload)
         return _send_service_ingress_comprobante(
@@ -5156,6 +5230,7 @@ def emit_or_get_ris(ingreso_id: int, user_id: int | None = None, force_reviewed_
         client = BejermanSDKClient(company_key=payload["companyKey"], actor_user_id=user_id)
         payload = _apply_bejerman_partida_articles(payload, client)
         payload = _apply_bejerman_article_descriptions(payload, client)
+        payload = _apply_rental_alta_descriptions(payload)
         _ensure_equipment_remito_not_duplicated(payload, [ingreso_id], client)
         payload, customer_fields = _resolve_or_build_customer_fields(client, payload)
         request_payload, response = _send_service_ingress_comprobante(

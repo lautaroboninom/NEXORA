@@ -2,6 +2,22 @@
 // El mensaje viaja con la versión instalada y se muestra después de iniciar sesión.
 export const RELEASE_NOTES = [
   {
+    id: "2026.11.26.2",
+    date: "2026-11-26",
+    title: "Bajas de alquiler: el equipo se descuenta de la cuenta del cliente",
+    intro: "Cuando se emite o se registra la devolución de un equipo alquilado (RDA), el remito usa la misma descripción con la que el equipo salió en alquiler. Así, la consulta de equipos alquilados por cliente lo descuenta y el equipo deja de figurar en poder del cliente.",
+    sections: [
+      {
+        title: "Al emitir o registrar un RDA",
+        items: [
+          "No hace falta hacer nada distinto: la descripción se toma del remito de alquiler, aunque la ficha del equipo nombre el modelo de otra forma.",
+          "Vale tanto para los RDA que emite NEXORA como para los remitos del talonario manual que se registran desde «Nuevo ingreso».",
+          "Si en ese momento no se puede consultar el remito de alquiler en Bejerman, el RDA no se emite y aparece un aviso para reintentar en unos minutos. Así se evita una devolución que no descuente el equipo.",
+        ],
+      },
+    ],
+  },
+  {
     id: "2026.11.26.1",
     date: "2026-11-26",
     title: "Devoluciones de demo: regreso a Ventas",
