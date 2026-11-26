@@ -59,7 +59,7 @@ FAMILIES = {
     'longfian_jay5': [
         *CONCENTRADOR_COMUN,
         (r'kit compres', [('1518001', 2), ('1517003', 2), ('1510004', 2)], False),
-        (COMPRESOR_COMPLETO, [('1514010', 1)], False),
+        (COMPRESOR_COMPLETO, [('1510014', 1)], False),
         (r'^(?!.*porta)(?!.*contenedor)(?!.*recipiente).*filt(r)?o', FILTROS_JAY5, False),
         (r'zeolit|ceolit|ziolit|zolit|zeolta|zeolia', [('1504004', 1)], False),
         (r'labio|libio', [('1518001', 2)], False),
@@ -68,7 +68,7 @@ FAMILIES = {
         (r'cooler', [('1505004', 1)], False),
         (r'electro ?valvula', [('1519001', 1)], False),
         (r'placa', [('1502011', 1)], False),
-        (r'silenciador', [('1510005', 1)], False),
+        (r'silenciador', [('1514032', 1)], False),
         (r'capacitor', [('1521001', 1)], True),
         (SOPORTE_RUEDAS, [('1517005', 1)], True),
     ],
@@ -84,7 +84,7 @@ FAMILIES = {
         (r'cooler', [('1505004', 1)], False),
         (r'electro ?valvula', [('1519006', 1)], False),
         (r'placa', [('1502011', 1)], False),
-        (r'silenciador', [('1510006', 1)], False),
+        (r'silenciador', [('1514033', 1)], False),
         (r'base plastica', [('MP-016', 1)], False),
         (SOPORTE_RUEDAS, [('1517005', 1)], True),
     ],
@@ -112,7 +112,7 @@ FAMILIES = {
     'konsung_ksoc5': [
         (r'zeolit|ceolit|ziolit|zolit', [('1503003', 1)], False),
         (r'filtro', [('1517002', 1), ('1208002', 1)], False),
-        (COMPRESOR_COMPLETO, [('1510007', 1)], False),
+        (COMPRESOR_COMPLETO, [('1510012', 1)], False),
     ],
     'bmc_g1': [
         (r'filtro', [('1208010', 1)], False),
