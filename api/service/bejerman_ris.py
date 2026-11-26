@@ -4809,6 +4809,71 @@ def _resolve_or_build_customer_fields(
     raise BejermanSdkResponseError("BEJERMAN_CUSTOMER_NOT_FOUND")  # inalcanzable: _build_payload ya lo garantiza
 
 
+def _register_moves_stock(payload: dict[str, Any]) -> bool:
+    """El RDA registrado (talonario 00001) mueve stock como uno emitido.
+
+    La consulta de cobranzas de equipos alquilados sólo cuenta los comprobantes con
+    operación ALQ que actualizaron stock (`SegCabV.scv_ActStock = 1`; reproducida sin
+    diferencias contra su corrida del 26/11/2026). Registrado con `ActualizaStock=N`,
+    el RDA no descuenta nunca y el equipo sigue en poder del cliente: pasó con los
+    RDA 00001-00026571 (OXIHC), 00001-00026573 (BRAHIM) y 00001-00026770 (SIMPLE).
+
+    Los demás registros (RIS y otros) siguen sin mover stock.
+    """
+    if not as_bool(getattr(settings, "BEJERMAN_RIS_REGISTER_RDA_MOVES_STOCK", True)):
+        return False
+    profile = payload.get("documentProfile") if isinstance(payload.get("documentProfile"), dict) else {}
+    return _clean_upper(profile.get("type")) == "RDA" and as_bool(profile.get("updateStock"))
+
+
+def _register_import(client: BejermanSDKClient, comprobante: dict[str, Any], operation: str) -> dict[str, Any]:
+    return client.ingresar_comprobante_ventas_json(
+        comprobante,
+        circuito="VENTAS",
+        operacion=operation,
+        numera_flex=RIS_REGISTER_NUMERA_FLEX,
+        emite_reg=RIS_REGISTER_EMITE_REG,
+    )
+
+
+def _register_fallback_without_stock(
+    client: BejermanSDKClient,
+    compact_payload: dict[str, Any],
+    customer_fields: dict[str, str],
+    document: dict[str, str],
+    request_payload: dict[str, Any],
+    created_entries: list[dict[str, Any]],
+    deposit: str,
+    error: Exception,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Último recurso cuando Bejerman rechaza el RDA con movimiento de stock.
+
+    Se vuelve al registro de siempre (`ActualizaStock=N`, la unidad la aporta el ENT):
+    el peor caso es el comportamiento anterior, y queda marcado con
+    `registerStockFallback` para encontrarlo después. Antes de reponer el ENT se
+    confirma que el rechazo no movió nada; si no se puede confirmar, se para.
+    """
+    movement = _register_entries_moved_by_comprobante(client, created_entries, deposit)
+    if movement is not False:
+        raise BejermanRisReviewRequiredError(
+            "El RDA con movimiento de stock quedó sin confirmación; requiere reconciliación."
+        ) from error
+    _restore_register_stock_entries(client, created_entries)
+    logger.warning(
+        "bejerman_ris_register_rda_without_stock_fallback",
+        extra={"remito_number": document["remitoNumber"], "error": str(error)},
+    )
+    fallback_payload = {
+        **compact_payload,
+        "documentProfile": {**compact_payload["documentProfile"], "updateStock": False},
+        "registerStockNeutralized": False,
+        "registerStockFallback": True,
+    }
+    built = build_service_ingress_comprobante(fallback_payload, customer_fields)
+    comprobante = _apply_registered_document(built["comprobante"], fallback_payload, document)
+    return {**request_payload, **fallback_payload, "comprobante": comprobante}, comprobante
+
+
 def _register_payload_to_bejerman(
     payload: dict[str, Any],
     manual_remito_number: Any,
@@ -4843,12 +4908,35 @@ def _register_payload_to_bejerman(
                 raise BejermanSdkResponseError(f"Bejerman ya registra el remito {document['remitoNumber']}")
             _ensure_equipment_remito_not_duplicated(payload, ingreso_ids, client)
         payload, customer_fields = _resolve_or_build_customer_fields(client, payload)
+        moves_stock = _register_moves_stock(payload)
         compact_payload = {**payload, "compactServiceIngressLegends": True, "preserveRegisteredDocumentStockFlag": True}
         compact_payload["documentProfile"] = {
             **(compact_payload.get("documentProfile") if isinstance(compact_payload.get("documentProfile"), dict) else {}),
             "updateStock": False,
         }
-        _ensure_register_stock_entries(client, compact_payload, ingreso_ids)
+        created_entries = _ensure_register_stock_entries(client, compact_payload, ingreso_ids)
+        deposit = _register_target_deposit(compact_payload)
+        neutralized = False
+        if moves_stock and created_entries:
+            # Mismo mecanismo que la recuperación de la emisión: el ENT sólo hace
+            # que la partida exista en el depósito, la SAL la deja en cero y el RDA
+            # suma la unidad con su propio movimiento, a nombre del cliente.
+            try:
+                _neutralize_register_stock_entries(client, created_entries, deposit)
+            except Exception as exc:
+                logger.warning("bejerman_ris_register_neutralize_failed", exc_info=True)
+                raise BejermanRisReviewRequiredError(
+                    "No se registró el RDA: no se pudo confirmar la compensación de stock; requiere reconciliación."
+                ) from exc
+            neutralized = True
+            compact_payload["documentProfile"]["updateStock"] = True
+            compact_payload["registerStockNeutralized"] = True
+        elif moves_stock:
+            # La partida ya tenía stock en el depósito: un RDA con stock la duplicaría.
+            logger.warning(
+                "bejerman_ris_register_rda_partida_already_in_deposit",
+                extra={"ingreso_ids": ingreso_ids, "remito_number": document["remitoNumber"], "deposit": deposit},
+            )
         built = build_service_ingress_comprobante(compact_payload, customer_fields)
         comprobante = _apply_registered_document(built["comprobante"], compact_payload, document)
         profile = {**(built.get("profile") or {}), "pointOfSale": document["point"], "type": document["type"]}
@@ -4862,13 +4950,22 @@ def _register_payload_to_bejerman(
             "emiteReg": RIS_REGISTER_EMITE_REG,
         }
         try:
-            raw_response = client.ingresar_comprobante_ventas_json(
-                comprobante,
-                circuito="VENTAS",
-                operacion=operation,
-                numera_flex=RIS_REGISTER_NUMERA_FLEX,
-                emite_reg=RIS_REGISTER_EMITE_REG,
-            )
+            try:
+                raw_response = _register_import(client, comprobante, operation)
+            except BejermanSdkResponseError as stock_exc:
+                if not neutralized or is_bejerman_already_imported_message(str(stock_exc)):
+                    raise
+                request_payload, comprobante = _register_fallback_without_stock(
+                    client,
+                    compact_payload,
+                    customer_fields,
+                    document,
+                    request_payload,
+                    created_entries,
+                    deposit,
+                    stock_exc,
+                )
+                raw_response = _register_import(client, comprobante, operation)
         except BejermanSdkResponseError as exc:
             if not is_bejerman_already_imported_message(str(exc)):
                 raise

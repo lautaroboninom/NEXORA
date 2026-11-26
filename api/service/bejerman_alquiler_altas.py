@@ -74,6 +74,10 @@ def build_open_alta_sql(customer_code: Any, partidas: Iterable[Any], operation: 
     Se agrupa por la descripción con la intercalación de la base (no distingue
     mayúsculas e ignora los blancos finales), que es lo mismo que hace la consulta
     del ERP: dos textos que ahí caen en la misma fila caen acá en el mismo grupo.
+
+    Y, como esa consulta, sólo mira comprobantes que actualizaron stock
+    (`scv_ActStock = 1`): un remito registrado sin stock no figura en la planilla
+    de cobranzas, así que tampoco sirve para elegir qué texto copiar.
     """
     unique = list(dict.fromkeys(_clean(p).upper() for p in partidas if _clean(p)))
     partida_list = ", ".join(_literal(p) for p in unique)
@@ -89,6 +93,7 @@ SELECT UPPER(LTRIM(RTRIM(d.sdvart_CodGen))) AS articulo,
   JOIN dbo.SegDetV d
     ON d.sdvemp_Codigo = c.scvemp_Codigo AND d.sdvsuc_Cod = c.scvsuc_Cod AND d.sdvscv_ID = c.scv_ID
  WHERE d.sdv_TipoIt = 'A'
+   AND c.scv_ActStock = 1
    AND LTRIM(RTRIM(c.scvtop_Cod)) = {_literal(_clean(operation).upper() or "ALQ")}
    AND LTRIM(RTRIM(c.scvcli_Cod)) = {_literal(customer_code)}
    AND UPPER(LTRIM(RTRIM(d.sdvstp_Partida))) IN ({partida_list})

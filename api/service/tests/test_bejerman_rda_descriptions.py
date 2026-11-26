@@ -17,7 +17,7 @@ from service.bejerman_sdk import (
     _json_param, build_exact_article_description_map, build_service_ingress_comprobante,
 )
 from service.tests.test_bejerman_remito_contracts import (
-    CUSTOMER_FIELDS, FakeRemitoContractClient, _payload,
+    CUSTOMER_FIELDS, BejermanStockSemanticsClient, FakeRemitoContractClient, _payload,
 )
 
 
@@ -211,13 +211,108 @@ class RdaCopiesAltaDescriptionTests(SimpleTestCase):
 
     def test_registro_manual_copia_la_descripcion_del_alta(self):
         # Los remitos del talonario (punto 00001) que se registran desde NEXORA.
-        fake = FakeRemitoContractClient()
+        fake = BejermanStockSemanticsClient()
         request_payload, _ = self._register(fake, return_value={ALTA_KEY: ALTA_TEXT})
         self.assertEqual(self._article_descriptions(request_payload["comprobante"]), [ALTA_TEXT])
 
     def test_registro_manual_con_canal_caido_no_da_de_alta_stock(self):
-        fake = FakeRemitoContractClient()
+        fake = BejermanStockSemanticsClient()
         with self.assertRaisesRegex(BejermanRisError, "alta del alquiler"):
             self._register(fake, side_effect=RentalAltaLookupError("sin respuesta"))
         self.assertEqual(fake.stock_comprobantes, [])
         self.assertEqual(fake.comprobantes, [])
+
+
+class RejectsStockedRdaClient(BejermanStockSemanticsClient):
+    """Bejerman que rechaza el RDA con ActualizaStock=S y acepta el de siempre."""
+
+    def ingresar_comprobante_ventas_json(self, comprobante, **kwargs):
+        if comprobante.get("Comprobante_ActualizaStock") == "S":
+            self._rechazar(comprobante, kwargs, "El comprobante no se importó. Error de prueba.")
+        return super().ingresar_comprobante_ventas_json(comprobante, **kwargs)
+
+
+@override_settings(
+    BEJERMAN_RIS_NEGATIVE_SDK_QUANTITY_TYPES="RD,RDN,RDA",
+    BEJERMAN_RIS_STOCK_VERIFY_ATTEMPTS=1,
+    BEJERMAN_RIS_STOCK_VERIFY_DELAY_MS=0,
+    BEJERMAN_STOCK_NUMERA_FLEX="N",
+)
+class RdaRegisterMovesStockTests(SimpleTestCase):
+    """El RDA registrado mueve stock: cobranzas sólo cuenta los que tienen scv_ActStock=1.
+
+    Casos reales: RDA 00001-00026571 (OXIHC) y 00001-00026573 (BRAHIM) se registraron
+    con ActualizaStock=N y los equipos siguieron figurando en poder del cliente.
+    """
+
+    SERIAL = "SN-RIS-001"
+    STOCK_KEY = ("SN-RIS-001", "1115001", "STR")
+
+    def _register(self, fake, number="RDA R 00001-00090020"):
+        payload = rda_payload()
+        payload["ingresoIds"] = [payload["ingresoId"]]
+        with patch("service.bejerman_ris.BejermanSDKClient", return_value=fake), \
+             patch("service.bejerman_ris.resolve_customer_document_fields", return_value=CUSTOMER_FIELDS), \
+             patch("service.bejerman_ris.open_alta_descriptions", return_value={}):
+            return _register_payload_to_bejerman(payload, number, payload["ingresoIds"])
+
+    @staticmethod
+    def _stock_types(fake):
+        return [[item["Comprobante_Tipo"] for item in call["comprobantes"]] for call in fake.stock_comprobantes]
+
+    @staticmethod
+    def _article_line(comprobante):
+        return next(item for item in comprobante["Comprobante_Items"] if item["Item_Tipo"] == "A")
+
+    def test_partida_nueva_ent_sal_y_rda_con_su_propio_movimiento(self):
+        fake = BejermanStockSemanticsClient()
+        request_payload, response = self._register(fake)
+
+        self.assertEqual(response["remitoNumber"], "RDA R 00001-00090020")
+        self.assertEqual(self._stock_types(fake), [["ENT"], ["SAL"]])
+        comprobante = request_payload["comprobante"]
+        line = self._article_line(comprobante)
+        self.assertEqual(comprobante["Comprobante_ActualizaStock"], "S")
+        self.assertEqual(line["Item_Deposito"], "STR")
+        self.assertEqual(line["Item_Partida"], self.SERIAL)
+        self.assertEqual(line["Item_CantidadUM1"], -1)
+        self.assertEqual(line["Item_CantidadUM2"], -1)
+        self.assertTrue(request_payload["registerStockNeutralized"])
+        # ENT +1, SAL -1 y el RDA suma la unidad: queda una sola, como antes.
+        self.assertEqual(fake.stock[self.STOCK_KEY], 1)
+        self.assertEqual(fake.ingresar_kwargs[-1]["emite_reg"], "R")
+        self.assertEqual(fake.ingresar_kwargs[-1]["numera_flex"], "N")
+
+    def test_partida_con_stock_en_el_deposito_no_se_duplica(self):
+        fake = BejermanStockSemanticsClient(stock={self.STOCK_KEY: 1})
+        request_payload, _ = self._register(fake)
+        self.assertEqual(fake.stock_comprobantes, [])
+        self.assertEqual(request_payload["comprobante"]["Comprobante_ActualizaStock"], "N")
+        self.assertEqual(fake.stock[self.STOCK_KEY], 1)
+
+    @override_settings(BEJERMAN_RIS_REGISTER_RDA_MOVES_STOCK=False)
+    def test_apagado_vuelve_al_registro_sin_stock(self):
+        fake = BejermanStockSemanticsClient()
+        request_payload, _ = self._register(fake)
+        self.assertEqual(self._stock_types(fake), [["ENT"]])
+        self.assertEqual(request_payload["comprobante"]["Comprobante_ActualizaStock"], "N")
+        self.assertEqual(fake.stock[self.STOCK_KEY], 1)
+
+    def test_rechazo_con_stock_repone_el_ent_y_registra_como_antes(self):
+        fake = RejectsStockedRdaClient()
+        request_payload, response = self._register(fake)
+        self.assertEqual(response["remitoNumber"], "RDA R 00001-00090020")
+        self.assertEqual(self._stock_types(fake), [["ENT"], ["SAL"], ["ENT"]])
+        self.assertEqual(request_payload["comprobante"]["Comprobante_ActualizaStock"], "N")
+        self.assertTrue(request_payload["registerStockFallback"])
+        self.assertEqual(fake.stock[self.STOCK_KEY], 1)
+
+    def test_ris_registrado_sigue_sin_stock(self):
+        fake = BejermanStockSemanticsClient()
+        payload = _payload(serial=self.SERIAL)
+        payload["ingresoIds"] = [payload["ingresoId"]]
+        with patch("service.bejerman_ris.BejermanSDKClient", return_value=fake), \
+             patch("service.bejerman_ris.resolve_customer_document_fields", return_value=CUSTOMER_FIELDS):
+            request_payload, _ = _register_payload_to_bejerman(payload, "RIS R 00001-00090021", payload["ingresoIds"])
+        self.assertEqual(request_payload["comprobante"]["Comprobante_ActualizaStock"], "N")
+        self.assertEqual(self._stock_types(fake), [["ENT"]])

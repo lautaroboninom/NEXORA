@@ -343,6 +343,30 @@ class FakeRisClient:
         return {"Resultado": "OK", "DatosJSON": json.dumps(comprobantes or [])}
 
 
+class StockSummingFakeRisClient(FakeRisClient):
+    """Como FakeRisClient, pero el circuito de STOCK suma la cantidad con su signo.
+
+    Es lo que hace Bejerman (medido el 15/10/2026): un ENT +1 seguido de una SAL -1
+    deja la partida en cero. Lo necesita el registro de RDA, que compensa el ENT
+    antes de mandar el remito con movimiento de stock.
+    """
+
+    def ingresar_lista_comprobantes_stock_json(self, comprobantes, *, numera_flex="N"):
+        for item in comprobantes or []:
+            partida = str(item.get("Comprobante_ArtPartida") or "").strip()
+            deposit = str(item.get("Comprobante_ArtDeposito") or "").strip()
+            article = str(item.get("Comprobante_Art_CodGen") or "").strip()
+            for row in self.stock_records.get(partida, []):
+                if (
+                    str(row.get("Art_CodDeposito") or "").strip() == deposit
+                    and str(row.get("Art_CodGen") or "").strip() == article
+                ):
+                    delta = float(item.get("Comprobante_CantidadUM1") or 0)
+                    row["Art_RealUM1"] = float(row.get("Art_RealUM1") or 0) + delta
+                    row["Art_DispUM1"] = float(row.get("Art_DispUM1") or 0) + delta
+        return super().ingresar_lista_comprobantes_stock_json(comprobantes, numera_flex=numera_flex)
+
+
 def _ris_customer_fields():
     return {
         "Cliente_RazonSocial": "Cliente Bejerman",
@@ -3215,7 +3239,7 @@ class BejermanSyncTest(TestCase):
 
     def test_registro_manual_rda_usa_articulo_de_la_partida_y_alta_stock_en_str(self):
         serial = "SN-RDA-REG-STOCK-001"
-        fake = FakeRisClient(
+        fake = StockSummingFakeRisClient(
             stock_records={
                 serial: [
                     {
@@ -3251,7 +3275,13 @@ class BejermanSyncTest(TestCase):
         stock_item = fake.stock_comprobantes[0]["comprobantes"][0]
         self.assertEqual(stock_item["Comprobante_Art_CodGen"], "1111002")
         self.assertEqual(stock_item["Comprobante_ArtDeposito"], "STR")
-        article_line = next(item for item in fake.comprobantes[0]["Comprobante_Items"] if item["Item_Tipo"] == "A")
+        # El ENT sólo crea la partida: la SAL la deja en cero y el RDA mueve la unidad
+        # (cobranzas sólo cuenta los comprobantes de alquiler con stock).
+        self.assertEqual(
+            [call["comprobantes"][0]["Comprobante_Tipo"] for call in fake.stock_comprobantes], ["ENT", "SAL"]
+        )
+        self.assertEqual(fake.comprobantes[-1]["Comprobante_ActualizaStock"], "S")
+        article_line = next(item for item in fake.comprobantes[-1]["Comprobante_Items"] if item["Item_Tipo"] == "A")
         self.assertEqual(article_line["Item_CodigoArticulo"], "1111002")
         self.assertEqual(article_line["Item_Deposito"], "STR")
         self.assertEqual(article_line["Item_Partida"], serial)

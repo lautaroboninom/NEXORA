@@ -125,6 +125,10 @@ class BuildOpenAltaSqlTests(SimpleTestCase):
         self.assertIn("GROUP BY UPPER(LTRIM(RTRIM(d.sdvart_CodGen))), UPPER(LTRIM(RTRIM(d.sdvstp_Partida))), RTRIM(d.sdv_Desc)", sql)
         self.assertIn("d.sdv_TipoIt = 'A'", sql)
 
+    def test_solo_cuenta_comprobantes_con_stock_como_cobranzas(self):
+        # La consulta del ERP filtra scv_ActStock = 1 (reproducida contra consEspec7520).
+        self.assertIn("c.scv_ActStock = 1", build_open_alta_sql("X", ["P"]))
+
     def test_termina_con_la_fila_de_cierre(self):
         self.assertIn(f"SELECT '{RESPONSE_MARKER}'", build_open_alta_sql("X", ["P"]))
 
