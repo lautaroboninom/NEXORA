@@ -489,9 +489,9 @@
                     "producto_id_origen":  "1101003",
                     "version_id":  "100301",
                     "codigo":  "1411015",
-                    "nombre":  "Tubuladura_int (mm)",
+                    "nombre":  "Tubuladura_int (m)",
                     "modulo":  "Gabinete",
-                    "cantidad":  "800"
+                    "cantidad":  "0.8"
                 },
                 {
                     "fila_excel":  48,
@@ -559,9 +559,9 @@
                     "producto_id_origen":  "1101003",
                     "version_id":  "100301",
                     "codigo":  "1411031",
-                    "nombre":  "Tubuladura_ext (mm)",
+                    "nombre":  "Tubuladura_ext (m)",
                     "modulo":  "Recipiente",
-                    "cantidad":  "360"
+                    "cantidad":  "0.36"
                 },
                 {
                     "fila_excel":  55,
@@ -1109,9 +1109,9 @@
                     "producto_id_origen":  "1101003",
                     "version_id":  "100302",
                     "codigo":  "1411031",
-                    "nombre":  "Tubuladura_silicona",
+                    "nombre":  "Tubuladura_silicona (m)",
                     "modulo":  "Gabinete",
-                    "cantidad":  "160"
+                    "cantidad":  "0.16"
                 },
                 {
                     "fila_excel":  110,
@@ -1119,9 +1119,9 @@
                     "producto_id_origen":  "1101003",
                     "version_id":  "100302",
                     "codigo":  "1411015",
-                    "nombre":  "Tubuladura_cristal (mm)",
+                    "nombre":  "Tubuladura_cristal (m)",
                     "modulo":  "Gabinete",
-                    "cantidad":  "610"
+                    "cantidad":  "0.61"
                 },
                 {
                     "fila_excel":  111,
@@ -1189,9 +1189,9 @@
                     "producto_id_origen":  "1101003",
                     "version_id":  "100302",
                     "codigo":  "1411031",
-                    "nombre":  "Tubuladura_silicona",
+                    "nombre":  "Tubuladura_silicona (m)",
                     "modulo":  "Recipiente",
-                    "cantidad":  "360"
+                    "cantidad":  "0.36"
                 },
                 {
                     "fila_excel":  118,
@@ -1839,9 +1839,9 @@
                     "producto_id_origen":  "1101005",
                     "version_id":  "100501",
                     "codigo":  "1411031",
-                    "nombre":  "Tubuladura_silicona(mm)",
+                    "nombre":  "Tubuladura_silicona (m)",
                     "modulo":  "Gabinete",
-                    "cantidad":  "130"
+                    "cantidad":  "0.13"
                 },
                 {
                     "fila_excel":  183,
@@ -1849,9 +1849,9 @@
                     "producto_id_origen":  "1101005",
                     "version_id":  "100501",
                     "codigo":  "1411015",
-                    "nombre":  "Tubuladura_cristal (mm)",
+                    "nombre":  "Tubuladura_cristal (m)",
                     "modulo":  "Gabinete",
-                    "cantidad":  "450"
+                    "cantidad":  "0.45"
                 },
                 {
                     "fila_excel":  184,
@@ -1929,9 +1929,9 @@
                     "producto_id_origen":  "1101005",
                     "version_id":  "100501",
                     "codigo":  "1411031",
-                    "nombre":  "Tubuladura_silicona",
+                    "nombre":  "Tubuladura_silicona (m)",
                     "modulo":  "Recipiente",
-                    "cantidad":  "360"
+                    "cantidad":  "0.36"
                 },
                 {
                     "fila_excel":  192,
