@@ -3,6 +3,7 @@ import { LaborHoursInput } from "./TechnicalInterventionEditor";
 import { getTechnicalIntervention, reviewTechnicalLabor } from "../lib/api";
 import { hoursTextFromMinutes, laborAmount, minutesFromHoursText } from "../lib/labor-hours";
 import { formatMoney } from "../lib/ui-helpers";
+import { esPorLargo, textoCantidad } from "../lib/repuestos-unidades";
 import { chargePreview, normalizedLabor, technicalReviewView, technicalItemStatus } from "../lib/technical-quote-review";
 
 const priceText = (value) => (value == null ? "" : String(value));
@@ -49,7 +50,7 @@ function TechnicalItems({ title, items, observations }) {
     {title && <strong>{title}</strong>}
     {items.length > 0 ? <ul className="list-disc ml-5 space-y-2 mt-2">{items.map((row, index) => <li key={row.id ?? index}>
       <span className="font-medium">{row.tipo === "repuesto" ? (row.codigo ? `Repuesto ${row.codigo}: ` : "Repuesto: ") : "Trabajo: "}{row.descripcion}</span>
-      <span className="block text-slate-600">{row.tipo === "repuesto" && Math.max(Number(row.cantidad_prevista) || 0, Number(row.cantidad_realizada) || 0) > 1 && <>Cantidad: {Math.max(Number(row.cantidad_prevista) || 0, Number(row.cantidad_realizada) || 0)} · </>}{technicalItemStatus(row)}</span>
+      <span className="block text-slate-600">{row.tipo === "repuesto" && esPorLargo(row.unidad_medida) ? <>Largo: {textoCantidad(Math.max(Number(row.cantidad_prevista) || 0, Number(row.cantidad_realizada) || 0), row.unidad_medida)} · </> : row.tipo === "repuesto" && Math.max(Number(row.cantidad_prevista) || 0, Number(row.cantidad_realizada) || 0) > 1 && <>Cantidad: {Math.max(Number(row.cantidad_prevista) || 0, Number(row.cantidad_realizada) || 0)} · </>}{technicalItemStatus(row)}</span>
       {row.observaciones && <p className="whitespace-pre-wrap">{row.observaciones}</p>}
     </li>)}</ul> : <p className="mt-2 text-slate-600">Sin trabajos ni repuestos cargados.</p>}
     {observations && <p className="whitespace-pre-wrap mt-3"><strong>Observaciones generales: </strong>{observations}</p>}
@@ -65,7 +66,8 @@ function sameTechnicalSummary(currentItems, currentObservations, savedItems, sav
         tipo: row.tipo,
         codigo: row.tipo === "repuesto" ? String(row.codigo || "") : "",
         descripcion: String(row.descripcion || ""),
-        cantidad: row.tipo === "repuesto" && quantity > 1 ? quantity : null,
+        // Un largo cuenta siempre: 7 cm son 0,07 m y la regla «más de 1» no lo vería cambiar.
+        cantidad: row.tipo === "repuesto" && (esPorLargo(row.unidad_medida) || quantity > 1) ? quantity : null,
         estado: technicalItemStatus(row),
         observaciones: String(row.observaciones || ""),
       };

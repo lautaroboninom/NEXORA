@@ -34,7 +34,10 @@ class Command(BaseCommand):
                         "EXISTS(SELECT 1 FROM information_schema.columns "
                         "WHERE table_name='repuestos_movimientos' AND column_name='deposito'), "
                         "EXISTS(SELECT 1 FROM information_schema.columns "
-                        "WHERE table_name='catalogo_repuestos' AND column_name='bejerman_factor_conversion')")
+                        "WHERE table_name='catalogo_repuestos' AND column_name='bejerman_factor_conversion'), "
+                        "EXISTS(SELECT 1 FROM information_schema.columns "
+                        "WHERE table_name='catalogo_repuestos' AND column_name='bejerman_tiene_um2'), "
+                        "EXISTS(SELECT 1 FROM pg_constraint WHERE conname='chk_catalogo_repuestos_unidad_medida')")
             if not all(cur.fetchone()):
                 raise RuntimeError('No se pudo verificar el esquema de repuestos.')
         self.stdout.write(self.style.SUCCESS('Esquema de repuestos Bejerman aplicado y verificado.'))

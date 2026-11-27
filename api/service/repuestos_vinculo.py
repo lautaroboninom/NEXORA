@@ -10,7 +10,7 @@ import time
 from rest_framework.exceptions import ValidationError
 
 from . import repuestos_busqueda as busqueda
-from .repuestos_bejerman_sync import code_key, factor_conversion, fetch_catalog, truth
+from .repuestos_bejerman_sync import clase_unidades, code_key, factor_conversion, fetch_catalog, truth
 from .repuestos_stock import execute, json_value, query
 
 VARIANTES = ('elemento1', 'elemento2', 'elemento3')
@@ -92,10 +92,11 @@ def aplicar_vinculo(repuesto_id, article, subrubros, user_id):
                 SET nombre=EXCLUDED.nombre,fuente='bejerman',sincronizado_at=NOW()""", [sub, row['nombre']])
     execute('UPDATE catalogo_repuestos SET bejerman_codigo=%s,bejerman_descripcion=%s,'
             'bejerman_controla_stock=%s,bejerman_controla_partida=%s,subrubro_codigo=%s,'
-            'bejerman_factor_conversion=%s,updated_at=NOW() WHERE id=%s',
+            'bejerman_factor_conversion=%s,bejerman_clase=%s,unidad_medida=COALESCE(%s,unidad_medida),'
+            'bejerman_tiene_um2=%s,updated_at=NOW() WHERE id=%s',
             [str(article['codigo']).strip(), article['nombre'], truth(article['controla_stock']),
              truth(article['controla_partida']), sub, factor_conversion(article.get('factor_conversion')),
-             repuesto_id])
+             *clase_unidades(article), repuesto_id])
     execute("UPDATE repuestos_sync_estado SET requested=TRUE WHERE company_key='SEPID'")
     execute("INSERT INTO repuestos_conciliaciones(tipo,detalle,created_by) VALUES ('vinculo',%s::jsonb,%s)",
             [json_value({'repuesto_id': repuesto_id, 'codigo': article['codigo']}), user_id])
@@ -144,6 +145,7 @@ def buscar(texto, limite=15):
             'subrubro_nombre': nombres.get(sub) or None,
             'controla_stock': truth(row.get('controla_stock')),
             'controla_partida': truth(row.get('controla_partida')),
+            'unidad_medida': clase_unidades(row)[1],
             'parecido': parecido,
             'ficha': fichas.get(code_key(row['codigo'])),
         })

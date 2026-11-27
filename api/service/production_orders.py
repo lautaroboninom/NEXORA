@@ -159,7 +159,8 @@ def _catalog_by_code(codes, *, lock=False):
     rows = _rows(
         """SELECT id,codigo,nombre,bejerman_codigo,activo,
                   COALESCE(tipo_articulo,'nuevo') AS tipo_articulo,
-                  bejerman_controla_stock,bejerman_controla_partida,bejerman_factor_conversion
+                  bejerman_controla_stock,bejerman_controla_partida,bejerman_factor_conversion,
+                  bejerman_tiene_um2
              FROM catalogo_repuestos
             WHERE UPPER(BTRIM(bejerman_codigo))=ANY(%s)
             ORDER BY id""" + suffix,
@@ -607,6 +608,8 @@ def _allocate_payload(order, requirements, catalog, remote_rows, *, snapshot, ho
         article = catalog[code]
         for partida, take in planned[code]:
             amount = int(take) if take == take.to_integral_value() else float(take)
+            # Una clase sin segunda unidad (Metros, Kilos) la registra en cero.
+            amount_um2 = 0 if article.get("bejerman_tiene_um2") is False else amount
             items.append({
                 "Comprobante_FechaEmision": timezone.localdate().isoformat(),
                 "Comprobante_Tipo": "SAL", "Comprobante_Letra": "",
@@ -614,7 +617,7 @@ def _allocate_payload(order, requirements, catalog, remote_rows, *, snapshot, ho
                 "Comprobante_Art_CodGen": code, "Comprobante_ArtPartida": partida,
                 "Comprobante_DescArticulo": _text(article.get("nombre") or requirement["nombre"])[:50],
                 "Comprobante_ArtCodTipo": "1", "Comprobante_ArtDeposito": DEPOSIT,
-                "Comprobante_CantidadUM1": -amount, "Comprobante_CantidadUM2": -amount,
+                "Comprobante_CantidadUM1": -amount, "Comprobante_CantidadUM2": -amount_um2,
                 "Comprobante_PrecioTotalMonLocal": 0, CAUSA_KEY: cause,
                 "Comprobante_IdOrigen": origin,
             })
@@ -626,6 +629,7 @@ def _allocate_payload(order, requirements, catalog, remote_rows, *, snapshot, ho
 def _real_stock_for_payload(payload, rows):
     """Congela UM1 y UM2 reales de cada artículo y partida de la salida."""
     wanted = defaultdict(Decimal)
+    wanted_um2 = defaultdict(Decimal)
     for item in payload:
         quantity = decimal(item.get("Comprobante_CantidadUM1"))
         if quantity >= 0:
@@ -635,6 +639,8 @@ def _real_stock_for_payload(payload, rows):
         if not key[0]:
             raise ValueError("La salida de producción no identifica el artículo.")
         wanted[key] -= quantity
+        # Sin segunda unidad (Metros, Kilos) el payload la manda en cero y no baja.
+        wanted_um2[key] -= decimal(item.get("Comprobante_CantidadUM2", quantity))
     matched = {}
     for row in rows:
         key = (code_key(row.get("articleCode")), _text(row.get("partida")))
@@ -657,8 +663,11 @@ def _real_stock_for_payload(payload, rows):
         if (code, part) not in matched:
             raise ValueError(f"Bejerman no informa el stock real de {code}, partida {part}.")
         value1, value2 = matched[(code, part)]
-        result.append({"codigo": code, "partida": part, "stock_real": str(value1),
-                       "stock_real_um2": str(value2), "cantidad_salida": str(wanted[(code, part)])})
+        row = {"codigo": code, "partida": part, "stock_real": str(value1),
+               "stock_real_um2": str(value2), "cantidad_salida": str(wanted[(code, part)])}
+        if wanted_um2[(code, part)] != wanted[(code, part)]:
+            row["cantidad_salida_um2"] = str(wanted_um2[(code, part)])
+        result.append(row)
     return result
 
 
@@ -667,10 +676,11 @@ def _real_stock_decreased(before, after):
     current = {(row["codigo"], row["partida"]): row for row in after}
     if not previous or len(previous) != len(before) or len(current) != len(after) or set(previous) != set(current):
         return False
+    # La salida en UM2 se guarda sólo si difiere de la UM1 (clases sin segunda unidad).
     return all(decimal(current[key]["stock_real"]) ==
                decimal(row["stock_real"]) - decimal(row["cantidad_salida"]) and
                decimal(current[key]["stock_real_um2"]) ==
-               decimal(row["stock_real_um2"]) - decimal(row["cantidad_salida"])
+               decimal(row["stock_real_um2"]) - decimal(row.get("cantidad_salida_um2", row["cantidad_salida"]))
                for key, row in previous.items())
 
 

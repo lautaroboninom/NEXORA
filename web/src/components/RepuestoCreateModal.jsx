@@ -12,13 +12,14 @@ import SubrubroSelect from "./SubrubroSelect";
 import { buscarArticulosBejerman } from "../lib/repuestos-api";
 import { equiposSinCubrir, hayEquiposYaAgregados, motivoEquipoCubierto } from "../lib/repuestos-equipos";
 import { norm } from "../lib/ui-helpers";
+import { normalizarUnidad, UNIDADES } from "../lib/repuestos-unidades";
 
 const Input = (props) => <input {...props} className="border rounded p-2 w-full" />;
 const subrubroBejerman = (row) => row?.subrubro
   ? `Subrubro ${row.subrubro}${row.subrubro_nombre ? ` · ${row.subrubro_nombre}` : ""}`
   : "Sin subrubro en Bejerman";
 const EMPTY_ADD_FORM = {
-  subrubro_codigo: "", nombre: "", tipo_articulo: "nuevo", nro_parte: "", estado: "",
+  subrubro_codigo: "", nombre: "", tipo_articulo: "nuevo", unidad_medida: "unidad", nro_parte: "", estado: "",
   stock_min: "", multiplicador: "", costo_valor: "", costo_moneda: "USD",
 };
 const COST_CURRENCY_OPTIONS = [{ value: "USD", label: "U$D" }, { value: "ARS", label: "$" }];
@@ -38,6 +39,8 @@ export default function RepuestoCreateModal({
   initialSubrubro = "",
   subrubroHint = "",
   initialTipoArticulo = "nuevo",
+  // "metro" cuando la solicitud pidió un largo en cm.
+  initialUnidad = "unidad",
   initialEquipos = [],
   submitLabel = "Crear repuesto",
   onCreated,
@@ -56,6 +59,7 @@ export default function RepuestoCreateModal({
   const [addForm, setAddForm] = useState(() => ({
     ...EMPTY_ADD_FORM, nombre: initialName, subrubro_codigo: initialSubrubro || "",
     tipo_articulo: initialTipoArticulo === "usado" ? "usado" : "nuevo",
+    unidad_medida: normalizarUnidad(initialUnidad),
     estado: initialEquipos.map((line) => String(line || "").trim()).filter(Boolean).join("\n"),
   }));
   const [addSaving, setAddSaving] = useState(false);
@@ -281,7 +285,7 @@ export default function RepuestoCreateModal({
     // Vinculada, la ficha toma el código y el subrubro del artículo de Bejerman.
     const payload = vinculado
       ? { bejerman_codigo: vinculado.codigo, nombre, tipo_articulo: "nuevo" }
-      : { subrubro_codigo: subrubroCodigo, nombre, tipo_articulo: addForm.tipo_articulo || "nuevo" };
+      : { subrubro_codigo: subrubroCodigo, nombre, tipo_articulo: addForm.tipo_articulo || "nuevo", unidad_medida: addForm.unidad_medida || "unidad" };
     if (canManage) {
       if (addForm.stock_min !== "") payload.stock_min = addForm.stock_min;
       if (addForm.multiplicador !== "") payload.multiplicador = addForm.multiplicador;
@@ -454,6 +458,20 @@ export default function RepuestoCreateModal({
                           ? `Queda vinculado con el artículo ${vinculado.codigo} de Bejerman: el stock se lee de allí.`
                           : "Si ya existe en Bejerman, buscalo abajo para vincularlo ahora. Si no, queda pendiente de vincular."}
                     </p>
+                  </div>
+                  <div>
+                    <label className="text-xs text-gray-500" htmlFor={`${dialogId}-unidad`}>Unidad de medida</label>
+                    {vinculado ? (
+                      <p className="p-2 text-sm">
+                        {vinculado.unidad_medida ? UNIDADES[normalizarUnidad(vinculado.unidad_medida)].etiqueta : "Según el artículo"}
+                        <span className="block text-xs text-gray-500">La define la clase del artículo en Bejerman.</span>
+                      </p>
+                    ) : (
+                      <select id={`${dialogId}-unidad`} className="border rounded p-2 w-full" value={addForm.unidad_medida}
+                        onChange={(e) => setAddForm((s) => ({ ...s, unidad_medida: e.target.value }))}>
+                        {Object.entries(UNIDADES).map(([value, unidad]) => <option key={value} value={value}>{unidad.etiqueta}</option>)}
+                      </select>
+                    )}
                   </div>
                   <div>
                     <label className="text-xs text-gray-500" htmlFor={`${dialogId}-numero-parte`}>Número de parte</label>

@@ -3,6 +3,7 @@ import { getTechnicalIntervention, saveTechnicalIntervention, submitTechnicalInt
 import { hoursTextFromMinutes, minutesFromHoursText } from "../lib/labor-hours";
 import { clearDraft, draftAction, loadDraft, mergeDraft, saveDraft } from "../lib/technical-draft";
 import { etiquetaTipoArticulo } from "../lib/repuestos-inventario";
+import { aCarga, aStock, cantidadSolicitada, esPorLargo, mostrarCantidadSolicitada, pasoDeCarga, UNIDADES_SOLICITUD } from "../lib/repuestos-unidades";
 
 // Nuevo o usado, en gris junto al nombre: dos repuestos pueden llamarse igual.
 function TipoArticulo({ item }) {
@@ -30,9 +31,20 @@ function draftStorage() {
 }
 let newItemSequence = 0;
 
+// Un repuesto que se mide por largo entra sin cantidad: hasta que se indican los cm no se guarda.
+function partWithoutLength(form) {
+  return form.items.find((item) => item.tipo === "repuesto" && esPorLargo(item.unidad_medida) && !(Number(item.cantidad_prevista) > 0)) || null;
+}
+
+function payloadProblem(form) {
+  if (minutesFromHoursText(form.horas_mano_obra) === null) return "Ingresá la mano de obra en horas, por ejemplo 1,5.";
+  const part = partWithoutLength(form);
+  return part ? `Indicá el largo en cm de «${part.descripcion}».` : "";
+}
+
 function buildPayload(form) {
   const minutes = minutesFromHoursText(form.horas_mano_obra);
-  if (minutes === null) return null;
+  if (minutes === null || partWithoutLength(form)) return null;
   return { revision: form.revision, diagnostico: form.diagnostico, minutos_estimados: minutes,
     sin_falla: form.sin_falla, observaciones: form.observaciones,
     items: form.items.map(({ id, tipo, trabajo_id, repuesto_id, cantidad_prevista, cantidad_realizada, realizado, lote_numero_serie, observaciones }) =>
@@ -108,7 +120,7 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [request, setRequest] = useState({ tipo: "repuesto", nombre: "", cantidad: 1, observaciones: "" });
+  const [request, setRequest] = useState({ tipo: "repuesto", nombre: "", cantidad: 1, unidad: "unidad", observaciones: "" });
   const [showRequest, setShowRequest] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pendingDraft, setPendingDraft] = useState(null);
@@ -131,7 +143,7 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
     const version = editVersion.current;
     if (!snapshot || !statusRef.current.dirty || version === savedVersion.current) return snapshot;
     const payload = buildPayload(snapshot);
-    if (!payload) throw new Error("Ingresá la mano de obra en horas, por ejemplo 1,5.");
+    if (!payload) throw new Error(payloadProblem(snapshot) || "Revisá la carga antes de guardarla.");
     setSaving(true);
     // keepalive: si se cierra la pestaña mientras guarda, el pedido igual termina.
     const request = saveTechnicalIntervention(ingresoId, payload, { keepalive: true });
@@ -236,7 +248,8 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
     if (dirty && form && String(form.ingreso_id) === String(ingresoId)) saveDraft(draftStorage(), ingresoId, form.revision, form);
   }, [form, dirty, ingresoId]);
   useEffect(() => {
-    if (!dirty || busy || disabled || !form?.puede_editar) return undefined;
+    // Sin el largo de un repuesto no se autoguarda: el estado lo pide y la copia local lo conserva.
+    if (!dirty || busy || disabled || !form?.puede_editar || partWithoutLength(form)) return undefined;
     const timer = setTimeout(() => {
       saveNow().catch((e) => setError(`${e.message}${e.status === 409 ? " Recargá la ficha para ver los cambios de la otra persona." : ""}`));
     }, AUTOSAVE_DELAY_MS);
@@ -269,22 +282,29 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
 
   function change(patch) { loadSequence.current += 1; editVersion.current += 1; statusRef.current.dirty = true; setForm((old) => ({ ...old, ...patch })); setDirty(true); setNotice(""); }
   function changeItem(index, patch) { change({ items: form.items.map((item, i) => i === index ? { ...item, ...patch } : item) }); }
+  // La cantidad se escribe en la unidad de carga (cm para un largo) y se guarda en la del stock.
   function changeQuantity(index, value) {
     const item = form.items[index];
-    changeItem(index, { cantidad_prevista: value,
-      realizado: item.realizado || (Number(value) > 0 && Number(item.cantidad_realizada) >= Number(value)) });
+    const stored = esPorLargo(item.unidad_medida) ? aStock(value, item.unidad_medida) : value;
+    changeItem(index, { cantidad_prevista: stored,
+      realizado: item.realizado || (Number(stored) > 0 && Number(item.cantidad_realizada) >= Number(stored)) });
   }
   function add(kind, row) {
     if (!row) return;
     const existing = form.items.findIndex((item) => item.tipo === kind && Number(item[kind === "trabajo" ? "trabajo_id" : "repuesto_id"]) === Number(row.id));
     if (existing >= 0) {
-      if (kind === "repuesto") changeItem(existing, { cantidad_prevista: Number(form.items[existing].cantidad_prevista) + 1 });
+      // Un largo no se suma de a uno: se corrige en su renglón.
+      if (kind === "repuesto" && esPorLargo(form.items[existing].unidad_medida)) setNotice(`«${row.nombre}» ya está en la lista: corregí el largo en su renglón.`);
+      else if (kind === "repuesto") changeItem(existing, { cantidad_prevista: Number(form.items[existing].cantidad_prevista) + 1 });
       return;
     }
+    const byLength = kind === "repuesto" && esPorLargo(row.unidad_medida);
     change({ items: [...form.items, { key: `new-${++newItemSequence}`, tipo: kind, trabajo_id: kind === "trabajo" ? row.id : null, repuesto_id: kind === "repuesto" ? row.id : null,
       descripcion: row.nombre, codigo: row.codigo, tipo_articulo: kind === "repuesto" ? row.tipo_articulo : null,
       requiere_lote_numero_serie: kind === "repuesto" && Boolean(row.requiere_lote_numero_serie), lote_numero_serie: "",
-      cantidad_prevista: 1, cantidad_realizada: 0, realizado: false, observaciones: "" }] });
+      unidad_medida: kind === "repuesto" ? row.unidad_medida || "unidad" : "unidad",
+      // Un repuesto que se mide por largo entra sin cantidad: el técnico indica los cm.
+      cantidad_prevista: byLength ? "" : 1, cantidad_realizada: 0, realizado: false, observaciones: "" }] });
   }
   // Antes de enviar o de pedir un alta se guarda lo pendiente; la primera vez crea la intervención.
   async function persist() {
@@ -302,7 +322,9 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
   const readOnly = !form.puede_editar;
   const locked = disabled || busy || readOnly;
   const hoursInvalid = minutesFromHoursText(form.horas_mano_obra) === null;
-  const saveStatus = saving ? "Guardando..." : dirty ? (hoursInvalid ? "Sin guardar: revisá la mano de obra" : "Cambios sin guardar") : null;
+  const missingLength = partWithoutLength(form);
+  const saveStatus = saving ? "Guardando..." : dirty ? (hoursInvalid ? "Sin guardar: revisá la mano de obra"
+    : missingLength ? "Sin guardar: indicá el largo en cm" : "Cambios sin guardar") : null;
   const alreadySent = !dirty && form.submitted_revision != null && form.submitted_revision === form.scope_revision;
   const indexedItems = form.items.map((item, index) => ({ item, index }));
   const workItems = indexedItems.filter(({ item }) => item.tipo === "trabajo");
@@ -376,7 +398,8 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
             <span className="block text-xs text-gray-500">{row.codigo}</span>
             <span className="block text-sm">{row.nombre}<TipoArticulo item={row} /></span>
             {row.equipos_asociados?.length > 0 && <span className="block text-xs text-gray-400 break-words" title={row.equipos_asociados.join("\n")}>Equipos: {equipmentSummary(row.equipos_asociados)}</span>}
-            {addedParts.has(Number(row.id)) && <span className="block text-xs text-blue-700">Ya está en la lista: suma una unidad.</span>}
+            {esPorLargo(row.unidad_medida) && <span className="block text-xs text-slate-500">Se mide por largo: se carga en cm.</span>}
+            {addedParts.has(Number(row.id)) && <span className="block text-xs text-blue-700">{esPorLargo(row.unidad_medida) ? "Ya está en la lista: corregí el largo." : "Ya está en la lista: suma una unidad."}</span>}
           </>} />
       </div>
       <p className="mt-1 text-xs text-slate-500">Los trabajos y repuestos que guardes quedan asociados a este equipo y aparecen primero en sus próximas órdenes.</p>
@@ -397,7 +420,7 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
       <section className="min-w-0 rounded border bg-white" aria-labelledby={`technical-parts-${ingresoId}`}>
         <h3 id={`technical-parts-${ingresoId}`} className="border-b bg-slate-50 px-3 py-2 font-semibold">Repuestos cambiados</h3>
         {partItems.length > 0 ? <table className="w-full table-fixed text-sm">
-          <thead><tr className="text-left text-slate-600"><th className="px-3 py-2 font-medium">Repuesto</th><th className="w-24 px-3 py-2 text-right font-medium">Cantidad</th><th className="w-20 px-3 py-2"><span className="sr-only">Acciones</span></th></tr></thead>
+          <thead><tr className="text-left text-slate-600"><th className="px-3 py-2 font-medium">Repuesto</th><th className="w-28 px-3 py-2 text-right font-medium">Cantidad</th><th className="w-20 px-3 py-2"><span className="sr-only">Acciones</span></th></tr></thead>
           <tbody>{partItems.map(({ item, index }) => <tr className="border-t align-top" key={item.id || `new-${index}`}>
             <td className="break-words p-3"><span className="block text-xs text-slate-500">{item.codigo}</span>{item.descripcion}<TipoArticulo item={item} />
               <label className="mt-2 flex items-center gap-2 text-slate-600"><input aria-label={`Instalado: ${item.descripcion}`} type="checkbox" disabled={locked} checked={item.realizado} onChange={(e) => changeItem(index, { realizado: e.target.checked, cantidad_realizada: 0 })} />Instalado</label>
@@ -408,9 +431,16 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
                   value={item.lote_numero_serie || ""} onChange={(e) => changeItem(index, { lote_numero_serie: e.target.value })}
                   placeholder={item.requiere_lote_numero_serie ? "Obligatorio al marcar Instalado" : "Cargalo cuando corresponda"} />
               </label>
-              {Number(item.cantidad_prevista) > 1 && <span className="mt-1 block text-xs text-slate-500">Para más de una unidad, separá los identificadores con una coma o un renglón.</span>}
+              {!esPorLargo(item.unidad_medida) && Number(item.cantidad_prevista) > 1 && <span className="mt-1 block text-xs text-slate-500">Para más de una unidad, separá los identificadores con una coma o un renglón.</span>}
             </td>
-            <td className="p-3"><input aria-label={`Cantidad: ${item.descripcion}`} className="w-full rounded border p-2 text-right" disabled={locked} type="number" min="0.01" step="0.01" value={item.cantidad_prevista} onChange={(e) => changeQuantity(index, e.target.value)} /></td>
+            <td className="p-3">{esPorLargo(item.unidad_medida) ? <>
+              <span className="flex items-center gap-1">
+                <input aria-label={`Largo en cm: ${item.descripcion}`} aria-invalid={!(Number(item.cantidad_prevista) > 0)} className="w-full min-w-0 rounded border p-2 text-right" disabled={locked} type="number" {...pasoDeCarga(item.unidad_medida)}
+                  value={aCarga(item.cantidad_prevista, item.unidad_medida)} onChange={(e) => changeQuantity(index, e.target.value)} placeholder="cm" />
+                <span className="text-xs text-slate-600">cm</span>
+              </span>
+              {!(Number(item.cantidad_prevista) > 0) && <span className="mt-1 block text-xs text-amber-800">Indicá el largo.</span>}
+            </> : <input aria-label={`Cantidad: ${item.descripcion}`} className="w-full rounded border p-2 text-right" disabled={locked} type="number" min="0.01" step="0.01" value={item.cantidad_prevista} onChange={(e) => changeQuantity(index, e.target.value)} />}</td>
             <td className="p-3"><button type="button" className="text-red-700 underline" aria-label={`Quitar repuesto: ${item.descripcion}`} disabled={locked} onClick={() => change({ items: form.items.filter((_, i) => i !== index) })}>Quitar</button></td>
           </tr>)}</tbody>
         </table> : <p className="p-3 text-sm text-slate-500">Agregá los repuestos que requiere la reparación.</p>}
@@ -422,19 +452,22 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
     <div className="flex flex-wrap gap-2 items-center">
       {!readOnly && <>
         <button type="button" disabled={locked || !dirty} className="border rounded px-4 py-2 disabled:opacity-50" onClick={() => run(async () => { await persist(); setNotice("Cambios guardados."); })}>Guardar ahora</button>
-        <button type="button" disabled={locked || alreadySent || pendingRequests.length > 0} className="rounded bg-blue-700 text-white px-4 py-2 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed" onClick={() => run(async () => { const saved = await persist(); const sent = await submitTechnicalIntervention(ingresoId, saved.revision); setForm(prepareForm(sent)); await onSaved?.(); setNotice("Carga enviada para revisión del presupuesto."); })}>{busy ? "Guardando..." : alreadySent ? "Enviado a presupuestar" : "Enviar a presupuestar"}</button>
+        <button type="button" disabled={locked || alreadySent || pendingRequests.length > 0 || Boolean(missingLength)} title={missingLength ? `Indicá el largo en cm de «${missingLength.descripcion}».` : undefined} className="rounded bg-blue-700 text-white px-4 py-2 disabled:bg-slate-200 disabled:text-slate-500 disabled:cursor-not-allowed" onClick={() => run(async () => { const saved = await persist(); const sent = await submitTechnicalIntervention(ingresoId, saved.revision); setForm(prepareForm(sent)); await onSaved?.(); setNotice("Carga enviada para revisión del presupuesto."); })}>{busy ? "Guardando..." : alreadySent ? "Enviado a presupuestar" : "Enviar a presupuestar"}</button>
         <button type="button" disabled={locked} className="text-blue-700 underline p-2" onClick={() => setShowRequest((value) => !value)}>Solicitar alta de trabajo o repuesto</button>
       </>}
       <button type="button" disabled={busy || dirty} className="border rounded px-4 py-2 disabled:opacity-50" title={dirty ? "Esperá a que se guarden los cambios antes de actualizar la carga." : undefined} onClick={() => run(async () => { await refreshData({ allowBusy: true }); await onSaved?.(); setNotice("Carga actualizada."); })}>Actualizar carga</button>
     </div>
     {!readOnly && pendingRequests.length > 0 && <p className="-mt-2 text-sm text-amber-900">Para enviar a presupuestar, el jefe tiene que resolver {pendingRequests.length === 1 ? "la solicitud de alta pendiente" : "las solicitudes de alta pendientes"}.</p>}
-    {showRequest && !readOnly && <form className="rounded bg-slate-50 border p-3 grid gap-3 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); run(async () => { await persist(); await requestTechnicalCatalogItem({ ...request, ingreso_id: ingresoId }); setForm(prepareForm(await getTechnicalIntervention(ingresoId))); await onSaved?.(); setRequest({ tipo: "repuesto", nombre: "", cantidad: 1, observaciones: "" }); setShowRequest(false); setNotice("Solicitud de alta enviada al jefe."); }); }}>
-      <label className="text-sm">Tipo<select className="block border rounded p-2 w-full" disabled={locked} value={request.tipo} onChange={(e) => setRequest({ ...request, tipo: e.target.value, cantidad: 1 })}><option value="repuesto">Repuesto</option><option value="trabajo">Trabajo</option></select></label>
-      {request.tipo === "repuesto" && <label className="text-sm">Cantidad<input className="block border rounded p-2 w-full" disabled={locked} type="number" min="0.01" step="0.01" value={request.cantidad} onChange={(e) => setRequest({ ...request, cantidad: e.target.value })} /></label>}
+    {showRequest && !readOnly && <form className="rounded bg-slate-50 border p-3 grid gap-3 sm:grid-cols-2" onSubmit={(e) => { e.preventDefault(); run(async () => { await persist(); await requestTechnicalCatalogItem({ ...request, ingreso_id: ingresoId }); setForm(prepareForm(await getTechnicalIntervention(ingresoId))); await onSaved?.(); setRequest({ tipo: "repuesto", nombre: "", cantidad: 1, unidad: "unidad", observaciones: "" }); setShowRequest(false); setNotice("Solicitud de alta enviada al jefe."); }); }}>
+      <label className="text-sm">Tipo<select className="block border rounded p-2 w-full" disabled={locked} value={request.tipo} onChange={(e) => setRequest({ ...request, tipo: e.target.value, cantidad: 1, unidad: "unidad" })}><option value="repuesto">Repuesto</option><option value="trabajo">Trabajo</option></select></label>
+      {request.tipo === "repuesto" && <div className="grid grid-cols-2 gap-2">
+        <label className="text-sm">Se pide por<select className="block border rounded p-2 w-full" disabled={locked} value={request.unidad} onChange={(e) => setRequest({ ...request, unidad: e.target.value, cantidad: e.target.value === "cm" ? "" : 1 })}>{UNIDADES_SOLICITUD.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
+        <label className="text-sm">{request.unidad === "cm" ? "Largo (cm)" : "Cantidad"}<input required className="block border rounded p-2 w-full" disabled={locked} type="number" min={request.unidad === "cm" ? "1" : "0.01"} step={request.unidad === "cm" ? "1" : "0.01"} value={request.cantidad} onChange={(e) => setRequest({ ...request, cantidad: e.target.value })} /></label>
+      </div>}
       <label className="text-sm">Nombre solicitado<input required className="block border rounded p-2 w-full" disabled={locked} value={request.nombre} onChange={(e) => setRequest({ ...request, nombre: e.target.value })} /></label>
       <label className="text-sm">Descripción técnica<input className="block border rounded p-2 w-full" disabled={locked} value={request.observaciones} onChange={(e) => setRequest({ ...request, observaciones: e.target.value })} /></label>
       <button type="submit" className="rounded bg-slate-700 text-white px-4 py-2" disabled={locked}>Enviar solicitud</button>
     </form>}
-    {form.solicitudes.length > 0 && <div className="text-sm space-y-2"><h3 className="font-medium">Solicitudes de catálogo</h3>{form.solicitudes.map((row) => <p key={row.id}>{row.nombre} · {row.estado}{row.respuesta ? ` · ${row.respuesta}` : ""}</p>)}</div>}
+    {form.solicitudes.length > 0 && <div className="text-sm space-y-2"><h3 className="font-medium">Solicitudes de catálogo</h3>{form.solicitudes.map((row) => <p key={row.id}>{row.nombre}{mostrarCantidadSolicitada(row) ? ` · ${cantidadSolicitada(row)}` : ""} · {row.estado}{row.respuesta ? ` · ${row.respuesta}` : ""}</p>)}</div>}
   </section>;
 }

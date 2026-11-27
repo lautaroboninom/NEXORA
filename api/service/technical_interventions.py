@@ -8,6 +8,7 @@ from django.db import connection, transaction
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 
 from . import repuestos_busqueda as busqueda
+from . import repuestos_unidades
 from .permissions import user_has_permission
 from .views.helpers import q, exec_void, exec_returning
 
@@ -195,6 +196,7 @@ def _part_option(row, rank):
     # El tipo (nuevo o usado) se muestra junto al nombre: dos fichas pueden llamarse igual.
     return dict(id=row['id'],codigo=row['codigo'],nombre=row['nombre'],tipo_articulo=row.get('tipo_articulo') or 'nuevo',
                 requiere_lote_numero_serie=bool(row.get('requiere_lote_numero_serie')),
+                unidad_medida=repuestos_unidades.normalizar(row.get('unidad_medida')),
                 equipos_asociados=_parse_equipo_lines(row['estado']),asociado=rank > 0)
 
 
@@ -208,7 +210,8 @@ def catalog_parts(ingreso, text='', limit=50, *, similar=False):
     words = busqueda.palabras(text)
     where, params = _part_words_filter(words)
     candidates = q(f"""SELECT id,codigo,nombre,estado,COALESCE(tipo_articulo,'nuevo') AS tipo_articulo,
-                             COALESCE(bejerman_controla_partida,FALSE) AS requiere_lote_numero_serie
+                             COALESCE(bejerman_controla_partida,FALSE) AS requiere_lote_numero_serie,
+                             COALESCE(unidad_medida,'unidad') AS unidad_medida
                         FROM catalogo_repuestos
                       WHERE activo AND NULLIF(BTRIM(estado),'') IS NOT NULL{where}
                       ORDER BY codigo DESC""",params) or []
@@ -216,7 +219,8 @@ def catalog_parts(ingreso, text='', limit=50, *, similar=False):
     # El orden por código se conserva entre repuestos con la misma coincidencia.
     associated = sorted((row for row in candidates if ranks[row['id']] > 0),key=lambda row: ranks[row['id']],reverse=True)
     others = q(f"""SELECT id,codigo,nombre,estado,COALESCE(tipo_articulo,'nuevo') AS tipo_articulo,
-                         COALESCE(bejerman_controla_partida,FALSE) AS requiere_lote_numero_serie
+                         COALESCE(bejerman_controla_partida,FALSE) AS requiere_lote_numero_serie,
+                         COALESCE(unidad_medida,'unidad') AS unidad_medida
                     FROM catalogo_repuestos
                   WHERE activo AND NOT (id=ANY(%s::int[])){where}
                   ORDER BY codigo DESC LIMIT %s""",[[row['id'] for row in associated],*params,limit]) or []
@@ -242,6 +246,7 @@ def _similar_parts(hints, words, limit):
     score = ' + '.join(terms)
     rows = q(f"""SELECT * FROM (SELECT id,codigo,nombre,estado,COALESCE(tipo_articulo,'nuevo') AS tipo_articulo,
                                        COALESCE(bejerman_controla_partida,FALSE) AS requiere_lote_numero_serie,
+                                       COALESCE(unidad_medida,'unidad') AS unidad_medida,
                                        {score} AS coincidencias
                                 FROM catalogo_repuestos WHERE activo) c
                  WHERE coincidencias >= %s ORDER BY coincidencias DESC,codigo DESC LIMIT 200""",
@@ -277,6 +282,7 @@ def items(ingreso_id):
                  COALESCE(w.nombre,r.nombre) AS descripcion, r.codigo,
                  CASE WHEN t.tipo='repuesto' THEN COALESCE(r.tipo_articulo,'nuevo') END AS tipo_articulo,
                  CASE WHEN t.tipo='repuesto' THEN COALESCE(r.bejerman_controla_partida,FALSE) ELSE FALSE END AS requiere_lote_numero_serie,
+                 CASE WHEN t.tipo='repuesto' THEN COALESCE(r.unidad_medida,'unidad') ELSE 'unidad' END AS unidad_medida,
                  t.cantidad_prevista, t.cantidad_realizada, t.lote_numero_serie, t.observaciones
           FROM technical_intervention_items t
           LEFT JOIN technical_work_catalog w ON w.id=t.trabajo_id
@@ -295,7 +301,7 @@ def detail(ingreso_id, user=None):
                                   notas_migracion='')
     result.update(ingreso_id=ingreso_id, diagnostico=ingreso['descripcion_problema'] or '',
                   trabajos_historicos=ingreso['trabajos_historicos'], tipo_equipo=ingreso['tipo_equipo'], items=items(ingreso_id))
-    result['solicitudes'] = q("""SELECT id,tipo,nombre,cantidad,observaciones,estado,respuesta,created_at
+    result['solicitudes'] = q("""SELECT id,tipo,nombre,cantidad,unidad,observaciones,estado,respuesta,created_at
              FROM technical_catalog_requests WHERE ingreso_id=%s ORDER BY id""", [ingreso_id]) or []
     pending = any(r['estado'] == 'pendiente' for r in result['solicitudes'])
     latest = q("SELECT estado::text FROM quotes WHERE ingreso_id=%s ORDER BY version_num DESC,id DESC LIMIT 1", [ingreso_id], one=True)
@@ -441,7 +447,13 @@ def work_text(snapshot, *, actual=False):
         if quantity <= 0:
             continue
         label = ('Reemplazo de ' if item['tipo']=='repuesto' else '') + item['descripcion']
-        quantity_text = f" (cantidad: {quantity.normalize():f})" if quantity > 1 else ''
+        # Un repuesto que se mide por largo siempre dice cuánto: «(7 cm)». Las fotos
+        # anteriores a la unidad de medida no la traen y se cuentan en unidades.
+        unit = repuestos_unidades.normalizar(item.get('unidad_medida')) if item['tipo']=='repuesto' else repuestos_unidades.UNIDAD
+        if unit == repuestos_unidades.UNIDAD:
+            quantity_text = f" (cantidad: {quantity.normalize():f})" if quantity > 1 else ''
+        else:
+            quantity_text = f" ({repuestos_unidades.texto_cantidad(quantity, unit)})"
         details = []
         if item.get('observaciones'):
             details.append(item['observaciones'])

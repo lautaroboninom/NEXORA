@@ -929,8 +929,10 @@ def _load_quote_payload(ingreso_id: int, quote_id: int | None = None):
           qi.stock_deposito, qi.stock_partida,
           ROUND(qi.qty * qi.precio_u, 2) AS subtotal,
           qi.costo_u_neto,
-          ROUND(qi.qty * COALESCE(qi.costo_u_neto,0), 2) AS costo_total_neto
+          ROUND(qi.qty * COALESCE(qi.costo_u_neto,0), 2) AS costo_total_neto,
+          COALESCE(cr.unidad_medida, 'unidad') AS unidad_medida
         FROM quote_items qi
+        LEFT JOIN catalogo_repuestos cr ON cr.id = qi.repuesto_id
         WHERE qi.quote_id=%s
         ORDER BY qi.id ASC
         """,

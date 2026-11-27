@@ -68,6 +68,19 @@ class PayloadTests(SimpleTestCase):
         self.assertEqual(payload["Art_CodMonedaPrecioProveedor"], "2")
         self.assertEqual(payload["Art_CodTipoCambioProveedor"], "DVE")
 
+    def test_una_ficha_en_metros_nace_con_la_clase_metros(self):
+        self.assertEqual(alta.clase_para_alta("metro", MODELO), "MTS")
+        payload = alta.armar_alta(MODELO, codigo="1411050", descripcion="Tubuladura", subrubro="1411", clase="MTS")
+        self.assertEqual(payload["Clase_Codigo"], "MTS")
+        # En unidades conserva la clase del modelo.
+        self.assertIsNone(alta.clase_para_alta("unidad", MODELO))
+        self.assertEqual(alta.armar_alta(MODELO, codigo="1501006", descripcion="Filtro", subrubro="1501")["Clase_Codigo"], "UNI")
+
+    def test_una_ficha_en_unidades_no_copia_un_modelo_en_metros(self):
+        with self.assertRaises(ValidationError) as ctx:
+            alta.clase_para_alta("unidad", articulo("MO002", Clase_Codigo="MTS"))
+        self.assertIn("no se cuenta en unidades", str(ctx.exception.detail))
+
     def test_ok_con_un_mensaje_en_los_datos_es_un_rechazo(self):
         motivo = "El código de moneda del precio del proveedor del artículo no puede ser vacio o nulo."
         self.assertEqual(alta.mensaje_de_rechazo({"Resultado": "OK", "DatosJSON": json.dumps(motivo)}), motivo)

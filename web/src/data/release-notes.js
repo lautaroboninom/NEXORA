@@ -2,6 +2,36 @@
 // El mensaje viaja con la versión instalada y se muestra después de iniciar sesión.
 export const RELEASE_NOTES = [
   {
+    id: "2026.11.27.1",
+    date: "2026-11-27",
+    title: "Repuestos que se miden por largo: carga en centímetros",
+    intro: "Los repuestos que se compran por metro, como las tubuladuras, se cargan en centímetros en la orden de servicio. El presupuesto y los comprobantes muestran el largo usado.",
+    sections: [
+      {
+        title: "En el diagnóstico",
+        items: [
+          "Al elegir un repuesto que se mide por largo, la cantidad se indica en centímetros. Mientras falte el largo, la carga no se guarda ni se puede enviar a presupuestar.",
+          "Si ese repuesto ya está en la lista, se corrige el largo en su renglón en lugar de sumar una unidad.",
+          "Al solicitar el alta de un repuesto que no está en el catálogo, podés pedirlo por unidades o por centímetros de largo.",
+        ],
+      },
+      {
+        title: "Al resolver una solicitud de alta",
+        items: [
+          "La solicitud muestra lo que pidió el técnico. Si vinculás un repuesto que se mide por largo y la solicitud venía en unidades, indicá cuántos centímetros se agregan a la orden.",
+          "Al crear un repuesto nuevo se elige su unidad de medida: unidades, metros o kilos.",
+        ],
+      },
+      {
+        title: "En el presupuesto, el catálogo y los comprobantes",
+        items: [
+          "El presupuesto, la orden de salida y el aviso a Cobranzas muestran el largo, por ejemplo «7 cm». El precio de estos repuestos es por metro.",
+          "En Repuestos, el stock de estos artículos se muestra en metros, igual que en Bejerman.",
+        ],
+      },
+    ],
+  },
+  {
     id: "2026.11.26.2",
     date: "2026-11-26",
     title: "Bajas de alquiler: el equipo se descuenta de la cuenta del cliente",

@@ -15,6 +15,7 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from . import repuestos_unidades
 from .delivery_orders import sync_service_release_orders_invoice_from_ingreso
 from .notifications import active_users_for_notification, emit_notification, notification_email_recipients_for_users
 from .notification_email_outbox import queue_notification_email
@@ -331,14 +332,16 @@ def _quote_items(quote_id: int | None) -> list[dict[str, Any]]:
         return []
     rows = q(
         """
-        SELECT CAST(tipo AS TEXT) AS tipo,
-               COALESCE(descripcion, '') AS descripcion,
-               qty,
-               precio_u,
-               ROUND(qty * precio_u, 2) AS subtotal
-          FROM quote_items
-         WHERE quote_id = %s
-         ORDER BY id
+        SELECT CAST(qi.tipo AS TEXT) AS tipo,
+               COALESCE(qi.descripcion, '') AS descripcion,
+               qi.qty,
+               qi.precio_u,
+               ROUND(qi.qty * qi.precio_u, 2) AS subtotal,
+               COALESCE(cr.unidad_medida, 'unidad') AS unidad_medida
+          FROM quote_items qi
+          LEFT JOIN catalogo_repuestos cr ON cr.id = qi.repuesto_id
+         WHERE qi.quote_id = %s
+         ORDER BY qi.id
         """,
         [int(quote_id)],
     ) or []
@@ -349,6 +352,7 @@ def _quote_items(quote_id: int | None) -> list[dict[str, Any]]:
             "cantidad": row.get("qty"),
             "precioUnitario": row.get("precio_u"),
             "subtotal": row.get("subtotal"),
+            "unidadMedida": repuestos_unidades.normalizar(row.get("unidad_medida")),
         }
         for row in rows
     ]
@@ -380,6 +384,22 @@ def _quantity(value: Any) -> str:
     if amount == amount.to_integral():
         return str(int(amount))
     return f"{amount:f}".rstrip("0").rstrip(".").replace(".", ",")
+
+
+def _item_quantity(row: dict[str, Any]) -> str:
+    """Cantidad de un renglón del presupuesto: un repuesto que se mide por largo dice «7 cm»."""
+    unit = repuestos_unidades.normalizar(row.get("unidadMedida"))
+    amount = _decimal_or_none(row.get("cantidad"))
+    if unit == repuestos_unidades.UNIDAD or amount is None:
+        return _quantity(row.get("cantidad"))
+    return repuestos_unidades.texto_cantidad(amount, unit)
+
+
+def _item_unit_price(row: dict[str, Any], currency: Any) -> str:
+    """Precio unitario de un renglón: en un repuesto en metros es el precio por metro."""
+    symbol = repuestos_unidades.simbolo_stock(row.get("unidadMedida"))
+    price = _money(row.get("precioUnitario"), currency)
+    return f"{price} / {symbol}" if symbol and price != "-" else price
 
 
 def _status_label(value: Any) -> str:
@@ -704,9 +724,10 @@ def _budget_item_lines(item: dict[str, Any]) -> list[str]:
         if not isinstance(row, dict):
             continue
         description = _clean(row.get("descripcion")) or "Ítem sin descripción"
+        by_length = repuestos_unidades.normalizar(row.get("unidadMedida")) != repuestos_unidades.UNIDAD
         lines.append(
-            f"- {_quantity(row.get('cantidad'))} x {description} | "
-            f"Unitario: {_money(row.get('precioUnitario'), currency)} | "
+            f"- {_item_quantity(row)} {'de' if by_length else 'x'} {description} | "
+            f"Unitario: {_item_unit_price(row, currency)} | "
             f"Subtotal: {_money(row.get('subtotal'), currency)}"
         )
     if len(rows) > 20:
@@ -814,9 +835,9 @@ def _mail_html(item: dict[str, Any], request: Any = None, actor_name: str = "") 
             continue
         item_rows.append(
             "<tr>"
-            f"<td style=\"padding:8px;border-top:1px solid #e2e8f0;text-align:center;\">{esc(_quantity(row.get('cantidad')))}</td>"
+            f"<td style=\"padding:8px;border-top:1px solid #e2e8f0;text-align:center;white-space:nowrap;\">{esc(_item_quantity(row))}</td>"
             f"<td style=\"padding:8px;border-top:1px solid #e2e8f0;\">{esc(row.get('descripcion'))}</td>"
-            f"<td style=\"padding:8px;border-top:1px solid #e2e8f0;text-align:right;white-space:nowrap;\">{esc(_money(row.get('precioUnitario'), currency))}</td>"
+            f"<td style=\"padding:8px;border-top:1px solid #e2e8f0;text-align:right;white-space:nowrap;\">{esc(_item_unit_price(row, currency))}</td>"
             f"<td style=\"padding:8px;border-top:1px solid #e2e8f0;text-align:right;white-space:nowrap;font-weight:700;\">{esc(_money(row.get('subtotal'), currency))}</td>"
             "</tr>"
         )
@@ -1036,15 +1057,15 @@ def render_service_order_billing_pdf(ingreso_id: int) -> tuple[bytes, str]:
                 continue
             budget_item_data.append(
                 [
-                    _quantity(row.get("cantidad")),
+                    _item_quantity(row),
                     Paragraph(html.escape(_clean(row.get("descripcion")) or "-"), styles["BodyText"]),
-                    _money(row.get("precioUnitario"), currency),
+                    _item_unit_price(row, currency),
                     _money(row.get("subtotal"), currency),
                 ]
             )
         budget_item_table = Table(
             budget_item_data,
-            colWidths=[15 * mm, 87 * mm, 33 * mm, 33 * mm],
+            colWidths=[18 * mm, 80 * mm, 37 * mm, 33 * mm],
             repeatRows=1,
         )
         budget_item_table.setStyle(

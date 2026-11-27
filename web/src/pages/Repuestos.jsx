@@ -35,6 +35,7 @@ import RepuestosOperaciones from "../components/RepuestosOperaciones.jsx";
 import RepuestosMovimientosTabla from "../components/RepuestosMovimientosTabla.jsx";
 import { RepuestosFiltros, RepuestosSincronizacion, RepuestoEstado, RepuestoStockResumen } from "../components/RepuestosInventario.jsx";
 import { cantidadRepuesto, getInventarioRepuestos, getRepuestosResponsables, stockRepuesto } from "../lib/repuestos-api";
+import { normalizarUnidad, UNIDADES } from "../lib/repuestos-unidades";
 import { equiposSinCubrir, hayEquiposYaAgregados, motivoEquipoCubierto } from "../lib/repuestos-equipos";
 import {
   codigoOficialRepuesto,
@@ -1993,13 +1994,23 @@ export default function Repuestos() {
                                     </div>
                                     <div>
                                       <label className="text-xs text-gray-500">Unidad de medida</label>
-                                      <Input
-                                        value={detailDraft.unidad_medida || ""}
-                                        onChange={(e) =>
-                                          updateDetalleDraft(it.id, "unidad_medida", e.target.value)
-                                        }
-                                        disabled={!canEditDetalle}
-                                      />
+                                      {it.bejerman_codigo ? (
+                                        <p className="p-2 text-sm">
+                                          {UNIDADES[normalizarUnidad(detailDraft.unidad_medida)].etiqueta}
+                                          <span className="block text-xs text-gray-500">La define la clase del artículo en Bejerman.</span>
+                                        </p>
+                                      ) : (
+                                        <select
+                                          className="border rounded p-2 w-full"
+                                          value={normalizarUnidad(detailDraft.unidad_medida)}
+                                          onChange={(e) =>
+                                            updateDetalleDraft(it.id, "unidad_medida", e.target.value)
+                                          }
+                                          disabled={!canEditDetalle}
+                                        >
+                                          {Object.entries(UNIDADES).map(([value, unidad]) => <option key={value} value={value}>{unidad.etiqueta}</option>)}
+                                        </select>
+                                      )}
                                     </div>
                                     <div>
                                       <label className="text-xs text-gray-500">Marca / fabricante</label>

@@ -8,6 +8,7 @@ import { filtrarRepuestos } from "../lib/repuestos-filtro";
 import RepuestoCreateModal from "./RepuestoCreateModal";
 import ComboInput from "./ComboInput";
 import VarianteInput from "./VarianteInput";
+import { cantidadSolicitada, esPorLargo, mostrarCantidadSolicitada, pasoDeCarga, solicitudCompatible, unidadDeCarga } from "../lib/repuestos-unidades";
 
 // El código provisional de un repuesto es el subrubro (4 dígitos) más un número (3 dígitos).
 const SUBRUBRO_CODE = /^(\d{4})\d{3}$/;
@@ -58,6 +59,8 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
   const [creatingPart, setCreatingPart] = useState(false);
   const [target, setTarget] = useState("");
   const [reason, setReason] = useState("");
+  // Cantidad que la solicitud agrega a la orden, en la unidad de carga del repuesto elegido.
+  const [quantity, setQuantity] = useState("");
   const [workName, setWorkName] = useState("");
   const [notice, setNotice] = useState("");
   const [requestsLoading, setRequestsLoading] = useState(false);
@@ -153,6 +156,14 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
     await run(() => resolve({ estado: "aprobada", catalog_id: part.id }, message));
   }
   const selectedPart = resolution?.tipo === "repuesto" && target ? parts.rows.find((row) => String(row.id) === target) : null;
+  // Si la solicitud mide lo mismo que el repuesto elegido, su cantidad se propone tal cual; si
+  // no (unidades contra un repuesto que se mide por largo, o al revés), hay que indicarla.
+  const needsQuantity = Boolean(selectedPart) && !solicitudCompatible(resolution?.unidad, selectedPart.unidad_medida);
+  useEffect(() => {
+    if (!selectedPart || !resolution) { setQuantity(""); return; }
+    setQuantity(solicitudCompatible(resolution.unidad, selectedPart.unidad_medida) ? String(Number(resolution.cantidad)) : "");
+  }, [resolution?.id, selectedPart?.id, selectedPart?.unidad_medida]);
+  const quantityPayload = selectedPart && quantity !== "" ? { cantidad: quantity, unidad: unidadDeCarga(selectedPart.unidad_medida) } : {};
   const shownParts = filteredParts.rows.slice(0, PART_ROWS_SHOWN);
   const usedRequest = USED_PART.test(resolution?.nombre || "");
   const createsPart = resolution?.tipo === "repuesto" && canCreatePart;
@@ -169,12 +180,13 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
             ? <p className="text-sm mb-2">Podés vincular un trabajo o repuesto que ya existe, o crearlo desde la misma solicitud.</p>
             : <p className="text-sm mb-2">Podés crear un trabajo desde la solicitud o vincular uno existente. Para un repuesto nuevo, <a className="text-blue-700 underline" href="/catalogo/repuestos" target="_blank" rel="noreferrer">abrí el catálogo de repuestos</a>, crealo y luego vinculalo.</p>}
           {!pendingRequests.length && <p className="text-sm text-slate-600">No hay solicitudes de alta pendientes.</p>}
-          <ul className="text-sm space-y-2">{pendingRequests.map((row) => <li key={row.id} className="border rounded p-3 flex flex-wrap justify-between gap-2"><span><Link className="text-blue-700 underline" to={`/ingresos/${row.ingreso_id}?tab=diagnostico`}>OS {String(row.ingreso_id).padStart(5, "0")}</Link> · {row.tipo}: {row.nombre}{row.tipo === "repuesto" && Number(row.cantidad) > 1 && ` · cantidad ${row.cantidad}`}{row.solicitante_nombre && <span className="block text-slate-600">Solicitante: {row.solicitante_nombre}</span>}{row.observaciones && <span className="block text-slate-600">{row.observaciones}</span>}</span><button type="button" disabled={busy} className="text-blue-700 underline" onClick={() => { setResolution(row); setTarget(""); setSearch(""); setWorkName(row.nombre); setReason(""); setNotice(""); }}>Resolver solicitud</button></li>)}</ul>
+          <ul className="text-sm space-y-2">{pendingRequests.map((row) => <li key={row.id} className="border rounded p-3 flex flex-wrap justify-between gap-2"><span><Link className="text-blue-700 underline" to={`/ingresos/${row.ingreso_id}?tab=diagnostico`}>OS {String(row.ingreso_id).padStart(5, "0")}</Link> · {row.tipo}: {row.nombre}{mostrarCantidadSolicitada(row) && ` · ${cantidadSolicitada(row)}`}{row.solicitante_nombre && <span className="block text-slate-600">Solicitante: {row.solicitante_nombre}</span>}{row.observaciones && <span className="block text-slate-600">{row.observaciones}</span>}</span><button type="button" disabled={busy} className="text-blue-700 underline" onClick={() => { setResolution(row); setTarget(""); setSearch(""); setWorkName(row.nombre); setReason(""); setNotice(""); }}>Resolver solicitud</button></li>)}</ul>
           {resolution && <div ref={resolutionForm} className="mt-3 rounded-lg border border-blue-200 bg-blue-50 p-4 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <p className="font-semibold">Resolver solicitud de {resolution.tipo} «{resolution.nombre}» · <Link className="text-blue-700 underline" to={`/ingresos/${resolution.ingreso_id}?tab=diagnostico`}>OS {String(resolution.ingreso_id).padStart(5, "0")}</Link></p>
                 {(resolution.solicitante_nombre || resolution.observaciones) && <p className="text-sm text-slate-600">{resolution.solicitante_nombre && `Solicitante: ${resolution.solicitante_nombre}`}{resolution.solicitante_nombre && resolution.observaciones && " · "}{resolution.observaciones}</p>}
+                {resolution.tipo === "repuesto" && <p className="text-sm text-slate-600">Pide {cantidadSolicitada(resolution)}.</p>}
               </div>
               <button type="button" disabled={busy} className="border rounded bg-white px-3 py-2 text-sm" onClick={() => setResolution(null)}>Cancelar</button>
             </div>
@@ -186,7 +198,7 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
                 <p className="text-xs text-slate-600">Se agrega al catálogo con este nombre. Podés corregirlo antes de aprobar.</p>
                 <button disabled={busy || !workName.trim()} className="mt-auto self-start bg-blue-700 text-white rounded px-3 py-2 text-sm disabled:opacity-50">Crear trabajo y agregarlo a la orden</button>
               </form>}
-              <form className="rounded border bg-white p-3 flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); run(() => resolve({ estado: "aprobada", catalog_id: Number(target) })); }}>
+              <form className="rounded border bg-white p-3 flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); run(() => resolve({ estado: "aprobada", catalog_id: Number(target), ...quantityPayload })); }}>
                 <h4 className="font-medium">{resolution.tipo === "trabajo" ? "2. Usar un trabajo que ya existe" : "1. Vincular un repuesto del catálogo"}</h4>
                 {resolution.tipo === "trabajo" ? <>
                   <label className="text-sm font-medium">Trabajo del catálogo<select required className="block w-full border rounded p-2 mt-1 font-normal" value={target} onChange={(e) => setTarget(e.target.value)} disabled={busy}><option value="">Seleccionar trabajo existente</option>{options.map((row) => <option key={row.id} value={row.id}>{row.nombre}</option>)}</select></label>
@@ -214,6 +226,7 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
                             className={`block w-full text-left px-3 py-2 text-sm ${selected ? "bg-blue-100 font-medium" : "hover:bg-slate-50"}`}>
                             {row.codigo && <span className="font-mono">{row.codigo} · </span>}{row.nombre}
                             {row.tipo_articulo === "usado" && <span className="ml-2 rounded bg-slate-100 px-1 text-xs text-slate-700">usado</span>}
+                            {esPorLargo(row.unidad_medida) && <span className="ml-2 rounded bg-sky-100 px-1 text-xs text-sky-800">por largo (cm)</span>}
                             {row.asociado && <span className="ml-2 rounded bg-green-100 px-1 text-xs text-green-800">de este equipo</span>}
                           </button></li>;
                         })}
@@ -225,8 +238,12 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
                       </p>
                     </>}
                   <p className="text-sm">{selectedPart ? <>Elegido: <strong>{selectedPart.codigo ? `${selectedPart.codigo} · ` : ""}{selectedPart.nombre}</strong></> : <span className="text-slate-600">Tocá un repuesto de la lista para elegirlo.</span>}</p>
+                  {selectedPart && <label className="text-sm font-medium">{esPorLargo(selectedPart.unidad_medida) ? "Largo para la orden (cm)" : "Cantidad para la orden"}
+                    <input type="number" required={needsQuantity} {...pasoDeCarga(selectedPart.unidad_medida)} className="block w-40 border rounded p-2 mt-1 font-normal" value={quantity} disabled={busy} onChange={(e) => setQuantity(e.target.value)} />
+                    {needsQuantity && <span className="mt-1 block text-xs font-normal text-amber-800">La solicitud pide {cantidadSolicitada(resolution)} y este repuesto {esPorLargo(selectedPart.unidad_medida) ? "se mide por largo: indicá los centímetros." : "se cuenta por unidades: indicá la cantidad."}</span>}
+                  </label>}
                 </>}
-                <button disabled={busy || !target} className="mt-auto self-start bg-blue-700 text-white rounded px-3 py-2 text-sm disabled:opacity-50">Vincular y agregar a la orden</button>
+                <button disabled={busy || !target || (needsQuantity && !(Number(quantity) > 0))} className="mt-auto self-start bg-blue-700 text-white rounded px-3 py-2 text-sm disabled:opacity-50">Vincular y agregar a la orden</button>
               </form>
               {createsPart && <div className="rounded border bg-white p-3 flex flex-col gap-3">
                 <h4 className="font-medium">2. Crear un repuesto nuevo</h4>
@@ -244,6 +261,7 @@ export default function TechnicalCatalogAdmin({ onUpdated }) {
           </div>}
           {creatingPart && createsPart && <RepuestoCreateModal canManage canEditCost={canEditPartCost}
             initialName={resolution.nombre} initialTipoArticulo={usedRequest ? "usado" : "nuevo"}
+            initialUnidad={resolution.unidad === "cm" ? "metro" : "unidad"}
             initialEquipos={resolution.equipo ? [resolution.equipo] : []}
             initialSubrubro={suggestedFrom ? SUBRUBRO_CODE.exec(suggestedFrom.codigo)[1] : ""}
             subrubroHint={suggestedFrom ? `Sugerido según «${suggestedFrom.nombre}» (${suggestedFrom.codigo}), un repuesto parecido. Cambialo si no corresponde.` : ""}

@@ -18,6 +18,7 @@ from typing import Any
 
 from django.utils import timezone
 
+from . import repuestos_unidades
 from .notification_email_outbox import queue_notification_email
 from .notifications import (
     active_users_for_notification,
@@ -100,8 +101,10 @@ def _repuestos(ingreso_id: int) -> list[dict[str, Any]]:
     return (
         q(
             """
-            SELECT qi.descripcion, qi.qty, COALESCE(qi.repuesto_codigo,'') AS codigo
+            SELECT qi.descripcion, qi.qty, COALESCE(qi.repuesto_codigo,'') AS codigo,
+                   COALESCE(cr.unidad_medida,'unidad') AS unidad_medida
               FROM quote_items qi
+              LEFT JOIN catalogo_repuestos cr ON cr.id = qi.repuesto_id
              WHERE qi.quote_id = (
                      SELECT id
                        FROM quotes
@@ -131,7 +134,13 @@ def _detalle(context: dict[str, Any], repuestos: list[dict[str, Any]]) -> list[s
         for item in repuestos:
             codigo = _clean(item.get("codigo"))
             prefijo = f"[{codigo}] " if codigo else ""
-            lines.append(f"- {_qty(item.get('qty'))} x {prefijo}{_clean(item.get('descripcion'))}")
+            unidad = repuestos_unidades.normalizar(item.get("unidad_medida"))
+            if unidad == repuestos_unidades.UNIDAD:
+                cantidad = f"{_qty(item.get('qty'))} x"
+            else:
+                # Un repuesto que se mide por largo: «7 cm de …».
+                cantidad = f"{repuestos_unidades.texto_cantidad(item.get('qty') or 0, unidad)} de"
+            lines.append(f"- {cantidad} {prefijo}{_clean(item.get('descripcion'))}")
     else:
         lines.append("El presupuesto no lleva repuestos cargados.")
     return lines

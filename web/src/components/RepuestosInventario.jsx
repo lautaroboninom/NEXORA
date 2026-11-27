@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { RefreshCw, Search, X } from "lucide-react";
 import { cantidadRepuesto, getSincronizacionRepuestos, solicitarSincronizacionRepuestos, stockRepuesto } from "../lib/repuestos-api";
 import { esRepuestoUsado, etiquetaDeposito } from "../lib/repuestos-inventario.js";
+import { simboloStock } from "../lib/repuestos-unidades.js";
 import ComboInput from "./ComboInput";
 
 const fecha = (value) => value ? new Date(value).toLocaleString("es-AR") : "Sin sincronizar";
@@ -87,12 +88,15 @@ export function RepuestoStockResumen({ item, deposito = "", compact = false }) {
   if (!usado && (!item.bejerman_vinculado || item.controla_stock === false)) return <span className="text-xs text-slate-500">{item.controla_stock === false ? "Sin control de stock" : "Vinculá un código para consultar el stock legal"}</span>;
   if (usado && deposito && deposito !== "TALLER") return <span className="text-xs text-slate-500">Los usados están en el taller</span>;
   const ajuste = Number(value.ajuste_pendiente || 0);
+  // El stock va en su unidad: «30 m» o «2,5 kg»; en unidades, sólo el número.
+  const simbolo = simboloStock(item.unidad_medida);
+  const conUnidad = (cantidad) => { const texto = cantidadRepuesto(cantidad); return simbolo && texto !== "—" ? `${texto} ${simbolo}` : texto; };
   return <div className={`grid grid-cols-3 gap-2 ${compact ? "text-xs" : "text-sm"}`}>
-    <div><div className="text-xs text-slate-500">{usado ? "Taller" : `Legal${deposito ? ` ${etiquetaDeposito(deposito)}` : ""}`}</div><div className="font-semibold tabular-nums text-slate-700">{cantidadRepuesto(usado ? value.stock_local : value.stock_bejerman)}</div></div>
-    <div><div className="text-xs text-slate-500">Reservado</div><div className="font-semibold tabular-nums text-slate-700">{cantidadRepuesto(value.reservado_nexora)}</div></div>
-    <div><div className="text-xs text-slate-500">Disponible</div><div className={`font-bold tabular-nums ${disponible != null && Number(disponible) <= 0 ? "text-amber-800" : "text-emerald-700"}`}>{cantidadRepuesto(disponible)}</div></div>
-    {Number(value.consumo_pendiente || 0) !== 0 && <div className="col-span-3 text-xs text-amber-800">Salida pendiente en Bejerman: {cantidadRepuesto(value.consumo_pendiente)}</div>}
-    {ajuste !== 0 && <div className="col-span-3 text-xs text-amber-800">Ajuste por conteo pendiente en Bejerman: {ajuste > 0 ? "+" : ""}{cantidadRepuesto(ajuste)}</div>}
-    {Number(value.comprometido_bejerman || 0) !== 0 && <div className="col-span-3 text-xs text-slate-500">Comprometido en Bejerman: {cantidadRepuesto(value.comprometido_bejerman)}</div>}
+    <div><div className="text-xs text-slate-500">{usado ? "Taller" : `Legal${deposito ? ` ${etiquetaDeposito(deposito)}` : ""}`}</div><div className="font-semibold tabular-nums text-slate-700">{conUnidad(usado ? value.stock_local : value.stock_bejerman)}</div></div>
+    <div><div className="text-xs text-slate-500">Reservado</div><div className="font-semibold tabular-nums text-slate-700">{conUnidad(value.reservado_nexora)}</div></div>
+    <div><div className="text-xs text-slate-500">Disponible</div><div className={`font-bold tabular-nums ${disponible != null && Number(disponible) <= 0 ? "text-amber-800" : "text-emerald-700"}`}>{conUnidad(disponible)}</div></div>
+    {Number(value.consumo_pendiente || 0) !== 0 && <div className="col-span-3 text-xs text-amber-800">Salida pendiente en Bejerman: {conUnidad(value.consumo_pendiente)}</div>}
+    {ajuste !== 0 && <div className="col-span-3 text-xs text-amber-800">Ajuste por conteo pendiente en Bejerman: {ajuste > 0 ? "+" : ""}{conUnidad(ajuste)}</div>}
+    {Number(value.comprometido_bejerman || 0) !== 0 && <div className="col-span-3 text-xs text-slate-500">Comprometido en Bejerman: {conUnidad(value.comprometido_bejerman)}</div>}
   </div>;
 }

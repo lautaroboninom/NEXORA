@@ -7,6 +7,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from . import repuestos_unidades
 from .bejerman_sdk import BejermanSDKClient
 from .repuestos_bejerman_sync import code_key, fetch_stock, publish_stock
 from .repuestos_compras import lookup_repuestos_stock_document
@@ -40,7 +41,18 @@ def disabled_message(operation):
     return 'La emisión de movimientos de repuestos está deshabilitada en este entorno.'
 
 
-def movement_payload(operation, deposit, items):
+def second_unit_flags(items):
+    """Por repuesto, si la clase de su artículo tiene segunda unidad (None si no se leyó)."""
+    ids = sorted({int(item['repuesto_id']) for item in items if item.get('repuesto_id')})
+    if not ids:
+        return {}
+    rows = query('SELECT id,bejerman_tiene_um2 FROM catalogo_repuestos WHERE id=ANY(%s)', [ids]) or []
+    return {int(row['id']): row.get('bejerman_tiene_um2') for row in rows}
+
+
+def movement_payload(operation, deposit, items, um2=None):
+    """Comprobante de stock del movimiento. `um2` indica, por repuesto, si la clase de su
+    artículo tiene segunda unidad: una clase sin ella (Metros, Kilos) la registra en cero."""
     inbound = operation['tipo'] in INBOUND_TYPES
     origin = f"NEXORA-REP-{operation['id']}-{'ENT' if inbound else 'SAL'}-{deposit}"
     # Identidad propia por depósito: dos SAL de la misma aprobación no comparten
@@ -50,6 +62,7 @@ def movement_payload(operation, deposit, items):
     payload = []
     for item in items:
         quantity = decimal(item['cantidad']) * sign
+        tiene_um2 = (um2 or {}).get(int(item['repuesto_id'])) if item.get('repuesto_id') else None
         payload.append({
             'Comprobante_FechaEmision': timezone.localdate().isoformat(),
             'Comprobante_Tipo': 'ENT' if inbound else 'SAL',
@@ -57,7 +70,8 @@ def movement_payload(operation, deposit, items):
             'Comprobante_Art_CodGen': item['codigo'], 'Comprobante_ArtCodTipo': '1',
             'Comprobante_ArtPartida': item.get('partida') or '',
             'Comprobante_ArtDeposito': deposit,
-            'Comprobante_CantidadUM1': float(quantity), 'Comprobante_CantidadUM2': float(quantity),
+            'Comprobante_CantidadUM1': float(quantity),
+            'Comprobante_CantidadUM2': float(repuestos_unidades.cantidad_um2(quantity, tiene_um2)),
             'Comprobante_PrecioTotalMonLocal': 0,
             CAUSA_KEY: movement_cause(operation),
             'Comprobante_IdOrigen': origin,
@@ -66,7 +80,7 @@ def movement_payload(operation, deposit, items):
 
 
 def check_conversion_factor(operation, items):
-    """El payload informa UM2 = UM1: sólo es correcto con factor de conversión 1.
+    """El payload informa UM2 = UM1 (o cero sin segunda unidad): sólo es correcto con factor 1.
 
     Un ajuste por conteo exige el factor leído del maestro; un consumo de
     presupuesto conserva el comportamiento anterior mientras no se conozca.
@@ -257,7 +271,7 @@ def _process_operation_locked(operation_id, *, client=None, reader=None):
             document = response['documents'].get(deposit) or {}
             if document.get('status') == 'confirmed':
                 continue
-            origin, proposed = movement_payload(operation, deposit, items)
+            origin, proposed = movement_payload(operation, deposit, items, um2=second_unit_flags(items))
             payload = document.get('payload') or proposed
             sent = document.get('status') in ('sending', 'uncertain')
             try:

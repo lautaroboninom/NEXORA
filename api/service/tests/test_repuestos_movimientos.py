@@ -39,6 +39,17 @@ class RepuestosMovementEvidenceTests(SimpleTestCase):
         _origin, payload = movement_payload({"id": 13, "tipo": "reversion"}, "VAL", [item()])
         self.assertTrue(verify_evidence([evidence(origin="NEXORA-REP-13-ENT-VAL", document_type="ENT", quantity=2, quantity_um2=2)], payload))
 
+    def test_article_without_second_unit_sends_and_expects_zero_um2(self):
+        # Las clases Metros y Kilos no tienen segunda unidad: Bejerman la registra en cero.
+        cm = {**item(), "cantidad": "0.07"}
+        _origin, payload = movement_payload({"id": 12, "tipo": "consumo"}, "VAL", [cm], um2={1: False})
+        self.assertEqual((payload[0]["Comprobante_CantidadUM1"], payload[0]["Comprobante_CantidadUM2"]), (-0.07, 0.0))
+        self.assertTrue(verify_evidence([evidence(quantity=-0.07, quantity_um2=0)], payload))
+        with self.assertRaises(ValueError):
+            verify_evidence([evidence(quantity=-0.07, quantity_um2=-0.07)], payload)
+        _origin, unknown = movement_payload({"id": 12, "tipo": "consumo"}, "VAL", [item()], um2={})
+        self.assertEqual(unknown[0]["Comprobante_CantidadUM2"], -2.0)
+
     def test_wrong_sign_second_unit_or_multiple_headers_are_not_success(self):
         _origin, payload = movement_payload({"id": 12, "tipo": "consumo"}, "VAL", [item()])
         for rows in ([evidence(quantity=2)], [evidence(quantity_um2=-1)],
@@ -51,6 +62,8 @@ class RepuestosMovementEvidenceTests(SimpleTestCase):
 class RepuestosMovementRetryTests(SimpleTestCase):
     def _run(self, operation, *, client, lookup, reversal=None):
         def query(sql, *args, **kwargs):
+            if "production_component_guards" in sql:
+                return {"existe": False}
             if "id<>%s" in sql:
                 return []
             if "origen_operacion_id=%s" in sql:
@@ -69,6 +82,7 @@ class RepuestosMovementRetryTests(SimpleTestCase):
              patch("service.repuestos_movimientos.query", side_effect=query), \
              patch("service.repuestos_movimientos.save_operation", side_effect=save), \
              patch("service.repuestos_movimientos.lookup_repuestos_stock_document", side_effect=lookup), \
+             patch("service.repuestos_movimientos.production_reservations", return_value={}), \
              patch("service.repuestos_movimientos.fetch_stock", return_value=[
                  {"articleCode": "1501001", "partida": "", "availableQuantity": 10, "realQuantity": 10}
              ]), patch("service.repuestos_movimientos.publish_stock"):
@@ -120,6 +134,8 @@ class RepuestosAjusteConteoTests(SimpleTestCase):
 
     def _run(self, operation, factor="1"):
         def query(sql, *args, **kwargs):
+            if "production_component_guards" in sql:
+                return {"existe": False}
             if "bejerman_factor_conversion" in sql:
                 return [{"id": 1, "bejerman_codigo": "1501001", "bejerman_factor_conversion": factor}]
             if "FOR UPDATE" in sql:

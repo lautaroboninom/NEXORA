@@ -22,6 +22,7 @@ from .bejerman_sdk import (
     _json_param,
     records_from_response,
 )
+from . import repuestos_unidades
 from .repuestos_bejerman_reader import validate_repuestos_environment
 from .repuestos_bejerman_sync import code_key, factor_conversion, truth
 from .repuestos_stock import execute, json_value, query, stock_lock
@@ -116,13 +117,34 @@ def resumen_modelo(record):
     }
 
 
-def armar_alta(modelo, *, codigo, descripcion, subrubro):
+def clase_para_alta(unidad_ficha, modelo):
+    """Clase del artículo nuevo según la unidad de la ficha.
+
+    Un repuesto en metros (o en kilos) nace con esa clase aunque el modelo se cuente en
+    unidades; uno en unidades conserva la clase del modelo, que no puede medirse de otra
+    forma. None significa «la del modelo»."""
+    unidad = repuestos_unidades.normalizar(unidad_ficha)
+    if unidad in repuestos_unidades.CLASE_POR_UNIDAD:
+        return repuestos_unidades.CLASE_POR_UNIDAD[unidad]
+    clase_modelo = _texto(modelo.get('Clase_Codigo'))
+    if repuestos_unidades.desde_clase(clase_modelo) != repuestos_unidades.UNIDAD:
+        raise ValidationError(
+            f'El artículo modelo tiene la clase «{clase_modelo}», que no se cuenta en unidades. '
+            'Elegí otro modelo o cambiá la unidad de medida de la ficha.'
+        )
+    return None
+
+
+def armar_alta(modelo, *, codigo, descripcion, subrubro, clase=None):
     """Ficha completa para AltaArticulo: los datos fiscales y de stock salen del modelo.
 
     Los valores se mandan tal como los devuelve Bejerman (el código de proveedor viene
-    alineado con espacios) y los campos vacíos del modelo se omiten.
+    alineado con espacios) y los campos vacíos del modelo se omiten. Con `clase`, el
+    artículo nace con esa clase de unidades en vez de la del modelo.
     """
     payload = {key: value for key, value in modelo.items() if key not in CAMPOS_PROPIOS and value is not None}
+    if clase:
+        payload['Clase_Codigo'] = clase
     # Bejerman exige la moneda del precio del proveedor aunque los artículos cargados a mano
     # no la tengan: se usa la del precio base, igual que el seed de TEST.
     for proveedor, base in (('Art_CodMonedaPrecioProveedor', 'Art_CodMonedaPrecioBase'),
@@ -157,7 +179,7 @@ def _ficha(repuesto_id, *, bloquear=False):
     row = query(
         "SELECT cr.id,cr.codigo,cr.nombre,cr.activo,cr.bejerman_codigo,cr.subrubro_codigo,"
         "COALESCE(cr.tipo_articulo,'nuevo') AS tipo_articulo,sr.nombre AS subrubro_nombre,"
-        "sr.fuente AS subrubro_fuente "
+        "sr.fuente AS subrubro_fuente,COALESCE(cr.unidad_medida,'unidad') AS unidad_medida "
         "FROM catalogo_repuestos cr LEFT JOIN repuestos_subrubros sr ON sr.codigo=cr.subrubro_codigo "
         "WHERE cr.id=%s" + (" FOR UPDATE OF cr" if bloquear else ""),
         [repuesto_id], one=True,
@@ -207,6 +229,7 @@ def previsualizar(repuesto_id, modelo_codigo, user_id):
             'descripcion': ' '.join(_texto(ficha['nombre']).split())[:LARGO_DESCRIPCION],
             'subrubro': ficha['subrubro_codigo'],
             'subrubro_nombre': ficha['subrubro_nombre'],
+            'unidad_medida': ficha.get('unidad_medida'),
         },
         'largo_descripcion': LARGO_DESCRIPCION,
     }
@@ -219,6 +242,8 @@ def previsualizar(repuesto_id, modelo_codigo, user_id):
     if not modelo:
         raise ValidationError(f'No existe en Bejerman un artículo con el código {modelo_codigo}.')
     out['modelo'] = resumen_modelo(modelo)
+    # La clase con que nacerá el artículo: la de la unidad de la ficha o la del modelo.
+    out['nuevo']['clase'] = clase_para_alta(ficha.get('unidad_medida'), modelo) or out['modelo']['campos'].get('clase')
     return out
 
 
@@ -262,12 +287,16 @@ def _vincular(alta_id, repuesto_id, record, user_id):
             _cerrar(alta_id, 'confirmado', aviso)
             return 'confirmado', aviso
         subrubro = _texto(record.get('Art_CodDefinible2')) or ficha['subrubro_codigo']
+        # La segunda unidad de la clase la completa la sincronización que se pide abajo.
+        clase = _texto(record.get('Clase_Codigo')) or None
         execute('UPDATE catalogo_repuestos SET bejerman_codigo=%s,bejerman_descripcion=%s,'
                 'bejerman_controla_stock=%s,bejerman_controla_partida=%s,subrubro_codigo=%s,'
-                'bejerman_factor_conversion=%s,updated_at=NOW() WHERE id=%s',
+                'bejerman_factor_conversion=%s,bejerman_clase=%s,unidad_medida=COALESCE(%s,unidad_medida),'
+                'bejerman_tiene_um2=NULL,updated_at=NOW() WHERE id=%s',
                 [codigo, _texto(record.get('Art_DescripcionGeneral')), truth(record.get('Art_ControlaStock')),
                  truth(record.get('Art_StockPorPartida')), subrubro,
-                 factor_conversion(record.get('Art_FactorConversion')), repuesto_id])
+                 factor_conversion(record.get('Art_FactorConversion')), clase,
+                 repuestos_unidades.desde_clase(clase) if clase else None, repuesto_id])
         execute("INSERT INTO repuestos_cambios(repuesto_id,codigo,accion,nombre_prev,nombre_new,nota,created_by) "
                 "VALUES (%s,%s,'alta_bejerman',%s,%s,%s,%s)",
                 [repuesto_id, ficha['codigo'], ficha['nombre'], ficha['nombre'],
@@ -326,7 +355,8 @@ def crear(repuesto_id, data, user_id):
         if huella_modelo(modelo) != huella:
             raise ValidationError('El artículo modelo cambió en Bejerman: buscalo de nuevo y revisá sus datos.')
         payload = armar_alta(modelo, codigo=ficha['codigo'], descripcion=descripcion,
-                             subrubro=ficha['subrubro_codigo'])
+                             subrubro=ficha['subrubro_codigo'],
+                             clase=clase_para_alta(ficha.get('unidad_medida'), modelo))
         alta = query(
             "INSERT INTO repuestos_altas_bejerman(repuesto_id,codigo,modelo_codigo,descripcion,payload,estado,created_by) "
             "VALUES (%s,%s,%s,%s,%s::jsonb,'enviando',%s) RETURNING id",

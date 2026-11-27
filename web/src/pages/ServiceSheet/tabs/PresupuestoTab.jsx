@@ -12,6 +12,7 @@ import { normalizeRole } from "../../../lib/authz";
 import { can, PERMISSION_CODES } from "../../../lib/permissions";
 import { formatDateTime as formatDateTimeHelper, isDemoReturn, isMgOwned } from "../../../lib/ui-helpers";
 import { etiquetaTipoArticulo } from "../../../lib/repuestos-inventario";
+import { aCarga, aStock, esPorLargo, simboloStock } from "../../../lib/repuestos-unidades";
 import {
   getQuote,
   postQuoteItem,
@@ -131,6 +132,20 @@ function Section({ title, actions, children }) {
   );
 }
 
+// Cantidad del renglón: un repuesto que se mide por largo se escribe en cm y se guarda en metros.
+function QuantityInput({ value, unidad, onChange, onBlur, onKeyDown, disabled }) {
+  if (!esPorLargo(unidad)) {
+    return <input type="number" step="0.01" className="border rounded p-1 w-24 text-right" value={value} onChange={(e) => onChange(e.target.value)} onBlur={onBlur} onKeyDown={onKeyDown} disabled={disabled} />;
+  }
+  return (
+    <span className="inline-flex items-center gap-1">
+      <input type="number" step="1" min="1" aria-label="Largo en cm" placeholder="cm" className="border rounded p-1 w-20 text-right"
+        value={aCarga(value, unidad)} onChange={(e) => onChange(aStock(e.target.value, unidad))} onBlur={onBlur} onKeyDown={onKeyDown} disabled={disabled} />
+      <span className="text-xs text-slate-600">cm</span>
+    </span>
+  );
+}
+
 function StockAssignment({ item, deposito, partida, disabled, onDepositChange, onPartidaChange, onBlur }) {
   const stock = item.stock;
   // Los usados no existen en Bejerman: su único depósito es el taller de NEXORA.
@@ -231,7 +246,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
   const [quoteNotice, setQuoteNotice] = useState("");
   const [quoteWarning, setQuoteWarning] = useState("");
 
-  const [nuevoRep, setNuevoRep] = useState({ repuesto_id: "", repuesto_codigo: "", descripcion: "", qty: "1", stock_deposito: "VAL", stock_partida: "", costo_u_neto: "", multiplicador: null, precio_u: "" });
+  const [nuevoRep, setNuevoRep] = useState({ repuesto_id: "", repuesto_codigo: "", descripcion: "", qty: "1", unidad_medida: "unidad", stock_deposito: "VAL", stock_partida: "", costo_u_neto: "", multiplicador: null, precio_u: "" });
   const [manoObraStr, setManoObraStr] = useState("");
   const equipoHints = buildEquipoHints(data);
   const currentQuoteId = Number(quote?.current_quote_id ?? quote?.quote_id ?? 0) || null;
@@ -650,6 +665,9 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
       repuesto_codigo: rep?.codigo || "",
       repuesto_id: rep?.id ? String(rep.id) : "",
       descripcion: rep?.nombre ? rep.nombre : s.descripcion,
+      // Un repuesto que se mide por largo entra sin cantidad: se indican los cm.
+      unidad_medida: rep?.unidad_medida || "unidad",
+      qty: esPorLargo(rep?.unidad_medida) ? "" : (s.qty === "" ? "1" : s.qty),
       stock: rep?.stock || (rep?.stock_depositos ? rep : null),
       stock_partida: "",
       costo_u_neto: rep?.costo_ars != null ? String(rep.costo_ars) : s.costo_u_neto,
@@ -1006,6 +1024,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     const puAuto = calcPrecioDesdeCosto(costo, multiplicador);
     const pu = (puRaw == null || puRaw === "") ? puAuto : parseOptionalNumber(puRaw);
     if (!nuevoRep.descripcion.trim()) { setQErr("Descripción requerida"); return; }
+    if (esPorLargo(nuevoRep.unidad_medida) && !(qty > 0)) { setQErr("Indicá el largo en cm."); return; }
     if (qty == null || Number.isNaN(qty)) { setQErr("Cantidad inválida"); return; }
     if (pu != null && (Number.isNaN(pu) || pu < 0)) { setQErr("Precio inválido"); return; }
     if (multiplicador != null && (Number.isNaN(multiplicador) || multiplicador < 0)) { setQErr("Multiplicador inv\u00e1lido"); return; }
@@ -1024,7 +1043,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
     try {
       setQErr("");
       await queueQuoteWrite(async () => setQuote(await postQuoteItem(id, payload)));
-      setNuevoRep({ repuesto_id: "", repuesto_codigo: "", descripcion: "", qty: "1", stock_deposito: "VAL", stock_partida: "", costo_u_neto: "", multiplicador: null, precio_u: "" });
+      setNuevoRep({ repuesto_id: "", repuesto_codigo: "", descripcion: "", qty: "1", unidad_medida: "unidad", stock_deposito: "VAL", stock_partida: "", costo_u_neto: "", multiplicador: null, precio_u: "" });
     } catch (e) {
       setQErr(e?.message || "No se pudo agregar el artículo");
     }
@@ -1230,12 +1249,10 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                           </div>
                         </td>
                         <td className="p-2">
-                          <input
-                            type="number"
-                            step="0.01"
-                            className="border rounded p-1 w-24 text-right"
+                          <QuantityInput
+                            unidad={it.unidad_medida}
                             value={getItemValue(it, "qty")}
-                            onChange={(e) => updateItemDraft(it.id, { qty: e.target.value })}
+                            onChange={(value) => updateItemDraft(it.id, { qty: value })}
                             onBlur={() => { void commitItemDraft(it); }}
                             onKeyDown={(e) => {
                               if (e.key === "Enter") {
@@ -1318,6 +1335,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                             }}
                             disabled={isReadOnlyQuote || repairBonusActive}
                           />
+                          {simboloStock(it.unidad_medida) ? <div className="text-xs text-slate-500">por {simboloStock(it.unidad_medida)}</div> : null}
                         </td>
                         <td className="p-2 text-right">{money(it.subtotal)}</td>
                         <td className="p-2">
@@ -1347,6 +1365,8 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                               repuesto_codigo: code,
                               repuesto_id: found?.id ? String(found.id) : "",
                               descripcion: found?.nombre ? found.nombre : s.descripcion,
+                              unidad_medida: found ? found.unidad_medida || "unidad" : s.unidad_medida,
+                              qty: found && esPorLargo(found.unidad_medida) ? "" : (s.qty === "" ? "1" : s.qty),
                               costo_u_neto: found?.costo_ars != null ? String(found.costo_ars) : s.costo_u_neto,
                               multiplicador: null,
                               precio_u: found?.precio_venta != null ? String(found.precio_venta) : s.precio_u,
@@ -1381,7 +1401,7 @@ export default function PresupuestoTab({ id, data, canManagePresupuesto, canSeeC
                       </div>
                     </td>
                     <td className="p-2">
-                      <input type="number" step="0.01" className="border rounded p-1 w-24 text-right" value={nuevoRep.qty} onChange={(e) => setNuevoRep((s) => ({ ...s, qty: e.target.value }))} disabled={isReadOnlyQuote} />
+                      <QuantityInput unidad={nuevoRep.unidad_medida} value={nuevoRep.qty} onChange={(value) => setNuevoRep((s) => ({ ...s, qty: value }))} disabled={isReadOnlyQuote} />
                     </td>
                     <td className="p-2 w-44 align-top">
                       <StockAssignment item={nuevoRep} deposito={nuevoRep.stock_deposito || "VAL"} partida={nuevoRep.stock_partida} disabled={isReadOnlyQuote}

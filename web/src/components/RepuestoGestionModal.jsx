@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import RepuestosDialog from "./RepuestosDialog";
 import RepuestoModeloBejerman from "./RepuestoModeloBejerman.jsx";
+import { simboloStock } from "../lib/repuestos-unidades.js";
 import {
   buscarArticulosBejerman,
   cantidadRepuesto,
@@ -245,7 +246,7 @@ export default function RepuestoGestionModal({ item, mode, altaBejermanHabilitad
             : "La diferencia con lo esperado se registra en Bejerman como entrada o salida por conteo físico."}</p>
         <div className="grid grid-cols-2 gap-3">
           <label className="text-sm font-medium">Depósito<select className={cls} value={deposito} onChange={(e) => { setDeposito(e.target.value); setValores({}); }} disabled={usado}>{usado ? <option value="TALLER">Taller</option> : <><option value="VAL">VAL</option><option value="SAR">SAR</option></>}</select></label>
-          {!porPartida && <label className="text-sm font-medium">Cantidad contada<input type="number" min="0" step={usado ? "0.01" : "any"} className={cls} value={cantidad} onChange={(e) => setCantidad(e.target.value)} required /></label>}
+          {!porPartida && <label className="text-sm font-medium">Cantidad contada{simboloStock(item.unidad_medida) ? ` (${simboloStock(item.unidad_medida)})` : ""}<input type="number" min="0" step={usado ? "0.01" : "any"} className={cls} value={cantidad} onChange={(e) => setCantidad(e.target.value)} required /></label>}
         </div>
         {porPartida && <ConteoPorPartida partidas={partidas} valores={valores} setValores={setValores} nuevas={nuevas} setNuevas={setNuevas} />}
         {usado && <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">Stock en el taller: <b>{cantidadRepuesto(stock.stock_local ?? 0)}</b>{num(cantidad) != null && <> → <b>{cantidadRepuesto(num(cantidad))}</b> ({cantidadConSigno(num(cantidad) - Number(stock.stock_local ?? 0))})</>}</div>}

@@ -112,6 +112,35 @@ END $$;
 -- Factor UM1 -> UM2 del maestro: los movimientos sólo se emiten con factor 1.
 ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS bejerman_factor_conversion NUMERIC(18,6);
 
+-- Unidad de medida del stock: la UM1 de la clase del artículo en Bejerman. Los repuestos en
+-- metros se cargan en centímetros en las órdenes, pero NEXORA guarda siempre metros, igual
+-- que Bejerman. Una clase sin segunda unidad (Metros, Kilos) registra UM2 en cero.
+-- Los textos libres anteriores quedan guardados una sola vez en la conciliación.
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS unidad_medida TEXT;
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS bejerman_clase TEXT;
+ALTER TABLE catalogo_repuestos ADD COLUMN IF NOT EXISTS bejerman_tiene_um2 BOOLEAN;
+INSERT INTO repuestos_conciliaciones(tipo,detalle)
+SELECT 'unidad_medida',
+       jsonb_agg(jsonb_build_object('id',id,'codigo',codigo,'antes',unidad_medida) ORDER BY id)
+  FROM catalogo_repuestos
+ WHERE NULLIF(BTRIM(unidad_medida),'') IS NOT NULL AND unidad_medida NOT IN ('unidad','metro','kilo')
+HAVING COUNT(*)>0;
+UPDATE catalogo_repuestos
+   SET unidad_medida=CASE
+         WHEN bejerman_codigo IS NULL AND LOWER(BTRIM(unidad_medida)) IN ('m','mt','mts','metro','metros') THEN 'metro'
+         WHEN bejerman_codigo IS NULL AND LOWER(BTRIM(unidad_medida)) IN ('kg','kgs','kilo','kilos') THEN 'kilo'
+         ELSE 'unidad' END
+ WHERE unidad_medida IS NULL OR unidad_medida NOT IN ('unidad','metro','kilo');
+ALTER TABLE catalogo_repuestos ALTER COLUMN unidad_medida SET DEFAULT 'unidad';
+ALTER TABLE catalogo_repuestos ALTER COLUMN unidad_medida SET NOT NULL;
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_catalogo_repuestos_unidad_medida'
+                AND conrelid='catalogo_repuestos'::regclass) THEN
+  ALTER TABLE catalogo_repuestos ADD CONSTRAINT chk_catalogo_repuestos_unidad_medida
+   CHECK (unidad_medida IN ('unidad','metro','kilo'));
+ END IF;
+END $$;
+
 -- Stock de los usados: existe sólo en NEXORA.
 CREATE TABLE IF NOT EXISTS repuestos_stock_local (
  repuesto_id INTEGER NOT NULL REFERENCES catalogo_repuestos(id),

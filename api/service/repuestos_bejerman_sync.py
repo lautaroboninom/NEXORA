@@ -6,6 +6,7 @@ import json
 from django.db import transaction
 from django.utils import timezone
 
+from . import repuestos_unidades
 from .bejerman_sdk import BejermanSDKClient, build_stock_rows, first_value, records_from_response
 from .repuestos_bejerman_reader import read_bejerman_rows
 from .repuestos_stock import DEPOSITOS, decimal, execute, json_value, query, stock_lock
@@ -22,13 +23,18 @@ def truth(value):
 
 def fetch_catalog(reader=None):
     reader = reader or read_bejerman_rows
+    # La clase del artículo define sus unidades: UM1 es la del stock y UM2, la segunda.
     articles = reader("""
-        SELECT RTRIM(art_CodGen) AS codigo, RTRIM(art_CodEle1) AS elemento1,
-               RTRIM(art_CodEle2) AS elemento2, RTRIM(art_CodEle3) AS elemento3,
-               RTRIM(art_DescGen) AS nombre, RTRIM(artda1_Cod) AS rubro,
-               RTRIM(artda2_Cod) AS subrubro, art_CtrlStock AS controla_stock,
-               art_StockPart AS controla_partida, art_FactorConv AS factor_conversion
-        FROM {database}.dbo.Articulos ORDER BY art_CodGen,art_CodEle1,art_CodEle2,art_CodEle3
+        SELECT RTRIM(a.art_CodGen) AS codigo, RTRIM(a.art_CodEle1) AS elemento1,
+               RTRIM(a.art_CodEle2) AS elemento2, RTRIM(a.art_CodEle3) AS elemento3,
+               RTRIM(a.art_DescGen) AS nombre, RTRIM(a.artda1_Cod) AS rubro,
+               RTRIM(a.artda2_Cod) AS subrubro, a.art_CtrlStock AS controla_stock,
+               a.art_StockPart AS controla_partida, a.art_FactorConv AS factor_conversion,
+               RTRIM(ISNULL(a.artcla_Cod,'')) AS clase, RTRIM(ISNULL(c.claume_Cod1,'')) AS um1,
+               RTRIM(ISNULL(c.claume_Cod2,'')) AS um2
+        FROM {database}.dbo.Articulos a
+        LEFT JOIN {database}.dbo.ClasArt c ON c.cla_Cod=a.artcla_Cod
+        ORDER BY a.art_CodGen,a.art_CodEle1,a.art_CodEle2,a.art_CodEle3
     """)
     subrubros = reader("""
         SELECT RTRIM(da2_Cod) AS codigo, RTRIM(da2_Desc) AS nombre
@@ -52,6 +58,18 @@ def factor_conversion(value):
     except ValueError:
         return None
     return factor if factor is not None and factor > 0 else None
+
+
+def clase_unidades(article):
+    """(clase, unidad del stock, tiene segunda unidad) según la clase del artículo.
+
+    Si la lectura no trajo la clase o su UM1, la unidad queda sin dato (None) para no pisar
+    la que tiene la ficha, y la segunda unidad, desconocida."""
+    clase = str(article.get('clase') or '').strip() or None
+    um1 = str(article.get('um1') or '').strip()
+    if not clase or not um1:
+        return clase, None, None
+    return clase, repuestos_unidades.desde_bejerman(um1), bool(str(article.get('um2') or '').strip())
 
 
 def _publish_catalog(articles, subrubros, *, dry_run=False, actor_user_id=None):
@@ -126,16 +144,20 @@ def _publish_catalog(articles, subrubros, *, dry_run=False, actor_user_id=None):
         for row, official in changes:
             subrubro = str(official.get('subrubro') or '').strip() or None
             values = [str(official['codigo']).strip(), official['nombre'], truth(official['controla_stock']),
-                      truth(official['controla_partida']), subrubro, factor_conversion(official.get('factor_conversion'))]
+                      truth(official['controla_partida']), subrubro, factor_conversion(official.get('factor_conversion')),
+                      *clase_unidades(official)]
             if row:
                 execute("""UPDATE catalogo_repuestos SET bejerman_codigo=%s,bejerman_descripcion=%s,
                     bejerman_controla_stock=%s,bejerman_controla_partida=%s,subrubro_codigo=%s,
-                    bejerman_factor_conversion=%s,updated_at=NOW() WHERE id=%s""", [*values, row['id']])
+                    bejerman_factor_conversion=%s,bejerman_clase=%s,unidad_medida=COALESCE(%s,unidad_medida),
+                    bejerman_tiene_um2=%s,updated_at=NOW() WHERE id=%s""", [*values, row['id']])
             else:
                 execute("""INSERT INTO catalogo_repuestos
                     (codigo,nombre,bejerman_codigo,bejerman_descripcion,bejerman_controla_stock,
-                     bejerman_controla_partida,subrubro_codigo,bejerman_factor_conversion,tipo_articulo)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'nuevo')""", [official['codigo'], official['nombre'], *values])
+                     bejerman_controla_partida,subrubro_codigo,bejerman_factor_conversion,bejerman_clase,
+                     unidad_medida,bejerman_tiene_um2,tipo_articulo)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s,'unidad'),%s,'nuevo')""",
+                        [official['codigo'], official['nombre'], *values])
         execute("INSERT INTO repuestos_conciliaciones(tipo,detalle,created_by) VALUES ('catalogo',%s::jsonb,%s)",
                 [json_value(report), actor_user_id])
         execute("UPDATE repuestos_sync_estado SET last_catalog_at=NOW(),last_report=%s::jsonb,"

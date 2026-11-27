@@ -4,6 +4,7 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .. import repuestos_unidades
 from .. import technical_interventions as technical
 from ..technical_catalog_notifications import notify_catalog_request_created, notify_catalog_request_resolved
 from .helpers import q, exec_void, exec_returning
@@ -12,6 +13,33 @@ from .helpers import q, exec_void, exec_returning
 def require_manager(request):
     if not technical.can_manage(request.user):
         raise PermissionDenied("Se requiere permiso para administrar presupuestos.")
+
+
+def _resolved_quantity(row, data, unit):
+    """Cantidad que la solicitud agrega a la orden, en la unidad del stock del repuesto elegido.
+
+    El jefe puede indicarla al resolver; si no, se usa la de la solicitud. Una cantidad en
+    unidades no dice cuántos centímetros lleva un repuesto que se mide por largo, ni al revés:
+    en ese caso hay que indicarla."""
+    if data.get('cantidad') not in (None, ''):
+        amount = technical.decimal_value(data.get('cantidad'),'Cantidad',positive=True)
+        loaded = str(data.get('unidad') or repuestos_unidades.unidad_de_carga(unit)).strip().lower()
+        prefix = ''
+    else:
+        amount = row['cantidad']
+        loaded = row.get('unidad') or repuestos_unidades.UNIDAD
+        asked = repuestos_unidades.formato(amount)
+        asked += ' cm' if loaded==repuestos_unidades.CENTIMETRO else (' unidad' if amount==1 else ' unidades')
+        prefix = f"La solicitud pide {asked}. "
+    try:
+        quantity = repuestos_unidades.a_stock(amount,loaded,unit)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from None
+    if quantity is None:
+        if repuestos_unidades.normalizar(unit)==repuestos_unidades.METRO:
+            raise ValidationError(prefix + "Este repuesto se mide por largo: indicá los centímetros para la orden.")
+        raise ValidationError(prefix + "Este repuesto se cuenta por unidades: indicá la cantidad para la orden.")
+    return quantity
 
 
 class TechnicalInterventionView(APIView):
@@ -188,9 +216,15 @@ class TechnicalCatalogRequestsView(APIView):
                 notify_catalog_request_created(existing['id'])
                 return Response(existing)
             quantity = technical.decimal_value(data.get('cantidad',1),'Cantidad',positive=True)
-            ident = exec_returning("""INSERT INTO technical_catalog_requests(ingreso_id,tipo,nombre,cantidad,observaciones,created_by)
-                  VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",[ingreso_id,kind,name,
-                  1 if kind=='trabajo' else quantity,str(data.get('observaciones','')).strip()[:2000],request.user.id])
+            # Un repuesto se pide por unidades o, si se mide por largo, en centímetros enteros.
+            unit = str(data.get('unidad') or repuestos_unidades.UNIDAD).strip().lower() if kind=='repuesto' else repuestos_unidades.UNIDAD
+            if unit not in repuestos_unidades.UNIDADES_SOLICITUD:
+                raise ValidationError("Indicá si el repuesto se pide por unidades o por centímetros de largo.")
+            if unit==repuestos_unidades.CENTIMETRO and quantity != quantity.to_integral_value():
+                raise ValidationError("Indicá el largo en centímetros enteros.")
+            ident = exec_returning("""INSERT INTO technical_catalog_requests(ingreso_id,tipo,nombre,cantidad,unidad,observaciones,created_by)
+                  VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",[ingreso_id,kind,name,
+                  1 if kind=='trabajo' else quantity,unit,str(data.get('observaciones','')).strip()[:2000],request.user.id])
             exec_void("UPDATE technical_interventions SET revision=revision+1,scope_revision=scope_revision+1 WHERE ingreso_id=%s",[ingreso_id])
             notify_catalog_request_created(ident)
         return Response({'id':ident},status=201)
@@ -233,9 +267,14 @@ class TechnicalCatalogRequestDetailView(APIView):
                     if catalog_id is None:
                         catalog_id = q("SELECT id FROM technical_work_catalog WHERE LOWER(BTRIM(nombre))=LOWER(%s)",[work_name],one=True)['id']
                 catalog_id = technical.catalog_identifier(catalog_id)
-                table = 'technical_work_catalog' if row['tipo']=='trabajo' else 'catalogo_repuestos'
-                if not q(f"SELECT id FROM {table} WHERE id=%s AND activo",[catalog_id],one=True):
+                if row['tipo']=='trabajo':
+                    item = q("SELECT id FROM technical_work_catalog WHERE id=%s AND activo",[catalog_id],one=True)
+                else:
+                    item = q("""SELECT id,COALESCE(unidad_medida,'unidad') AS unidad_medida
+                                FROM catalogo_repuestos WHERE id=%s AND activo""",[catalog_id],one=True)
+                if not item:
                     raise ValidationError("Seleccioná un artículo activo. Podés darlo de alta primero en el catálogo.")
+                requested = _resolved_quantity(row,request.data,item['unidad_medida']) if row['tipo']=='repuesto' else 1
                 column = 'trabajo_id' if row['tipo']=='trabajo' else 'repuesto_id'
                 existing = q(f"SELECT id,cantidad_prevista,cantidad_realizada,observaciones FROM technical_intervention_items WHERE ingreso_id=%s AND {column}=%s ORDER BY id LIMIT 1 FOR UPDATE",[row['ingreso_id'],catalog_id],one=True)
                 if existing:
@@ -243,13 +282,13 @@ class TechnicalCatalogRequestDetailView(APIView):
                     requested_notes = row['observaciones'] or ''
                     if requested_notes and requested_notes not in notes.split('\n'):
                         notes = '\n'.join(filter(None,[notes,requested_notes]))
-                    quantity = (max(existing['cantidad_prevista'],existing['cantidad_realizada']) + row['cantidad']
+                    quantity = (max(existing['cantidad_prevista'],existing['cantidad_realizada']) + requested
                                 if row['tipo']=='repuesto' else existing['cantidad_prevista'])
                     exec_void("UPDATE technical_intervention_items SET cantidad_prevista=%s,observaciones=%s WHERE id=%s",[quantity,notes,existing['id']])
                 else:
                     exec_void("""INSERT INTO technical_intervention_items(ingreso_id,tipo,trabajo_id,repuesto_id,cantidad_prevista,observaciones)
                            VALUES (%s,%s,%s,%s,%s,%s)""",[row['ingreso_id'],row['tipo'],catalog_id if row['tipo']=='trabajo' else None,
-                           catalog_id if row['tipo']=='repuesto' else None,1 if row['tipo']=='trabajo' else row['cantidad'],row['observaciones']])
+                           catalog_id if row['tipo']=='repuesto' else None,requested,row['observaciones']])
                 # El artículo queda asociado al equipo de la orden ya al aprobar, sin esperar el envío del técnico.
                 technical.remember_equipment(ingreso)
             elif not response:

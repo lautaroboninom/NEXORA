@@ -14,6 +14,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .helpers import q, exec_void, exec_returning, require_roles, money, _email_append_footer_text
+from .. import repuestos_unidades
 from ..permissions import user_has_permission
 from ..notifications import emit_notification, filter_email_recipients_by_preference
 from ..repuestos_stock import stock_lock
@@ -139,6 +140,14 @@ def _parse_tipo_articulo(val, *, default=None):
     if tipo not in TIPOS_ARTICULO:
         raise ValidationError("Tipo de artículo inválido. Seleccione nuevo o usado.")
     return tipo
+
+
+def _parse_unidad_medida(val):
+    """Unidad del stock de una ficha: unidad, metro (se carga en cm en las órdenes) o kilo."""
+    text = (_clean_text(val) or repuestos_unidades.UNIDAD).lower()
+    if text not in repuestos_unidades.UNIDADES_STOCK:
+        raise ValidationError("Unidad de medida inválida. Elegí unidades, metros o kilos.")
+    return text
 
 
 def _stock_taller(repuesto_id) -> Decimal:
@@ -898,7 +907,8 @@ class CatalogoRepuestosView(APIView):
         rows = q(
             f"""
             SELECT id, codigo, nombre, costo_neto, costo_usd, costo_moneda, multiplicador, estado,
-                   COALESCE(tipo_articulo, 'nuevo') AS tipo_articulo
+                   COALESCE(tipo_articulo, 'nuevo') AS tipo_articulo,
+                   COALESCE(unidad_medida, 'unidad') AS unidad_medida
             FROM catalogo_repuestos
             {where_sql}
             ORDER BY codigo DESC
@@ -991,8 +1001,9 @@ class RepuestosView(APIView):
         # La fecha del último conteo la pone el conteo y el vencimiento sale de cada
         # lote en Bejerman: ninguna de las dos se carga a mano.
         tipo_articulo = _parse_tipo_articulo(d.get("tipo_articulo"), default="nuevo")
+        # Con un artículo de Bejerman, el vínculo la reemplaza por la de su clase.
+        unidad_medida = _parse_unidad_medida(d.get("unidad_medida"))
         detail_text_fields = [
-            "unidad_medida",
             "marca_fabricante",
             "nro_parte",
             "estado",
@@ -1054,7 +1065,7 @@ class RepuestosView(APIView):
                     stock_on_hand,
                     stock_min,
                     tipo_articulo,
-                    text_values.get("unidad_medida"),
+                    unidad_medida,
                     text_values.get("marca_fabricante"),
                     text_values.get("nro_parte"),
                     text_values.get("estado"),
@@ -1168,7 +1179,6 @@ class RepuestoDetailView(APIView):
         # Categoría y ubicación ya no se usan; la fecha del último conteo la pone el
         # conteo y el vencimiento sale de cada lote en Bejerman.
         detail_text_fields = [
-            "unidad_medida",
             "marca_fabricante",
             "nro_parte",
             "estado",
@@ -1179,6 +1189,17 @@ class RepuestoDetailView(APIView):
                 if not can_manage:
                     raise PermissionDenied("No autorizado para editar detalles")
                 sets.append(f"{field}=%s"); params.append(_clean_text(d.get(field)))
+
+        if "unidad_medida" in d:
+            if not can_manage:
+                raise PermissionDenied("No autorizado para editar detalles")
+            unidad_new = _parse_unidad_medida(d.get("unidad_medida"))
+            actual = q("SELECT bejerman_codigo,COALESCE(unidad_medida,'unidad') AS unidad_medida "
+                       "FROM catalogo_repuestos WHERE id=%s", [repuesto_id], one=True)
+            if actual and actual.get("bejerman_codigo") and actual["unidad_medida"] != unidad_new:
+                raise ValidationError("La unidad de un repuesto vinculado la define la clase del artículo en Bejerman: "
+                                      "cambiala allí y se actualiza con la próxima sincronización.")
+            sets.append("unidad_medida=%s"); params.append(unidad_new)
 
         detail_date_fields = [
             "fecha_ultima_compra",

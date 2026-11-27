@@ -26,6 +26,16 @@ class TechnicalWorkTextTests(SimpleTestCase):
                     self.assertEqual(work_text(snapshot), f'• {label}{suffix}')
                     self.assertEqual(work_text(snapshot, actual=True), f'• {label}{suffix}')
 
+    def test_parts_measured_by_length_always_show_centimeters(self):
+        for quantity, suffix in [('0.07', ' (7 cm)'), ('1.00', ' (100 cm)'), ('0.5', ' (50 cm)')]:
+            with self.subTest(quantity=quantity):
+                snapshot = {'items': [dict(tipo='repuesto', descripcion='Manguera silicona', unidad_medida='metro',
+                    cantidad_prevista=quantity, cantidad_realizada=quantity)]}
+                self.assertEqual(work_text(snapshot), f'• Reemplazo de Manguera silicona{suffix}')
+        snapshot = {'items': [dict(tipo='repuesto', descripcion='Tamiz', unidad_medida='kilo',
+            cantidad_prevista='0.5', cantidad_realizada='0.5')]}
+        self.assertEqual(work_text(snapshot), '• Reemplazo de Tamiz (0,5 kg)')
+
     def test_actual_work_uses_installed_quantity_and_omits_unfinished_work(self):
         snapshot = {'items': [
             dict(tipo='trabajo', descripcion='Revisión técnica', cantidad_prevista=1, cantidad_realizada=0),

@@ -145,6 +145,14 @@ class ProductionOrderPureTests(SimpleTestCase):
         after=production._real_stock_for_payload(payload,[{"articleCode":"A","partida":"L1","realQuantity":8,"realQuantityUM2":8,"availableQuantity":5}])
         self.assertTrue(production._real_stock_decreased(before,after))
 
+    def test_componente_sin_segunda_unidad_espera_que_la_um2_no_baje(self):
+        payload=[{"Comprobante_Art_CodGen":"1411031","Comprobante_ArtPartida":"","Comprobante_CantidadUM1":-0.13,
+                  "Comprobante_CantidadUM2":0}]
+        before=production._real_stock_for_payload(payload,[{"articleCode":"1411031","partida":"","realQuantity":30,"realQuantityUM2":0}])
+        self.assertEqual(before[0]["cantidad_salida_um2"],"0")
+        after=production._real_stock_for_payload(payload,[{"articleCode":"1411031","partida":"","realQuantity":"29.87","realQuantityUM2":0}])
+        self.assertTrue(production._real_stock_decreased(before,after))
+
     def test_baja_de_disponible_sin_baja_real_no_confirma(self):
         payload=[{"Comprobante_Art_CodGen":"A","Comprobante_ArtPartida":"L1","Comprobante_CantidadUM1":-2}]
         before=production._real_stock_for_payload(payload,[{"articleCode":"A","partida":"L1","realQuantity":10,"realQuantityUM2":10,"availableQuantity":8}])

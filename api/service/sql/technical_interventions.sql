@@ -89,6 +89,15 @@ CREATE TABLE IF NOT EXISTS technical_catalog_requests (
   resolved_at TIMESTAMPTZ NULL
 );
 CREATE INDEX IF NOT EXISTS idx_technical_requests_ingreso ON technical_catalog_requests(ingreso_id,estado);
+-- Unidad en que el técnico pide el repuesto: unidades o centímetros de largo.
+ALTER TABLE technical_catalog_requests ADD COLUMN IF NOT EXISTS unidad TEXT NOT NULL DEFAULT 'unidad';
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_technical_catalog_requests_unidad'
+                 AND conrelid='technical_catalog_requests'::regclass) THEN
+    ALTER TABLE technical_catalog_requests ADD CONSTRAINT chk_technical_catalog_requests_unidad
+      CHECK (unidad IN ('unidad','cm'));
+  END IF;
+END $$;
 ALTER TABLE quotes ADD COLUMN IF NOT EXISTS technical_revision INTEGER NULL;
 ALTER TABLE quotes ADD COLUMN IF NOT EXISTS technical_snapshot JSONB NULL;
 ALTER TABLE quotes ADD COLUMN IF NOT EXISTS labor_snapshot JSONB NULL;
