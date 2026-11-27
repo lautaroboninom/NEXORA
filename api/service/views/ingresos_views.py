@@ -8584,7 +8584,6 @@ class IngresoDetalleView(APIView):
             if has_permite_reparacion
             else "TRUE AS permite_reparacion"
         )
-        should_sync_preventivo = False
         basic_fields = {
             "propietario_nombre", "propietario_contacto", "propietario_doc",
             "customer_id", "cliente_id", "razon_social", "cod_empresa", "telefono",
@@ -8749,7 +8748,6 @@ class IngresoDetalleView(APIView):
             sets_no_estado.append("accesorios=%s")
             params_no_estado.append(d.get("accesorios"))
         if "fecha_servicio" in d:
-            should_sync_preventivo = True
             val = d.get("fecha_servicio")
             if val is None or (isinstance(val, str) and val.strip() == ""):
                 sets_no_estado.append("fecha_servicio=NULL")
@@ -9198,7 +9196,6 @@ class IngresoDetalleView(APIView):
                         # Establecer solo si actualmente es NULL (COALESCE mantiene existente)
                         sets_tmp.append("fecha_servicio=COALESCE(fecha_servicio, %s)")
                         params_tmp.append(timezone.now())
-                        should_sync_preventivo = True
                     if sets_tmp:
                         params_all = list(params_tmp) + [ingreso_id]
                         q(f"UPDATE ingresos SET {', '.join(sets_tmp)} WHERE id=%s", params_all)
@@ -9218,13 +9215,6 @@ class IngresoDetalleView(APIView):
                 usuario_id=sync_actor_id,
                 comentario="Diagnóstico cargado desde la hoja de servicio",
             )
-            if should_sync_preventivo:
-                sync_result = sync_plan_from_ingreso_fecha_servicio(ingreso_id, sync_actor_id)
-                if (sync_result or {}).get("status") == "error":
-                    logger.warning(
-                        "preventivo sync returned error status after promote_from_ingresado: ingreso_id=%s",
-                        ingreso_id,
-                    )
             if notify_rental_remito_number:
                 from ..bejerman_rental_remito import notify_ingreso_rental_remito_issued
 
@@ -9256,13 +9246,6 @@ class IngresoDetalleView(APIView):
                 usuario_id=sync_actor_id,
                 comentario="Diagnóstico cargado desde la hoja de servicio",
             )
-        if should_sync_preventivo:
-            sync_result = sync_plan_from_ingreso_fecha_servicio(ingreso_id, sync_actor_id)
-            if (sync_result or {}).get("status") == "error":
-                logger.warning(
-                    "preventivo sync returned error status after ingreso patch: ingreso_id=%s",
-                    ingreso_id,
-                )
         if notify_rental_remito_number:
             from ..bejerman_rental_remito import notify_ingreso_rental_remito_issued
 

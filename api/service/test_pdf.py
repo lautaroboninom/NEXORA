@@ -226,17 +226,20 @@ def _cell_size(column_key: str, base: float) -> float:
 def _cell_value(column_key: str, item: dict) -> str:
     value = item.get("value") or {}
     unit = _safe_text(item.get("unit"))
+
+    def with_unit(text: str) -> str:
+        if not text or not unit or text.casefold().endswith(unit.casefold()):
+            return text
+        return f"{text} {unit}"
+
     if column_key == "label":
         return _safe_text(item.get("label"))
     if column_key == "target":
         return _safe_text(item.get("target"))
     if column_key == "valor_a_medir":
-        return _safe_text(value.get("valor_a_medir"))
+        return with_unit(_safe_text(value.get("valor_a_medir")))
     if column_key == "measured":
-        measured = _safe_text(value.get("measured"))
-        if measured and unit:
-            return f"{measured} {unit}"
-        return measured
+        return with_unit(_safe_text(value.get("measured")))
     if column_key == "refs":
         return ", ".join(item.get("ref_ids") or [])
     if column_key == "result":

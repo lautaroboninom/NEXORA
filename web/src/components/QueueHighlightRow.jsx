@@ -19,7 +19,7 @@ export default function QueueHighlightRow({
   return (
     <Component
       {...props}
-      className={`${className}${active ? ` ${QUEUE_NEW_ROW_CLASS}` : ""}`}
+      className={`${className}${active ? ` ${QUEUE_NEW_ROW_CLASS}${highlight.persistent ? " queue-new-row-persistent" : ""}` : ""}`}
       style={active ? { ...style, animationDelay: `${delay}ms` } : style}
     />
   );

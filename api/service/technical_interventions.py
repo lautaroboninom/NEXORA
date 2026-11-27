@@ -870,7 +870,6 @@ def sync_draft(ingreso_id, quote_id):
 def submit(ingreso_id,user,expected):
     from .views.quotes_views import _ensure_current_quote, _get_current_quote_row
     from .views.ingresos_views import registrar_ingreso_event
-    from .views.preventivos_sync import sync_plan_from_ingreso_fecha_servicio
     with transaction.atomic():
         ingreso = ingreso_data(ingreso_id,user,write=True,lock=True)
         intervention = _ensure(ingreso_id)
@@ -913,10 +912,6 @@ def submit(ingreso_id,user,expected):
     if promoted:
         registrar_ingreso_event(ingreso_id,'diagnosticado',de_estado=previous,usuario_id=user.id,
                                 comentario='Ampliación enviada a presupuestar' if reopened else 'Carga técnica enviada a presupuestar')
-        if previous == 'ingresado':
-            result = sync_plan_from_ingreso_fecha_servicio(ingreso_id,user.id)
-            if (result or {}).get('status') == 'error':
-                logger.warning("preventivo sync returned error status after technical submit: ingreso_id=%s", ingreso_id)
     return detail(ingreso_id,user)
 
 

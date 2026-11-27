@@ -5,6 +5,7 @@ import {
   postCustomerPreventivoPlan, patchCustomerPreventivoPlan, getCustomerPreventivoRevisiones,
   postCustomerPreventivoRevision, getPreventivoRevision, patchPreventivoRevision, patchPreventivoRevisionItem,
   postPreventivoRevisionItem, postPreventivoRevisionCerrar, getDevices,
+  getPreventivoSeguimientos, patchPreventivoSeguimiento,
 } from "../lib/api";
 import {
   addInstitutionPeriod, changedRevisionItems, institutionDate, institutionDueText, institutionHasPlan, institutionPeriod,
@@ -20,7 +21,7 @@ const INPUT = `w-full ${FIELD}`;
 const SECONDARY = "inline-flex items-center justify-center gap-2 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-50";
 const PRIMARY = "inline-flex items-center justify-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50";
 const SUCCESS = "inline-flex items-center justify-center gap-2 rounded-md bg-emerald-700 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-800 disabled:opacity-50";
-const STATES = { vencido: "Vencido", proximo: "Próximo", al_dia: "Al día" };
+const STATES = { vencido: "Vencido", proximo: "Próximo", sin_fecha: "Sin fecha", al_dia: "Al día" };
 const ITEM_STATES = [
   { value: "pendiente", label: "Sin revisar", selected: "border-slate-500 bg-slate-100 text-slate-900", help: "Todavía no se controló." },
   { value: "ok", label: "OK", selected: "border-emerald-600 bg-emerald-50 text-emerald-800", help: "Se controló y funciona bien." },
@@ -797,6 +798,131 @@ function RevisionHistoryRow({ revision, canManage, busy, onOpen }) {
   </li>;
 }
 
+function PreventivoFollowupsPanel({ customerId, canManage }) {
+  const [items, setItems] = useState([]);
+  const [assignees, setAssignees] = useState([]);
+  const [drafts, setDrafts] = useState({});
+  const [loading, setLoading] = useState(false);
+  const [busyId, setBusyId] = useState(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const result = await getPreventivoSeguimientos({ ...(customerId ? { customer_id: customerId } : {}), estado: "abiertos" });
+      const next = result.items || [];
+      setItems(next);
+      setAssignees(result.asignables || []);
+      setDrafts((current) => {
+        const merged = { ...current };
+        next.forEach((item) => {
+          merged[item.id] = {
+            fecha_programada: merged[item.id]?.fecha_programada || item.fecha_programada || "",
+            asignado_a: merged[item.id]?.asignado_a ?? item.asignado_a ?? "",
+            resultado: merged[item.id]?.resultado || item.resultado || "ok",
+            detalle: merged[item.id]?.detalle ?? "",
+          };
+        });
+        return merged;
+      });
+    } catch (err) {
+      setError(err?.message || "No se pudieron cargar los seguimientos pendientes.");
+    } finally {
+      setLoading(false);
+    }
+  }, [customerId]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const setDraft = (id, key, value) => setDrafts((current) => ({
+    ...current,
+    [id]: { ...(current[id] || {}), [key]: value },
+  }));
+
+  const save = async (item, patch) => {
+    setBusyId(item.id);
+    setError("");
+    setNotice("");
+    try {
+      await patchPreventivoSeguimiento(item.id, patch);
+      setNotice("Seguimiento actualizado.");
+      await load();
+    } catch (err) {
+      setError(err?.message || "No se pudo actualizar el seguimiento.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return <section className="space-y-3 rounded-xl border border-amber-200 bg-amber-50/40 p-4 sm:p-5">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h3 className="font-semibold text-slate-900">Seguimientos pendientes <span className="text-sm font-normal text-slate-500">({items.length})</span></h3>
+        <p className="mt-1 text-xs text-slate-600">Equipos que quedaron pendientes o no se pudieron revisar durante una visita.</p>
+      </div>
+      <button type="button" className={SECONDARY} disabled={loading || busyId !== null} onClick={load}>{loading ? "Actualizando…" : "Actualizar"}</button>
+    </div>
+    <ErrorNotice message={error} />
+    {notice && <div role="status" className="rounded border border-emerald-200 bg-emerald-50 p-2 text-sm text-emerald-800">{notice}</div>}
+    {loading && !items.length ? <p role="status" className="py-2 text-sm text-slate-500">Cargando seguimientos…</p>
+      : !items.length ? <p className="rounded-md bg-white p-3 text-sm text-slate-600">No hay seguimientos pendientes para esta institución.</p>
+        : <ul className="space-y-3">{items.map((item) => {
+          const draft = drafts[item.id] || {};
+          const isBusy = busyId === item.id;
+          const result = draft.resultado || "ok";
+          const equipment = [item.equipo_snapshot, item.serie_snapshot && `N/S ${item.serie_snapshot}`, item.interno_snapshot && `MG ${item.interno_snapshot}`].filter(Boolean).join(" · ") || `Equipo de la visita #${item.revision_id}`;
+          return <li key={item.id} className="rounded-lg border border-amber-200 bg-white p-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="font-medium text-slate-900">{equipment}</div>
+                {!customerId && <div className="text-xs font-medium text-blue-700">{item.customer_nombre || "Institución"}</div>}
+                <div className="mt-1 text-xs text-slate-600">Visita: {institutionDate(item.revision_fecha_realizada || item.revision_fecha_programada)} · {item.estado === "programado" ? "Programado" : "Pendiente"}</div>
+                {item.motivo_no_control && <p className="mt-2 whitespace-pre-wrap text-sm text-amber-900">Motivo original: {item.motivo_no_control}</p>}
+                {item.detalle && item.detalle !== item.motivo_no_control && <p className="mt-1 whitespace-pre-wrap text-xs text-slate-600">Última gestión: {item.detalle}</p>}
+              </div>
+              {item.asignado_a_nombre && <span className="rounded-full bg-slate-100 px-2 py-1 text-xs text-slate-700">Asignado a {item.asignado_a_nombre}</span>}
+            </div>
+            {canManage && <div className="mt-3 grid gap-2 border-t pt-3 md:grid-cols-2">
+              <label className="text-xs font-medium text-slate-600">Fecha de próxima visita
+                <input className={INPUT} type="date" value={draft.fecha_programada || ""} onChange={(event) => setDraft(item.id, "fecha_programada", event.target.value)} />
+              </label>
+              <label className="text-xs font-medium text-slate-600">Asignar a
+                <select className={INPUT} value={draft.asignado_a || ""} onChange={(event) => setDraft(item.id, "asignado_a", event.target.value)}>
+                  <option value="">Sin asignar</option>
+                  {assignees.map((user) => <option key={user.id} value={user.id}>{user.nombre}</option>)}
+                </select>
+              </label>
+              <label className="text-xs font-medium text-slate-600 md:col-span-2">Detalle de esta gestión
+                <textarea className={INPUT} rows={2} value={draft.detalle || ""} onChange={(event) => setDraft(item.id, "detalle", event.target.value)} />
+              </label>
+              <div className="flex flex-wrap items-center gap-2 md:col-span-2">
+                <button type="button" className={SECONDARY} disabled={isBusy || !draft.fecha_programada} onClick={() => save(item, {
+                  estado: "programado", fecha_programada: draft.fecha_programada,
+                  asignado_a: draft.asignado_a || null, detalle: draft.detalle,
+                })}>{isBusy ? "Guardando…" : "Programar"}</button>
+                <select className={`${FIELD} min-w-40`} value={result} onChange={(event) => setDraft(item.id, "resultado", event.target.value)}>
+                  <option value="ok">Controlado: OK</option>
+                  <option value="retirado">Equipo retirado</option>
+                  <option value="no_controlado">No se pudo controlar otra vez</option>
+                  <option value="otro">Otro resultado</option>
+                </select>
+                <button type="button" className={result === "no_controlado" ? SECONDARY : SUCCESS} disabled={isBusy || !String(draft.detalle || "").trim()} onClick={() => save(item, {
+                  estado: result === "no_controlado" ? (item.estado === "programado" ? "programado" : "pendiente") : "resuelto",
+                  fecha_programada: result === "no_controlado" ? (draft.fecha_programada || null) : undefined,
+                  asignado_a: draft.asignado_a || null,
+                  resultado: result,
+                  detalle: draft.detalle,
+                  cumplida_fecha: today(),
+                })}>{isBusy ? "Guardando…" : result === "no_controlado" ? "Guardar intento" : "Resolver seguimiento"}</button>
+              </div>
+            </div>}
+          </li>;
+        })}</ul>}
+  </section>;
+}
+
 export default function InstitucionesPanel({ active, items, loaded, loading, error, onReload, canManage, canOpenCustomers }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedId = searchParams.get("institucion_id") || "";
@@ -893,6 +1019,7 @@ export default function InstitucionesPanel({ active, items, loaded, loading, err
     { key: "", label: "Instituciones", count: all.length, Icon: Building2, color: "text-blue-600", help: "Clientes con plan de mantenimiento preventivo activo. Toque para ver todas.", activeCard: !state && !draftsOnly },
     { key: "vencido", label: "Vencidas", count: all.filter((customer) => customer.preventivo_estado === "vencido").length, Icon: CalendarDays, color: "text-red-600", help: "Ya pasó la fecha de la próxima revisión y todavía no se finalizó una revisión nueva.", activeCard: state === "vencido" },
     { key: "proximo", label: "Próximas", count: all.filter((customer) => customer.preventivo_estado === "proximo").length, Icon: CalendarDays, color: "text-amber-600", help: "Vencen dentro de los días de aviso configurados en su plan.", activeCard: state === "proximo" },
+    { key: "sin_fecha", label: "Sin fecha", count: all.filter((customer) => customer.preventivo_estado === "sin_fecha").length, Icon: CalendarDays, color: "text-violet-600", help: "El plan está activo, pero no tiene una próxima revisión cargada.", activeCard: state === "sin_fecha" },
     { key: "borrador", label: "Revisiones en curso", count: all.filter((customer) => customer.borrador_revision_id).length, Icon: ClipboardList, color: "text-violet-600", help: "Revisiones empezadas que todavía no se finalizaron. Mientras no se finalicen, no se actualiza la próxima fecha.", activeCard: draftsOnly },
   ];
 
@@ -910,6 +1037,7 @@ export default function InstitucionesPanel({ active, items, loaded, loading, err
         </button>
         <span className="absolute right-2 top-2"><HelpTip label={`Qué es «${label}»`}>{help}</HelpTip></span>
       </div>)}</div>
+      <PreventivoFollowupsPanel canManage={canManage} />
       <div className="flex flex-col gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 lg:flex-row lg:items-end">
         <label className="flex-1 space-y-1 text-xs font-medium text-slate-600">Buscar institución<div className="relative"><Search size={17} className="absolute left-3 top-2.5 text-slate-400" /><input className={`${INPUT} pl-9`} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Nombre, alias, código o CUIT" /></div></label>
         <label className="space-y-1 text-xs font-medium text-slate-600">Estado<select className={INPUT} value={state} onChange={(event) => setState(event.target.value)}><option value="">Todos los estados</option>{Object.entries(STATES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
@@ -981,6 +1109,7 @@ export default function InstitucionesPanel({ active, items, loaded, loading, err
               : !visibleHistory.length ? <p className="py-4 text-sm text-slate-500">Todavía no hay revisiones.{canManage && plan && " Cuando visite la institución, toque «Registrar revisión»."}</p>
                 : <ul className="divide-y">{visibleHistory.map((revision) => <RevisionHistoryRow key={revision.id} revision={revision} canManage={canManage} busy={busy} onOpen={openRevision} />)}</ul>}
           </section>
+          <PreventivoFollowupsPanel customerId={selectedId} canManage={canManage} />
         </>}
     {formMode && <InstitutionForm customers={items} initialCustomer={formMode === "edit" ? { ...selected, plan } : null} defaultCustomer={!plan ? selected : null} canOpenCustomers={canOpenCustomers} loading={loading} onReload={onReload} onClose={() => setFormMode(null)} onOpen={(id) => { setFormMode(null); select(id); }} onSaved={(id, isActive) => { setFormMode(null); select(isActive ? id : ""); setNotice(isActive ? "Plan de mantenimiento guardado." : "Mantenimiento desactivado: la institución salió de la lista."); if (String(id) === selectedId) loadHistory(); }} />}
   </div>;

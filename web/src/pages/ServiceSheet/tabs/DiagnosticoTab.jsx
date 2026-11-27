@@ -25,6 +25,7 @@ import { isSaleTicketState } from "../../../lib/ui-helpers";
 import { isUnsoldOwnReturn } from "../../../lib/release-flow";
 import { describeSwapSummary } from "../../../lib/device-swap.js";
 import GarantiaNotice from "../GarantiaNotice";
+import PreventivoCumplimientoOrden from "../../../components/PreventivoCumplimientoOrden.jsx";
 
 function resolveRejectedQuoteReference(quotePayload, preferredQuoteId = null) {
   if (!quotePayload) return null;
@@ -134,6 +135,7 @@ export default function DiagnosticoTab({
   // permiso la opción era un callejón sin salida — se elegía, se abría el modal con todo
   // deshabilitado y la OS no se podía cerrar por ninguna vía.
   const { user: usuarioActual } = useAuth();
+  const canManagePreventivos = can(usuarioActual, PERMISSION_CODES.ACTION_DEVICES_PREVENTIVOS_MANAGE);
   const puedeCambioEquipo = can(usuarioActual, PERMISSION_CODES.ACTION_INGRESO_DEVICE_SWAP);
   const opcionesResolucion = puedeCambioEquipo
     ? RESOLUCION_OPTIONS
@@ -679,6 +681,10 @@ export default function DiagnosticoTab({
 
       <TechnicalInterventionEditor ingresoId={id} disabled={!canEditDiag} refreshKey={data?.estado}
         onSaved={refreshIngreso} onDirtyChange={setTechnicalDirty} />
+
+      {canManagePreventivos && data?.device_id ? (
+        <PreventivoCumplimientoOrden ingresoId={Number(id)} deviceId={Number(data.device_id)} />
+      ) : null}
 
       <IngresoPhotos ingresoId={Number(id)} canManage={canManagePhotos} />
 

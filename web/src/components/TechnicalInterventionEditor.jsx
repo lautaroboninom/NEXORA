@@ -425,13 +425,13 @@ export default function TechnicalInterventionEditor({ ingresoId, disabled = fals
             <td className="break-words p-3"><span className="block text-xs text-slate-500">{item.codigo}</span>{item.descripcion}<TipoArticulo item={item} />
               <label className="mt-2 flex items-center gap-2 text-slate-600"><input aria-label={`Instalado: ${item.descripcion}`} type="checkbox" disabled={locked} checked={item.realizado} onChange={(e) => changeItem(index, { realizado: e.target.checked, cantidad_realizada: 0 })} />Instalado</label>
               {!item.realizado && Number(item.cantidad_realizada) > 0 && <span className="mt-1 block text-xs text-slate-500">En curso</span>}
-              <label className="mt-2 block text-xs font-medium text-slate-600">Lote o N.º de serie{item.requiere_lote_numero_serie ? " *" : " (opcional)"}
-                <textarea aria-label={`Lote o número de serie: ${item.descripcion}`} aria-required={item.requiere_lote_numero_serie && item.realizado}
-                  className="mt-1 block min-h-10 w-full resize-y rounded border p-2 font-normal text-slate-900" disabled={locked} maxLength={500}
-                  value={item.lote_numero_serie || ""} onChange={(e) => changeItem(index, { lote_numero_serie: e.target.value })}
-                  placeholder={item.requiere_lote_numero_serie ? "Obligatorio al marcar Instalado" : "Cargalo cuando corresponda"} />
+              <label className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500"><span>Lote o N.º de serie{item.requiere_lote_numero_serie ? " *" : ""}</span>
+                <input type="text" aria-label={`Lote o número de serie: ${item.descripcion}`} aria-required={item.requiere_lote_numero_serie && item.realizado}
+                  className="h-7 w-56 max-w-full min-w-0 rounded border border-slate-200 px-2 font-normal text-slate-900" disabled={locked} maxLength={500}
+                  value={(item.lote_numero_serie || "").replace(/[\r\n]+/g, ", ")} onChange={(e) => changeItem(index, { lote_numero_serie: e.target.value })}
+                  placeholder={item.requiere_lote_numero_serie ? "Obligatorio al instalar" : "Opcional"} />
               </label>
-              {!esPorLargo(item.unidad_medida) && Number(item.cantidad_prevista) > 1 && <span className="mt-1 block text-xs text-slate-500">Para más de una unidad, separá los identificadores con una coma o un renglón.</span>}
+              {!esPorLargo(item.unidad_medida) && Number(item.cantidad_prevista) > 1 && <span className="mt-1 block text-xs text-slate-500">Separá los identificadores con comas.</span>}
             </td>
             <td className="p-3">{esPorLargo(item.unidad_medida) ? <>
               <span className="flex items-center gap-1">

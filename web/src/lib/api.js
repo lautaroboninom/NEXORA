@@ -1473,6 +1473,16 @@ export const postModelo = (brandId, payloadOrNombre) => {
     api.patch(`/api/preventivos/revisiones/${revisionId}/items/${itemId}/`, payload);
   export const postPreventivoRevisionCerrar = (revisionId, payload) =>
     api.post(`/api/preventivos/revisiones/${revisionId}/cerrar/`, payload);
+  export const getIngresoPreventivoCumplimientos = (ingresoId) =>
+    api.get(`/api/ingresos/${ingresoId}/preventivo-cumplimientos/`);
+  export const postIngresoPreventivoCumplimientos = (ingresoId, payload) =>
+    api.post(`/api/ingresos/${ingresoId}/preventivo-cumplimientos/`, payload);
+  export const getPreventivoSeguimientos = (params = {}) => {
+    const qs = buildQuery(params);
+    return api.get(`/api/preventivos/seguimientos/${qs ? `?${qs}` : ""}`);
+  };
+  export const patchPreventivoSeguimiento = (seguimientoId, payload) =>
+    api.patch(`/api/preventivos/seguimientos/${seguimientoId}/`, payload);
   export const getDeviceEditable = (deviceId) =>
     api.get(`/api/devices/${deviceId}/identificadores/`);
   export const patchDeviceEditable = (deviceId, payload) =>

@@ -147,6 +147,7 @@ function estadoClass(estado) {
   if (estado === "vencido") return "bg-red-100 text-red-800";
   if (estado === "proximo") return "bg-amber-100 text-amber-800";
   if (estado === "sin_plan") return "bg-slate-100 text-slate-700";
+  if (estado === "sin_fecha") return "bg-violet-100 text-violet-800";
   return "bg-emerald-100 text-emerald-800";
 }
 
@@ -154,6 +155,7 @@ function estadoLabel(estado) {
   if (estado === "vencido") return "Vencido";
   if (estado === "proximo") return "Próximo";
   if (estado === "sin_plan") return "Sin plan";
+  if (estado === "sin_fecha") return "Sin fecha";
   if (estado === "al_dia") return "Al día";
   return estado || "-";
 }
@@ -2313,7 +2315,7 @@ export default function Equipos() {
   const [agendaItems, setAgendaItems] = useState([]);
   const [agendaExpanded, setAgendaExpanded] = useState({});
   const [agendaRepuestosByDevice, setAgendaRepuestosByDevice] = useState({});
-  const [agendaCounts, setAgendaCounts] = useState({ total: 0, vencido: 0, proximo: 0, sin_plan: 0, al_dia: 0 });
+  const [agendaCounts, setAgendaCounts] = useState({ total: 0, vencido: 0, proximo: 0, sin_fecha: 0, sin_plan: 0, al_dia: 0 });
   const [agendaEstado, setAgendaEstado] = useState("");
   const [agendaQ, setAgendaQ] = useState("");
   const [agendaCustomerId, setAgendaCustomerId] = useState("");
@@ -2627,26 +2629,19 @@ export default function Equipos() {
       const params = {
         scope: "device",
         only_with_plan: 1,
+        device_id: searchParams.get("device_id") || undefined,
         estado: agendaEstado || undefined,
         customer_id: agendaCustomerId || undefined,
-        q: agendaQ || undefined,
+        q: searchParams.get("device_id") ? undefined : agendaQ || undefined,
       };
       const res = await getPreventivosAgenda(params);
       const items = (res?.items || []).filter((it) => (it?.scope_type || "device") === "device");
-      const counts = { total: items.length, vencido: 0, proximo: 0, sin_plan: 0, al_dia: 0 };
-      items.forEach((it) => {
-        const estado = it?.preventivo_estado;
-        if (estado === "vencido") counts.vencido += 1;
-        else if (estado === "proximo") counts.proximo += 1;
-        else if (estado === "sin_plan") counts.sin_plan += 1;
-        else if (estado === "al_dia") counts.al_dia += 1;
-      });
       setAgendaItems(items);
-      setAgendaCounts(counts);
+      setAgendaCounts(res?.counts || { total: items.length, vencido: 0, proximo: 0, sin_fecha: 0, sin_plan: 0, al_dia: 0 });
     } catch (e) {
       setAgendaErr(e?.message || "No se pudo cargar la agenda de preventivos.");
       setAgendaItems([]);
-      setAgendaCounts({ total: 0, vencido: 0, proximo: 0, sin_plan: 0, al_dia: 0 });
+      setAgendaCounts({ total: 0, vencido: 0, proximo: 0, sin_fecha: 0, sin_plan: 0, al_dia: 0 });
     } finally {
       setAgendaLoading(false);
     }
@@ -2818,7 +2813,7 @@ export default function Equipos() {
     }, 250);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTab, agendaEstado, agendaCustomerId, agendaQ]);
+  }, [activeTab, agendaEstado, agendaCustomerId, agendaQ, searchParams]);
 
   useEffect(() => {
     if (activeTab === "instituciones" || activeTab === "preventivos") loadInstituciones();
@@ -2847,7 +2842,7 @@ export default function Equipos() {
             ultima_revision_fecha: row.preventivo_ultima_revision,
             proxima_revision_fecha: row.preventivo_proxima_revision,
             activa: true,
-            observaciones: "",
+            observaciones: row.preventivo_observaciones || "",
           }
         : null,
     });
@@ -3298,7 +3293,7 @@ export default function Equipos() {
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mb-3">
             <div className="border rounded p-3 bg-red-50"><div className="text-xs text-gray-600">Vencidos</div><div className="text-xl font-semibold text-red-700">{agendaCounts.vencido || 0}</div></div>
             <div className="border rounded p-3 bg-amber-50"><div className="text-xs text-gray-600">Próximos</div><div className="text-xl font-semibold text-amber-700">{agendaCounts.proximo || 0}</div></div>
-            <div className="border rounded p-3 bg-slate-50"><div className="text-xs text-gray-600">Sin plan</div><div className="text-xl font-semibold text-slate-700">{agendaCounts.sin_plan || 0}</div></div>
+            <div className="border rounded p-3 bg-violet-50"><div className="text-xs text-gray-600">Sin fecha</div><div className="text-xl font-semibold text-violet-700">{agendaCounts.sin_fecha || 0}</div></div>
             <div className="border rounded p-3 bg-emerald-50"><div className="text-xs text-gray-600">Total</div><div className="text-xl font-semibold text-emerald-700">{agendaCounts.total || 0}</div></div>
           </div>
 
@@ -3308,6 +3303,7 @@ export default function Equipos() {
               <option value="vencido">Vencido</option>
               <option value="proximo">Próximo</option>
               <option value="sin_plan">Sin plan</option>
+              <option value="sin_fecha">Sin fecha</option>
               <option value="al_dia">Al día</option>
             </select>
             <select className="border rounded p-2" value={agendaCustomerId} onChange={(e) => setAgendaCustomerId(e.target.value)}>

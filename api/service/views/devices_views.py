@@ -555,7 +555,7 @@ class DevicesListView(APIView):
             else "LEFT JOIN customers c_mg_sale ON 1=0"
         )
 
-        if preventivo_estado_raw and preventivo_estado_raw not in ("sin_plan", "al_dia", "proximo", "vencido"):
+        if preventivo_estado_raw and preventivo_estado_raw not in ("sin_plan", "sin_fecha", "al_dia", "proximo", "vencido"):
             return Response({"detail": "preventivo_estado inválido"}, status=400)
         if propiedad_raw and propiedad_raw not in ("mg", "cliente"):
             return Response({"detail": "propiedad inválida"}, status=400)
@@ -712,6 +712,8 @@ class DevicesListView(APIView):
                         "AND CURRENT_DATE <= pp.proxima_revision_fecha "
                         "AND (CURRENT_DATE + (COALESCE(pp.aviso_anticipacion_dias,30) * INTERVAL '1 day'))::date >= pp.proxima_revision_fecha"
                     )
+                elif preventivo_estado_raw == "sin_fecha":
+                    wh.append("pp.id IS NOT NULL AND pp.proxima_revision_fecha IS NULL")
                 elif preventivo_estado_raw == "al_dia":
                     wh.append(
                         "pp.id IS NOT NULL AND ("
@@ -795,6 +797,7 @@ class DevicesListView(APIView):
                   pp.id AS preventivo_plan_id,
                   pp.periodicidad_valor AS preventivo_periodicidad_valor,
                   pp.periodicidad_unidad AS preventivo_periodicidad_unidad,
+                  pp.observaciones AS preventivo_observaciones,
                   pp.ultima_revision_fecha AS preventivo_ultima_revision,
                   pp.proxima_revision_fecha AS preventivo_proxima_revision,
                   pp.aviso_anticipacion_dias AS preventivo_aviso_dias,
@@ -804,6 +807,7 @@ class DevicesListView(APIView):
                     WHEN pp.proxima_revision_fecha IS NOT NULL
                          AND (CURRENT_DATE + (COALESCE(pp.aviso_anticipacion_dias,30) * INTERVAL '1 day'))::date >= pp.proxima_revision_fecha
                          THEN 'proximo'
+                    WHEN pp.proxima_revision_fecha IS NULL THEN 'sin_fecha'
                     ELSE 'al_dia'
                   END) AS preventivo_estado,
                   (CASE

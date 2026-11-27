@@ -14,6 +14,8 @@ import {
   readSeenIds,
   queueBadgeCounts,
   reconcileSeenIds,
+  updatePendingHighlights,
+  QUEUE_KEYS,
 } from "../lib/queue-badges";
 
 export const QUEUE_HIGHLIGHT_MS = 10000;
@@ -113,8 +115,12 @@ export function useMarkQueueSeen(queueKey, { ready = true } = {}) {
         const foto = await refrescarFoto(userId);
         if (cancelado || ultimaFotoDe !== userId) return;
         // Capturar antes de escribir la nueva foto: después la diferencia sería cero.
-        const ids = newQueueIds(readSeenIds(userId, queueKey), foto[queueKey]);
-        setVisit({ userId, queueKey, ids, startedAt: null });
+        const newIds = newQueueIds(readSeenIds(userId, queueKey), foto[queueKey]);
+        const persistent = queueKey === QUEUE_KEYS.PENDIENTES_PRESUPUESTO;
+        const ids = persistent
+          ? updatePendingHighlights(userId, queueKey, foto[queueKey], newIds)
+          : newIds;
+        setVisit({ userId, queueKey, ids, persistent, scrollToNew: !persistent || newIds.size > 0, startedAt: null });
         if (markQueueSeen(foto, queueKey, userId)) notificar();
       } catch (_) {
         // Sin foto no se marca nada: el número queda hasta la próxima visita.
@@ -133,16 +139,20 @@ export function useMarkQueueSeen(queueKey, { ready = true } = {}) {
 
   const startedAt = currentVisit?.startedAt;
   useEffect(() => {
-    if (startedAt == null) return undefined;
+    if (startedAt == null || currentVisit?.persistent) return undefined;
     const timer = window.setTimeout(() => {
       setVisit((previous) => previous?.startedAt === startedAt
         ? { ...previous, ids: new Set() }
         : previous);
     }, Math.max(0, QUEUE_HIGHLIGHT_MS - (Date.now() - startedAt)));
     return () => window.clearTimeout(timer);
-  }, [startedAt]);
+  }, [startedAt, currentVisit?.persistent]);
 
   return startedAt == null ? null : currentVisit;
+}
+
+export function markBudgetRowOpened(userId, id, currentIds) {
+  updatePendingHighlights(userId, QUEUE_KEYS.PENDIENTES_PRESUPUESTO, currentIds, [], id);
 }
 
 /**
@@ -155,7 +165,7 @@ export function useMarkQueueSeen(queueKey, { ready = true } = {}) {
 export function useScrollToFirstNewRow(containerRef, highlight) {
   const startedAt = highlight?.startedAt;
   useEffect(() => {
-    if (startedAt == null) return undefined;
+    if (startedAt == null || highlight?.scrollToNew === false) return undefined;
     // Dos cuadros de espera: que la lista termine de dibujarse y que Pendientes de
     // presupuesto restaure antes su scroll guardado, que si no pisaría el salto.
     let frame = window.requestAnimationFrame(() => {
@@ -167,5 +177,5 @@ export function useScrollToFirstNewRow(containerRef, highlight) {
       });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [containerRef, startedAt]);
+  }, [containerRef, startedAt, highlight?.scrollToNew]);
 }

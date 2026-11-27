@@ -20,7 +20,8 @@ import {
   matchesColumnFilters,
 } from "../lib/ingreso-list-filters";
 import { QUEUE_KEYS } from "../lib/queue-badges";
-import { useMarkQueueSeen } from "../hooks/useQueueBadges";
+import { markBudgetRowOpened, useMarkQueueSeen } from "../hooks/useQueueBadges";
+import { useAuth } from "../context/AuthContext";
 
 
 const SCROLL_STORAGE_KEY = "nexora:pendientes-presupuesto:scroll-y";
@@ -81,6 +82,7 @@ const COLUMNS = [
 ];
 
 export default function PendientesPresupuesto() {
+  const { user } = useAuth();
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -180,6 +182,7 @@ export default function PendientesPresupuesto() {
   const go = (row) => {
     const id = ingresoIdOf(row);
     if (!id) return;
+    markBudgetRowOpened(user?.id, id, rows.map(ingresoIdOf));
     navigate(`/ingresos/${id}`);
   };
 

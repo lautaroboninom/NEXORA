@@ -78,6 +78,8 @@ SCHEMA_COMMANDS: tuple[tuple[str, dict], ...] = (
     # que es lo único que permite devolverlo exactamente ahí cuando el titular vuelve.
     ("apply_suplencias_schema", {}),
     ("apply_technical_interventions_schema", {}),
+    ("apply_preventivos_schema", {}),
+    ("apply_preventivos_seguimiento_schema", {}),
     ("apply_production_orders_schema", {}),
 )
 
@@ -104,7 +106,6 @@ EXCLUDED_SCHEMA_COMMANDS: dict[str, str] = {
     "apply_mg_sale_schema": "Parche histórico de venta MG (04/2026), ya aplicado.",
     "apply_repuestos_schema": "Parche histórico de repuestos (04/2026), ya aplicado.",
     "apply_test_schema": "Parche histórico de protocolos de test (04/2026), ya aplicado.",
-    "apply_preventivos_schema": "Parche histórico de preventivos (04/2026), ya aplicado.",
     "apply_warranty_schema": "Parche histórico de reglas de garantía (11/2025), ya aplicado.",
     "apply_presupuesto_alerts_schema": "Parche histórico de alertas de presupuesto (01/2026), ya aplicado.",
     "apply_quote_terms_schema": "Parche histórico de condiciones comerciales (02/2026), ya aplicado.",

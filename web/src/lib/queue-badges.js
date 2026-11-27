@@ -36,6 +36,24 @@ function storage() {
 export const seenStorageKey = (userId, queueKey) =>
   `nexora:cola-vista:${userId ?? "anon"}:${queueKey}`;
 
+const pendingHighlightKey = (userId, queueKey) =>
+  `nexora:cola-resaltada:${userId ?? "anon"}:${queueKey}`;
+
+export function updatePendingHighlights(userId, queueKey, currentIds, newIds, openedId, store = storage()) {
+  if (!store || !Array.isArray(currentIds)) return new Set(newIds || []);
+  try {
+    const saved = JSON.parse(store.getItem(pendingHighlightKey(userId, queueKey)) || "[]");
+    const current = new Set(currentIds.map(Number));
+    const pending = new Set([...(Array.isArray(saved) ? saved : []), ...(newIds || [])]
+      .map(Number).filter((id) => Number.isFinite(id) && current.has(id)));
+    if (openedId != null) pending.delete(Number(openedId));
+    store.setItem(pendingHighlightKey(userId, queueKey), JSON.stringify([...pending]));
+    return pending;
+  } catch (_) {
+    return new Set(newIds || []);
+  }
+}
+
 /**
  * Los ids que el usuario ya vio en esa cola, o `null` si nunca la abrió en este
  * navegador. La diferencia importa: `null` no es "no vio nada" sino "todavía no

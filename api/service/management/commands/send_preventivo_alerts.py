@@ -4,7 +4,11 @@ from django.core.management.base import BaseCommand
 from django.core.mail import send_mail
 
 from service.views.helpers import _email_append_footer_text, mg_estado_select_sql, q
-from service.notifications import emit_notification, filter_email_recipients_by_preference
+from service.notifications import (
+    emit_notification,
+    filter_email_recipients_by_preference,
+    resolve_notifications,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +77,6 @@ class Command(BaseCommand):
         # La campana usa la lista completa; el correo, sólo los jefes que
         # dejaron prendido el canal Mail en el centro de notificaciones.
         campana = list(recipients)
-        recipients = filter_email_recipients_by_preference("preventivo_vencido", campana)
 
         has_repuestos = True
         try:
@@ -188,6 +191,8 @@ class Command(BaseCommand):
             ) or []
 
         if not rows:
+            resolve_notifications("preventivo_vencido", entity_type="preventivo", entity_id="vencidos")
+            resolve_notifications("preventivo_proximo", entity_type="preventivo", entity_id="proximos")
             self.stdout.write("No hay preventivos para alertar.")
             return
 
@@ -197,6 +202,13 @@ class Command(BaseCommand):
 
         vencidos = [r for r in rows if (r.get("preventivo_estado") or "") == "vencido"]
         proximos = [r for r in rows if (r.get("preventivo_estado") or "") == "proximo"]
+
+        def preventivo_href(row):
+            if row.get("device_id"):
+                return f"/equipos?tab=preventivos&device_id={row['device_id']}"
+            if row.get("customer_id"):
+                return f"/equipos?tab=instituciones&institucion_id={row['customer_id']}"
+            return "/equipos?tab=preventivos"
 
         def fmt_row(r):
             if r.get("scope_type") == "device":
@@ -209,36 +221,26 @@ class Command(BaseCommand):
                 if str(r.get("mg_estado") or "").strip().lower() == "inactivo_venta":
                     interno = ""
                 ns = interno or serie or "-"
-                return (
+                detail = (
                     f"- Plan #{r.get('plan_id')} | Cliente: {r.get('cliente') or '-'} | "
-                    f"Equipo: {equipo} | Serie: {ns} | Proxima: {r.get('proxima_revision_fecha')} | "
+                    f"Equipo: {equipo} | Serie: {ns} | Próxima: {r.get('proxima_revision_fecha')} | "
                     f"Repuesto: {(r.get('repuesto_proximo_nombre') or '-') } | "
                     f"Dias: {r.get('dias_restantes')}"
                 )
-            return (
-                f"- Plan #{r.get('plan_id')} | Institucion: {r.get('cliente') or '-'} | "
-                f"Proxima: {r.get('proxima_revision_fecha')} | Dias: {r.get('dias_restantes')}"
-            )
+            else:
+                detail = (
+                    f"- Plan #{r.get('plan_id')} | Institucion: {r.get('cliente') or '-'} | "
+                    f"Próxima: {r.get('proxima_revision_fecha')} | Días: {r.get('dias_restantes')}"
+                )
+            return f"{detail}\n  Abrir: {_frontend_link(preventivo_href(r))}"
 
-        lines = [
-            "Resumen diario de mantenimientos preventivos",
-            "",
-            f"Vencidos: {len(vencidos)}",
-        ]
-        if vencidos:
-            lines.extend(fmt_row(r) for r in vencidos)
-        lines.extend(["", f"Proximos: {len(proximos)}"])
-        if proximos:
-            lines.extend(fmt_row(r) for r in proximos)
-        lines.extend(["", f"Total considerado: {len(rows)}", ""])
-        lines.append(f"Abrir agenda: {_frontend_link('/equipos?tab=preventivos')}")
-        lines.append("Aviso automático - no responder a este correo.")
-        body = _email_append_footer_text("\n".join(lines))
-        subject = f"Preventivos pendientes - Vencidos: {len(vencidos)} - Proximos: {len(proximos)}"
+        vencidos_recipients = filter_email_recipients_by_preference("preventivo_vencido", campana)
+        proximos_recipients = filter_email_recipients_by_preference("preventivo_proximo", campana)
 
         if opts.get("dry_run"):
-            self.stdout.write(f"[DRY] destinatarios: {', '.join(recipients)}")
-            self.stdout.write(f"[DRY] vencidos={len(vencidos)} proximos={len(proximos)} total={len(rows)}")
+            self.stdout.write(f"[DRY] destinatarios de vencidos: {', '.join(vencidos_recipients)}")
+            self.stdout.write(f"[DRY] destinatarios de próximos: {', '.join(proximos_recipients)}")
+            self.stdout.write(f"[DRY] vencidos={len(vencidos)} próximos={len(proximos)} total={len(rows)}")
             return
 
         try:
@@ -250,7 +252,7 @@ class Command(BaseCommand):
                     emails=campana,
                     title=f"Preventivos vencidos: {len(vencidos)}",
                     body="\n".join(fmt_row(r) for r in vencidos[:8]),
-                    href="/equipos?tab=preventivos",
+                    href=preventivo_href(vencidos[0]),
                     severity="critical",
                     entity_type="preventivo",
                     entity_id="vencidos",
@@ -259,13 +261,15 @@ class Command(BaseCommand):
                     push=True,
                     refresh=True,
                 )
+            else:
+                resolve_notifications("preventivo_vencido", entity_type="preventivo", entity_id="vencidos")
             if proximos:
                 emit_notification(
                     "preventivo_proximo",
                     emails=campana,
                     title=f"Preventivos próximos: {len(proximos)}",
                     body="\n".join(fmt_row(r) for r in proximos[:8]),
-                    href="/equipos?tab=preventivos",
+                    href=preventivo_href(proximos[0]),
                     severity="warning",
                     entity_type="preventivo",
                     entity_id="proximos",
@@ -274,13 +278,36 @@ class Command(BaseCommand):
                     push=True,
                     refresh=True,
                 )
+            else:
+                resolve_notifications("preventivo_proximo", entity_type="preventivo", entity_id="proximos")
         except Exception:
             logger.exception(
                 "No se pudieron crear las notificaciones de preventivos",
                 extra={"vencidos": len(vencidos), "proximos": len(proximos)},
             )
 
-        if _send(subject, body, recipients):
-            self.stdout.write(f"Resumen preventivos enviado a {len(recipients)} destinatarios")
-        else:
-            self.stderr.write("No se pudo enviar el resumen de preventivos")
+        sent = 0
+        failed = []
+        for label, category, recipients in (
+            ("vencidos", vencidos, vencidos_recipients),
+            ("próximos", proximos, proximos_recipients),
+        ):
+            if not category or not recipients:
+                continue
+            lines = [
+                f"Mantenimientos preventivos {label}",
+                "",
+                *(fmt_row(row) for row in category),
+                "",
+                f"Abrir agenda: {_frontend_link(preventivo_href(category[0]))}",
+                "Aviso automático - no responder a este correo.",
+            ]
+            subject = f"Preventivos {label}: {len(category)}"
+            body = _email_append_footer_text("\n".join(lines))
+            if _send(subject, body, recipients):
+                sent += len(recipients)
+            else:
+                failed.append(label)
+        self.stdout.write(f"Resumen preventivos procesado. correos_enviados={sent}")
+        if failed:
+            self.stderr.write(f"Falló el envío del resumen de: {', '.join(failed)}")

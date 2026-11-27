@@ -3497,9 +3497,9 @@ export default function NuevoIngreso() {
               {!garRepLoading && garRepError && <span className="text-xs text-gray-400">No disponible</span>}
             </div>
 
-            <div role="radiogroup" aria-labelledby="faja-garantia-label" aria-describedby="faja-garantia-ayuda" aria-required={currentEquipmentDraft} className="md:col-span-4 md:order-6">
+            <div role="radiogroup" aria-labelledby="faja-garantia-label" aria-required={currentEquipmentDraft} className="md:col-span-4 md:order-6">
               <div id="faja-garantia-label" className="text-sm font-medium text-gray-800">
-                Faja de garantía <span className="text-blue-700">Obligatorio</span>
+                Faja de garantía 
               </div>
               <div className="mt-1 flex flex-wrap gap-4">
                 <label htmlFor="etiq-garantia-ok" className="flex items-center gap-2 text-sm">
@@ -3510,9 +3510,6 @@ export default function NuevoIngreso() {
                   <input id="etiq-garantia-abiertas" type="radio" name="etiq_garantia_ok" value="abiertas" checked={form.etiq_garantia_ok === false} onChange={() => setForm((f) => ({ ...f, etiq_garantia_ok: false }))} />
                   <span>Abiertas</span>
                 </label>
-              </div>
-              <div id="faja-garantia-ayuda" className="mt-1 text-xs text-gray-500">
-                Elija «OK» o «Abiertas» antes de agregar cada equipo al remito.
               </div>
             </div>
           </div>

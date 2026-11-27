@@ -164,6 +164,9 @@ from .views.preventivos_views import (
     PreventivoRevisionItemsView,
     PreventivoRevisionItemDetailView,
     PreventivoRevisionCerrarView,
+    IngresoPreventivoCumplimientosView,
+    PreventivoSeguimientosView,
+    PreventivoSeguimientoDetailView,
 )
 from .views.portal_integration_views import (
     PortalInternalBejermanClientUpsertView,
@@ -436,6 +439,9 @@ urlpatterns = [
     path("preventivos/revisiones/<int:revision_id>/items/", PreventivoRevisionItemsView.as_view()),
     path("preventivos/revisiones/<int:revision_id>/items/<int:item_id>/", PreventivoRevisionItemDetailView.as_view()),
     path("preventivos/revisiones/<int:revision_id>/cerrar/", PreventivoRevisionCerrarView.as_view()),
+    path("ingresos/<int:ingreso_id>/preventivo-cumplimientos/", IngresoPreventivoCumplimientosView.as_view()),
+    path("preventivos/seguimientos/", PreventivoSeguimientosView.as_view()),
+    path("preventivos/seguimientos/<int:seguimiento_id>/", PreventivoSeguimientoDetailView.as_view()),
     path("clientes/<int:customer_id>/general/", GeneralPorClienteView.as_view()),
     path("clientes/<int:customer_id>/general/export/", GeneralPorClienteExportView.as_view()),
     # utilidades

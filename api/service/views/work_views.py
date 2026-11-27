@@ -766,22 +766,17 @@ def _alert_rows_derivado(request, rule):
 def _preventivo_rows(rule, vencidos=True):
     if not _table_exists("preventivo_planes"):
         return []
-    days = _rule_days(rule)
-    if vencidos:
-        where = "p.proxima_revision_fecha IS NOT NULL AND p.proxima_revision_fecha < CURRENT_DATE"
-        params = []
-    else:
-        where = "p.proxima_revision_fecha IS NOT NULL AND p.proxima_revision_fecha >= CURRENT_DATE AND p.proxima_revision_fecha <= CURRENT_DATE + %s::int"
-        params = [days]
     return _safe_rows(
-        f"""
+        """
         SELECT p.id AS preventivo_plan_id,
                p.scope_type::text AS scope_type,
                p.device_id,
                p.customer_id,
-               p.proxima_revision_fecha,
-               GREATEST(0, (CURRENT_DATE - p.proxima_revision_fecha))::int AS dias_vencido,
-               GREATEST(0, (p.proxima_revision_fecha - CURRENT_DATE))::int AS dias_restantes,
+               obligation.proxima_revision_fecha,
+               obligation.nombre AS obligacion,
+               obligation.repuesto_id AS preventivo_repuesto_id,
+               GREATEST(0, (CURRENT_DATE - obligation.proxima_revision_fecha))::int AS dias_vencido,
+               GREATEST(0, (obligation.proxima_revision_fecha - CURRENT_DATE))::int AS dias_restantes,
                COALESCE(c.razon_social, cd.razon_social, '') AS cliente,
                COALESCE(d.numero_serie,'') AS numero_serie,
                COALESCE(d.numero_interno,'') AS numero_interno,
@@ -795,11 +790,36 @@ def _preventivo_rows(rule, vencidos=True):
           LEFT JOIN customers c ON c.id = p.customer_id
           LEFT JOIN marcas b ON b.id = d.marca_id
           LEFT JOIN models m ON m.id = d.model_id
+          JOIN LATERAL (
+            SELECT candidates.proxima_revision_fecha, candidates.nombre, candidates.repuesto_id
+              FROM (
+                SELECT p.proxima_revision_fecha, 'Control general'::text AS nombre, NULL::integer AS repuesto_id
+                 WHERE p.proxima_revision_fecha IS NOT NULL
+                UNION ALL
+                SELECT pr.proxima_revision_fecha, COALESCE(pr.nombre_repuesto, 'Repuesto'), pr.id
+                  FROM preventivo_plan_repuestos pr
+                 WHERE pr.plan_id = p.id AND pr.activa = TRUE
+                   AND pr.proxima_revision_fecha IS NOT NULL
+              ) candidates
+             ORDER BY candidates.proxima_revision_fecha, candidates.repuesto_id NULLS FIRST
+             LIMIT 1
+          ) obligation ON TRUE
          WHERE p.activa = TRUE
-           AND {where}
-         ORDER BY p.proxima_revision_fecha ASC, p.id ASC
+           AND (
+             (CAST(%s AS boolean) AND obligation.proxima_revision_fecha < CURRENT_DATE)
+             OR
+             (NOT CAST(%s AS boolean)
+              AND obligation.proxima_revision_fecha >= CURRENT_DATE
+              AND obligation.proxima_revision_fecha <= CURRENT_DATE +
+                GREATEST(0, COALESCE((
+                  SELECT pr.aviso_anticipacion_dias
+                    FROM preventivo_plan_repuestos pr
+                   WHERE pr.id = obligation.repuesto_id
+                ), p.aviso_anticipacion_dias))::int)
+           )
+         ORDER BY obligation.proxima_revision_fecha ASC, p.id ASC
         """,
-        params,
+        [bool(vencidos), bool(vencidos)],
     )
 
 
@@ -812,7 +832,13 @@ def _preventivo_alert_payload(key, rule, rows, vencidos=True):
                 **row,
                 "id": plan_id,
                 "alert_key": key,
-                "href": "/equipos",
+                "href": (
+                    f"/equipos?tab=preventivos&device_id={row['device_id']}"
+                    if row.get("device_id")
+                    else f"/equipos?tab=instituciones&institucion_id={row['customer_id']}"
+                    if row.get("customer_id")
+                    else "/equipos?tab=preventivos"
+                ),
                 "next_action": "Programar revisión preventiva" if vencidos else "Planificar revisión preventiva",
             }
         )
@@ -822,7 +848,7 @@ def _preventivo_alert_payload(key, rule, rows, vencidos=True):
         "description": rule.get("description"),
         "severity": rule.get("severity"),
         "count": len(rows),
-        "href": "/equipos",
+        "href": items[0]["href"] if items else "/equipos?tab=preventivos",
         "items": items,
     }
 

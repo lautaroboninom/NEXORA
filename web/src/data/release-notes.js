@@ -2,6 +2,40 @@
 // El mensaje viaja con la versión instalada y se muestra después de iniciar sesión.
 export const RELEASE_NOTES = [
   {
+    id: "2026.11.27.2",
+    date: "2026-11-27",
+    title: "Trazabilidad y seguimiento de mantenimientos preventivos",
+    intro: "La agenda identifica vencimientos y planes sin fecha. La hoja de servicio permite confirmar qué tareas preventivas se completaron en una OS, y las visitas institucionales dejan seguimientos cuando algún equipo queda pendiente.",
+    sections: [
+      {
+        title: "En la hoja de servicio",
+        items: [
+          "Con una OS terminada y trabajo realizado registrado, se puede asociar la tarea a una obligación del plan preventivo del equipo.",
+          "El registro conserva la OS, la fecha y la evidencia de trabajo; se puede decidir por obligación si también se actualiza su próximo vencimiento.",
+          "Diagnosticar una orden o corregir su fecha de servicio ya no adelanta el calendario preventivo por sí solo.",
+        ],
+      },
+      {
+        title: "En Instituciones",
+        items: [
+          "Al finalizar una visita, los equipos pendientes o que no se pudieron revisar aparecen en Seguimientos pendientes.",
+          "Cada seguimiento se puede asignar, programar y resolver. Un resultado OK queda registrado como cumplimiento preventivo.",
+        ],
+      },
+      {
+        title: "En Equipos y los avisos",
+        items: [
+          "Cuando un repuesto no tiene fecha, la agenda mantiene visible el vencimiento del control general del equipo.",
+          "Los planes que todavía no tienen fecha aparecen como «Sin fecha» para facilitar su revisión.",
+          "Los contadores reflejan el total de la agenda aunque se aplique un filtro por estado.",
+          "Al editar un plan se conservan las observaciones ya cargadas.",
+          "Los vencimientos del tablero consideran también la fecha individual de cada repuesto.",
+          "Los correos de vencidos y próximos respetan la preferencia de cada tipo de aviso y se envían por separado.",
+        ],
+      },
+    ],
+  },
+  {
     id: "2026.11.27.1",
     date: "2026-11-27",
     title: "Repuestos que se miden por largo: carga en centímetros",

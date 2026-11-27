@@ -3,12 +3,14 @@ import datetime as dt
 
 from django.conf import settings
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import permissions
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from ..mg_codes import sql_is_mg_code
+from ..permissions import require_permission
 from .helpers import _set_audit_user, exec_returning, exec_void, q, require_roles
 
 _PERIOD_UNITS = {"dias", "meses", "anios"}
@@ -90,9 +92,9 @@ def _preventivo_state(proxima, aviso_dias, has_plan=True, today=None):
     if not has_plan:
         return "sin_plan", None
     if today is None:
-        today = dt.date.today()
+        today = timezone.localdate()
     if not proxima:
-        return "al_dia", None
+        return "sin_fecha", None
     if today > proxima:
         return "vencido", (proxima - today).days
     lead = max(0, int(aviso_dias or 0))
@@ -393,7 +395,9 @@ def _resolve_effective_plan_dates(plan_row):
         return None
     plan_id = plan_row.get("id")
     nearest = _find_nearest_plan_repuesto(plan_id) if plan_id else None
-    if nearest:
+    plan_next = plan_row.get("proxima_revision_fecha")
+    rep_next = nearest.get("repuesto_proxima_revision_fecha") if nearest else None
+    if nearest and rep_next and (not plan_next or rep_next < plan_next):
         return {
             "source": "repuesto",
             "repuesto_proximo_id": nearest.get("repuesto_id"),
@@ -901,6 +905,101 @@ def _set_plan_last_revision(rev, fecha_realizada, uid):
     )
 
 
+def _sync_customer_revision_item_outcome(rev, item, uid):
+    if (rev.get("scope_type") or "").strip().lower() != "customer" or rev.get("estado") != "cerrada":
+        return
+    state = (item.get("estado_item") or "").strip().lower()
+    item_id = item.get("id")
+    plan_id = rev.get("plan_id")
+    customer_id = rev.get("plan_customer_id")
+    fecha = rev.get("fecha_realizada") or timezone.localdate()
+    evidence = "; ".join(
+        value for value in (
+            (item.get("notas") or "").strip(),
+            (item.get("accesorios_detalle") or "").strip(),
+            "Control general confirmado en visita preventiva institucional.",
+        ) if value
+    )[:5000]
+
+    if state == "ok":
+        exec_void(
+            """
+            INSERT INTO preventivo_cumplimientos(
+              plan_id, revision_item_id, cumplida_fecha, origen,
+              obligacion_key, evidencia, created_by, vigente
+            ) VALUES (%s, %s, %s, 'institucion', 'control_general', %s, %s, TRUE)
+            ON CONFLICT (revision_item_id, obligacion_key) WHERE revision_item_id IS NOT NULL
+            DO UPDATE SET cumplida_fecha=EXCLUDED.cumplida_fecha,
+                          evidencia=EXCLUDED.evidencia,
+                          created_by=EXCLUDED.created_by,
+                          vigente=TRUE,
+                          anulado_en=NULL,
+                          anulado_por=NULL,
+                          anulacion_motivo=NULL
+            """,
+            [plan_id, item_id, fecha, evidence, uid],
+        )
+        exec_void(
+            """
+            UPDATE preventivo_seguimientos
+               SET estado='resuelto', resultado='ok', resuelto_en=COALESCE(resuelto_en, CURRENT_TIMESTAMP),
+                   resuelto_por=COALESCE(resuelto_por, %s),
+                   detalle=CONCAT_WS(E'\\n', NULLIF(detalle,''), 'El resultado de la visita fue corregido a OK.'),
+                   updated_at=CURRENT_TIMESTAMP
+             WHERE revision_item_id=%s AND estado IN ('pendiente','programado')
+            """,
+            [uid, item_id],
+        )
+        return
+
+    exec_void(
+        """
+        UPDATE preventivo_cumplimientos
+           SET vigente=FALSE,
+               anulado_en=COALESCE(anulado_en, CURRENT_TIMESTAMP),
+               anulado_por=%s,
+               anulacion_motivo=%s
+         WHERE revision_item_id=%s
+           AND obligacion_key='control_general'
+           AND vigente=TRUE
+        """,
+        [uid, f"El resultado de la visita fue corregido a {state or 'sin resultado'}.", item_id],
+    )
+    if state not in ("pendiente", "no_controlado"):
+        if state == "retirado":
+            exec_void(
+                """
+                UPDATE preventivo_seguimientos
+                   SET estado='cerrado', resultado='retirado', resuelto_en=COALESCE(resuelto_en, CURRENT_TIMESTAMP),
+                       resuelto_por=COALESCE(resuelto_por, %s),
+                       detalle=CONCAT_WS(E'\\n', NULLIF(detalle,''), 'Equipo corregido como retirado en la visita.'),
+                       updated_at=CURRENT_TIMESTAMP
+                 WHERE revision_item_id=%s AND estado IN ('pendiente','programado')
+                """,
+                [uid, item_id],
+            )
+        return
+
+    resultado = "no_controlado" if state == "no_controlado" else None
+    detalle = (item.get("motivo_no_control") or "").strip()
+    if not detalle:
+        detalle = "Resultado pendiente de completar después de la visita."
+    exec_void(
+        """
+        INSERT INTO preventivo_seguimientos(
+          revision_item_id, plan_id, customer_id, device_id, estado,
+          resultado, detalle
+        ) VALUES (%s, %s, %s, %s, 'pendiente', %s, %s)
+        ON CONFLICT (revision_item_id) DO UPDATE
+          SET resultado=EXCLUDED.resultado,
+              detalle=EXCLUDED.detalle,
+              updated_at=CURRENT_TIMESTAMP
+        WHERE preventivo_seguimientos.estado IN ('pendiente','programado')
+        """,
+        [item_id, plan_id, customer_id, item.get("device_id"), resultado, detalle],
+    )
+
+
 def _sql_name_key(expr):
     """Clave para comparar razones sociales: sin espacios de más y sin distinguir mayúsculas."""
     return f"LOWER(REGEXP_REPLACE(BTRIM(COALESCE({expr}, '')), '\\s+', ' ', 'g'))"
@@ -1166,7 +1265,14 @@ def _agenda_plan_items(scope=None, customer_id=None, q_text="", estado=None):
     rows = _agenda_plan_rows(scope=scope, customer_id=customer_id, q_text=q_text)
     items = []
     for row in rows:
-        use_repuesto = (row.get("scope_type") == "device") and int(row.get("repuestos_total") or 0) > 0
+        plan_next = row.get("proxima_revision_fecha")
+        rep_next = row.get("repuesto_proxima_revision_fecha")
+        use_repuesto = (
+            row.get("scope_type") == "device"
+            and int(row.get("repuestos_total") or 0) > 0
+            and rep_next is not None
+            and (plan_next is None or rep_next < plan_next)
+        )
         if use_repuesto:
             base_ultima = row.get("repuesto_ultima_revision_fecha")
             base_proxima = row.get("repuesto_proxima_revision_fecha")
@@ -1205,6 +1311,7 @@ def _agenda_plan_items(scope=None, customer_id=None, q_text="", estado=None):
                 "aviso_anticipacion_dias": row.get("aviso_anticipacion_dias"),
                 "ultima_revision_fecha": base_ultima,
                 "proxima_revision_fecha": base_proxima,
+                "plan_proxima_revision_fecha": plan_next,
                 "preventivo_estado": state,
                 "preventivo_dias_restantes": days,
                 "preventivo_source": source,
@@ -1421,7 +1528,7 @@ def _agenda_sort(items):
 
 
 def _agenda_counts(items):
-    counts = {"vencido": 0, "proximo": 0, "sin_plan": 0, "al_dia": 0}
+    counts = {"vencido": 0, "proximo": 0, "sin_fecha": 0, "sin_plan": 0, "al_dia": 0}
     for it in items:
         st = (it.get("preventivo_estado") or "").strip().lower()
         if st in counts:
@@ -1797,7 +1904,9 @@ class DevicePreventivoRevisionCreateView(APIView):
             return Response({"detail": "El equipo no tiene plan activo"}, status=404)
 
         d = request.data or {}
-        fecha_realizada = _parse_date(d.get("fecha_realizada"), "fecha_realizada") or dt.date.today()
+        fecha_realizada = _parse_date(d.get("fecha_realizada"), "fecha_realizada") or timezone.localdate()
+        if fecha_realizada > timezone.localdate():
+            raise ValidationError({"fecha_realizada": "No puede ser una fecha futura."})
         uid = _uid(request)
         repuesto_ids_raw = d.get("repuesto_ids")
         repuesto_ids = None
@@ -1859,13 +1968,14 @@ class DevicePreventivoRevisionCreateView(APIView):
                 rep = by_id.get(rid)
                 rep_name = _txt_norm(rep.get("nombre_repuesto")) or f"Repuesto #{rid}"
                 reset_recuento = rid in reset_recuento_set
-                exec_void(
+                revision_item_id = exec_returning(
                     """
                     INSERT INTO preventivo_revision_items(
                       revision_id, orden, device_id, equipo_snapshot, serie_snapshot,
                       interno_snapshot, estado_item, motivo_no_control, ubicacion_detalle,
                       accesorios_cambiados, accesorios_detalle, notas, arrastrar_proxima
                     ) VALUES (%s, %s, NULL, %s, NULL, NULL, 'ok', NULL, NULL, false, NULL, %s, true)
+                    RETURNING id
                     """,
                     [
                         revision_id,
@@ -1875,6 +1985,26 @@ class DevicePreventivoRevisionCreateView(APIView):
                         if reset_recuento
                         else "Trabajo registrado sin reiniciar el recuento preventivo.",
                     ],
+                )
+                evidencia = (
+                    "Repuesto registrado desde el mantenimiento preventivo del equipo. "
+                    + ((d.get("resumen") or "").strip())
+                ).strip()[:5000]
+                exec_void(
+                    """
+                    INSERT INTO preventivo_cumplimientos(
+                      plan_id, repuesto_id, revision_item_id, cumplida_fecha, origen,
+                      obligacion_key, evidencia, created_by
+                    ) VALUES (%s, %s, %s, %s, 'equipo', %s, %s, %s)
+                    ON CONFLICT (revision_item_id, obligacion_key) WHERE revision_item_id IS NOT NULL
+                    DO UPDATE SET cumplida_fecha=EXCLUDED.cumplida_fecha,
+                                  evidencia=EXCLUDED.evidencia,
+                                  vigente=TRUE,
+                                  anulado_en=NULL,
+                                  anulado_por=NULL,
+                                  anulacion_motivo=NULL
+                    """,
+                    [plan.get("id"), rid, revision_item_id, fecha_realizada, f"repuesto:{rid}", evidencia, uid],
                 )
                 if reset_recuento:
                     proxima_rep = _add_period(
@@ -1889,18 +2019,20 @@ class DevicePreventivoRevisionCreateView(APIView):
                                proxima_revision_fecha=%s,
                                updated_by=%s
                          WHERE id=%s
+                           AND (ultima_revision_fecha IS NULL OR ultima_revision_fecha <= %s)
                         """,
-                        [fecha_realizada, proxima_rep, uid, rid],
+                        [fecha_realizada, proxima_rep, uid, rid, fecha_realizada],
                     )
         else:
             normalized = _normalize_item_payload(d, device_id=device_id)
-            exec_void(
+            revision_item_id = exec_returning(
                 """
                 INSERT INTO preventivo_revision_items(
                   revision_id, orden, device_id, equipo_snapshot, serie_snapshot,
                   interno_snapshot, estado_item, motivo_no_control, ubicacion_detalle,
                   accesorios_cambiados, accesorios_detalle, notas, arrastrar_proxima
                 ) VALUES (%s, 1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 [
                     revision_id,
@@ -1918,21 +2050,47 @@ class DevicePreventivoRevisionCreateView(APIView):
                 ],
             )
 
-            proxima = _add_period(
-                fecha_realizada,
-                int(plan.get("periodicidad_valor") or 0),
-                plan.get("periodicidad_unidad"),
-            )
-            exec_void(
-                """
-                UPDATE preventivo_planes
-                   SET ultima_revision_fecha=%s,
-                       proxima_revision_fecha=%s,
-                       updated_by=%s
-                 WHERE id=%s
-                """,
-                [fecha_realizada, proxima, uid, plan.get("id")],
-            )
+            if normalized.get("estado_item") == "ok":
+                evidencia = "; ".join(
+                    value for value in (
+                        (normalized.get("notas") or "").strip(),
+                        (normalized.get("accesorios_detalle") or "").strip(),
+                        "Control general registrado en revisión preventiva del equipo.",
+                    ) if value
+                )[:5000]
+                exec_void(
+                    """
+                    INSERT INTO preventivo_cumplimientos(
+                      plan_id, revision_item_id, cumplida_fecha, origen,
+                      obligacion_key, evidencia, created_by
+                    ) VALUES (%s, %s, %s, 'equipo', 'control_general', %s, %s)
+                    ON CONFLICT (revision_item_id, obligacion_key) WHERE revision_item_id IS NOT NULL
+                    DO UPDATE SET cumplida_fecha=EXCLUDED.cumplida_fecha,
+                                  evidencia=EXCLUDED.evidencia,
+                                  vigente=TRUE,
+                                  anulado_en=NULL,
+                                  anulado_por=NULL,
+                                  anulacion_motivo=NULL
+                    """,
+                    [plan.get("id"), revision_item_id, fecha_realizada, evidencia, uid],
+                )
+                if normalized.get("arrastrar_proxima"):
+                    proxima = _add_period(
+                        fecha_realizada,
+                        int(plan.get("periodicidad_valor") or 0),
+                        plan.get("periodicidad_unidad"),
+                    )
+                    exec_void(
+                        """
+                        UPDATE preventivo_planes
+                           SET ultima_revision_fecha=%s,
+                               proxima_revision_fecha=%s,
+                               updated_by=%s
+                         WHERE id=%s
+                           AND (ultima_revision_fecha IS NULL OR ultima_revision_fecha <= %s)
+                        """,
+                        [fecha_realizada, proxima, uid, plan.get("id"), fecha_realizada],
+                    )
 
         rev = _fetch_revision(revision_id)
         return Response(
@@ -1944,6 +2102,262 @@ class DevicePreventivoRevisionCreateView(APIView):
             },
             status=201,
         )
+
+
+def _preventivo_order_payload(ingreso_id):
+    ingreso = q(
+        """
+        SELECT i.id, i.device_id, i.estado::text AS estado, i.resolucion,
+               COALESCE(i.trabajos_realizados, '') AS trabajos_realizados
+          FROM ingresos i
+         WHERE i.id=%s
+        """,
+        [ingreso_id],
+        one=True,
+    )
+    if not ingreso:
+        return None
+    plan = _fetch_active_plan("device", ingreso.get("device_id")) if ingreso.get("device_id") else None
+    if not plan:
+        return {"ingreso": ingreso, "plan": None, "obligaciones": [], "elegible": False}
+
+    tiene_trabajo_tecnico = False
+    if q("SELECT to_regclass('technical_interventions') IS NOT NULL AS existe", one=True) or {}:
+        tecnica = q(
+            """
+            SELECT EXISTS (
+              SELECT 1
+                FROM technical_interventions ti
+               WHERE ti.ingreso_id=%s
+                 AND (
+                   ti.sin_falla=TRUE
+                   OR (
+                     ti.submitted_at IS NOT NULL
+                     AND ti.submitted_revision=ti.scope_revision
+                     AND EXISTS (
+                       SELECT 1
+                         FROM technical_intervention_items tii
+                        WHERE tii.ingreso_id=ti.ingreso_id
+                          AND tii.tipo='trabajo'
+                          AND tii.cantidad_realizada > 0
+                     )
+                   )
+                 )
+            ) AS existe
+            """,
+            [ingreso_id],
+            one=True,
+        ) or {}
+        tiene_trabajo_tecnico = bool(tecnica.get("existe"))
+
+    estado = (ingreso.get("estado") or "").strip().lower()
+    resolucion = (ingreso.get("resolucion") or "").strip().lower()
+    trabajo_texto = (ingreso.get("trabajos_realizados") or "").strip()
+    estado_finalizado = estado in {"reparado", "controlado_sin_defecto", "liberado", "entregado"}
+    resolucion_final = resolucion in {"reparado", "cambio", "no_se_encontro_falla"}
+    hay_evidencia = bool(trabajo_texto or tiene_trabajo_tecnico)
+    elegible = estado_finalizado and resolucion_final and hay_evidencia
+    motivo = ""
+    if not estado_finalizado or not resolucion_final:
+        motivo = "La OS debe tener una resolución técnica terminada."
+    elif not hay_evidencia:
+        motivo = "La OS necesita trabajo realizado o una intervención técnica confirmada."
+
+    obligaciones = [
+        {
+            "key": "control_general",
+            "repuesto_id": None,
+            "nombre": "Control general del equipo",
+            "ultima_revision_fecha": plan.get("ultima_revision_fecha"),
+            "proxima_revision_fecha": plan.get("proxima_revision_fecha"),
+            "periodicidad_valor": plan.get("periodicidad_valor"),
+            "periodicidad_unidad": plan.get("periodicidad_unidad"),
+        }
+    ]
+    for repuesto in _fetch_plan_repuestos_raw(plan.get("id")):
+        obligaciones.append(
+            {
+                "key": f"repuesto:{repuesto.get('id')}",
+                "repuesto_id": repuesto.get("id"),
+                "nombre": repuesto.get("nombre_repuesto") or "Repuesto",
+                "ultima_revision_fecha": repuesto.get("ultima_revision_fecha"),
+                "proxima_revision_fecha": repuesto.get("proxima_revision_fecha"),
+                "periodicidad_valor": repuesto.get("periodicidad_valor"),
+                "periodicidad_unidad": repuesto.get("periodicidad_unidad"),
+            }
+        )
+    cumplimientos = q(
+        """
+        SELECT obligacion_key, cumplida_fecha, evidencia
+          FROM preventivo_cumplimientos
+         WHERE ingreso_id=%s AND plan_id=%s AND vigente=TRUE
+        """,
+        [ingreso_id, plan.get("id")],
+    ) or []
+    cumplidos_por_key = {row.get("obligacion_key"): row for row in cumplimientos}
+    for obligacion in obligaciones:
+        cumplida = cumplidos_por_key.get(obligacion["key"])
+        obligacion["cumplida"] = bool(cumplida)
+        obligacion["cumplida_fecha"] = cumplida.get("cumplida_fecha") if cumplida else None
+        obligacion["evidencia"] = cumplida.get("evidencia") if cumplida else ""
+
+    return {
+        "ingreso": ingreso,
+        "plan": _serialize_plan(plan),
+        "obligaciones": obligaciones,
+        "elegible": elegible,
+        "motivo_bloqueo": motivo,
+    }
+
+
+class IngresoPreventivoCumplimientosView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, ingreso_id: int):
+        require_permission(request, "action.devices_preventivos.manage")
+        payload = _preventivo_order_payload(ingreso_id)
+        if payload is None:
+            return Response({"detail": "Orden de servicio inexistente"}, status=404)
+        return Response(payload)
+
+    @transaction.atomic
+    def post(self, request, ingreso_id: int):
+        require_permission(request, "action.devices_preventivos.manage")
+        _set_audit_user(request)
+        ingreso = q(
+            """
+            SELECT i.id, i.device_id, i.estado::text AS estado, i.resolucion,
+                   COALESCE(i.trabajos_realizados, '') AS trabajos_realizados
+              FROM ingresos i
+             WHERE i.id=%s
+             FOR UPDATE
+            """,
+            [ingreso_id],
+            one=True,
+        )
+        if not ingreso:
+            return Response({"detail": "Orden de servicio inexistente"}, status=404)
+        plan = q(
+            """
+            SELECT id, scope_type::text AS scope_type, device_id, customer_id,
+                   periodicidad_valor, periodicidad_unidad::text AS periodicidad_unidad,
+                   aviso_anticipacion_dias, ultima_revision_fecha, proxima_revision_fecha,
+                   activa, COALESCE(observaciones,'') AS observaciones
+              FROM preventivo_planes
+             WHERE scope_type='device' AND device_id=%s AND activa=TRUE
+             ORDER BY id DESC
+             LIMIT 1
+             FOR UPDATE
+            """,
+            [ingreso.get("device_id")],
+            one=True,
+        ) if ingreso.get("device_id") else None
+        if not plan:
+            return Response({"detail": "El equipo no tiene un plan preventivo activo"}, status=404)
+        payload = _preventivo_order_payload(ingreso_id)
+        if not payload.get("elegible"):
+            return Response({"detail": payload.get("motivo_bloqueo") or "La OS todavía no está terminada."}, status=409)
+
+        data = request.data or {}
+        fecha = _parse_date(data.get("cumplida_fecha"), "cumplida_fecha", required=True)
+        if fecha > timezone.localdate():
+            raise ValidationError({"cumplida_fecha": "No puede ser una fecha futura."})
+        raw_obligaciones = data.get("obligaciones")
+        if not isinstance(raw_obligaciones, (list, tuple)) or not raw_obligaciones:
+            raise ValidationError({"obligaciones": "Debe seleccionar al menos una obligación cumplida."})
+
+        repuestos_bloqueados = q(
+            """
+            SELECT id, periodicidad_valor, periodicidad_unidad::text AS periodicidad_unidad
+              FROM preventivo_plan_repuestos
+             WHERE plan_id=%s AND activa=TRUE
+             ORDER BY id
+             FOR UPDATE
+            """,
+            [plan.get("id")],
+        ) or []
+        periodicidades = {int(item["id"]): item for item in repuestos_bloqueados}
+        disponibles = {item["key"]: item for item in payload["obligaciones"]}
+        recibidas = []
+        vistos = set()
+        for raw in raw_obligaciones:
+            if not isinstance(raw, dict):
+                raise ValidationError({"obligaciones": "Cada obligación debe ser un objeto."})
+            repuesto_id = raw.get("repuesto_id")
+            if repuesto_id in (None, ""):
+                key = "control_general"
+                repuesto_id = None
+            else:
+                repuesto_id = _parse_int(repuesto_id, "obligaciones.repuesto_id", required=True, min_value=1)
+                key = f"repuesto:{repuesto_id}"
+            if key not in disponibles or (repuesto_id is not None and repuesto_id not in periodicidades):
+                raise ValidationError({"obligaciones": f"La obligación {key} no pertenece al plan activo."})
+            if key in vistos:
+                raise ValidationError({"obligaciones": f"La obligación {key} está repetida."})
+            actualizar = _parse_bool(raw.get("actualizar_proxima"), None)
+            if actualizar is None:
+                raise ValidationError({"obligaciones.actualizar_proxima": "Debe indicar si se actualiza el próximo vencimiento."})
+            vistos.add(key)
+            recibidas.append((key, repuesto_id, bool(actualizar)))
+
+        evidencia_base = (ingreso.get("trabajos_realizados") or "").strip()
+        if not evidencia_base:
+            evidencia_base = f"Intervención técnica confirmada en la OS {ingreso_id}."
+        for key, repuesto_id, actualizar in recibidas:
+            evidencia = f"OS {ingreso_id}: {evidencia_base}"[:5000]
+            exec_void(
+                """
+                INSERT INTO preventivo_cumplimientos(
+                  plan_id, repuesto_id, ingreso_id, cumplida_fecha, origen,
+                  obligacion_key, evidencia, created_by
+                ) VALUES (%s, %s, %s, %s, 'orden', %s, %s, %s)
+                ON CONFLICT (ingreso_id, obligacion_key) WHERE ingreso_id IS NOT NULL
+                DO UPDATE SET plan_id=EXCLUDED.plan_id,
+                              repuesto_id=EXCLUDED.repuesto_id,
+                              cumplida_fecha=EXCLUDED.cumplida_fecha,
+                              evidencia=EXCLUDED.evidencia
+                """,
+                [plan.get("id"), repuesto_id, ingreso_id, fecha, key, evidencia, _uid(request)],
+            )
+            if not actualizar:
+                continue
+            if repuesto_id is None:
+                proxima = _add_period(
+                    fecha,
+                    int(plan.get("periodicidad_valor") or 0),
+                    plan.get("periodicidad_unidad"),
+                )
+                exec_void(
+                    """
+                    UPDATE preventivo_planes
+                       SET ultima_revision_fecha=%s,
+                           proxima_revision_fecha=%s,
+                           updated_by=%s
+                     WHERE id=%s AND activa=TRUE
+                       AND (ultima_revision_fecha IS NULL OR ultima_revision_fecha <= %s)
+                    """,
+                    [fecha, proxima, _uid(request), plan.get("id"), fecha],
+                )
+            else:
+                obligacion = periodicidades[repuesto_id]
+                proxima = _add_period(
+                    fecha,
+                    int(obligacion.get("periodicidad_valor") or 0),
+                    obligacion.get("periodicidad_unidad"),
+                )
+                exec_void(
+                    """
+                    UPDATE preventivo_plan_repuestos
+                       SET ultima_revision_fecha=%s,
+                           proxima_revision_fecha=%s,
+                           updated_by=%s
+                     WHERE id=%s AND plan_id=%s AND activa=TRUE
+                       AND (ultima_revision_fecha IS NULL OR ultima_revision_fecha <= %s)
+                    """,
+                    [fecha, proxima, _uid(request), repuesto_id, plan.get("id"), fecha],
+                )
+
+        return Response({"ok": True, **_preventivo_order_payload(ingreso_id)})
 
 
 class DevicePreventivoRepuestosView(APIView):
@@ -2130,17 +2544,21 @@ class PreventivoAgendaView(APIView):
         estado = (request.GET.get("estado") or "").strip().lower() or None
         q_text = (request.GET.get("q") or "").strip()
         customer_id = request.GET.get("customer_id")
+        device_id = request.GET.get("device_id")
         only_with_plan = bool(_parse_bool(request.GET.get("only_with_plan"), False))
         limit = _parse_int(request.GET.get("limit"), "limit", required=False, default=500, min_value=1)
         limit = min(limit, 2000)
 
         if scope and scope not in ("device", "customer"):
             raise ValidationError({"scope": "debe ser device|customer"})
-        if estado and estado not in ("sin_plan", "al_dia", "proximo", "vencido"):
-            raise ValidationError({"estado": "debe ser sin_plan|al_dia|próximo|vencido"})
+        if estado and estado not in ("sin_plan", "sin_fecha", "al_dia", "proximo", "vencido"):
+            raise ValidationError({"estado": "debe ser sin_plan|sin_fecha|al_dia|próximo|vencido"})
         cid = None
         if customer_id not in (None, ""):
             cid = _parse_int(customer_id, "customer_id", required=True, min_value=1)
+        did = None
+        if device_id not in (None, ""):
+            did = _parse_int(device_id, "device_id", required=True, min_value=1)
 
         all_items = _collect_agenda(
             scope=scope,
@@ -2148,14 +2566,17 @@ class PreventivoAgendaView(APIView):
             q_text=q_text,
             only_with_plan=only_with_plan,
         )
+        if did is not None:
+            all_items = [item for item in all_items if int(item.get("device_id") or 0) == did]
         counts = _agenda_counts(all_items)
         items = all_items
         if estado:
             items = [it for it in items if (it.get("preventivo_estado") or "") == estado]
         items = _agenda_sort(items)
+        total = len(items)
         if limit > 0:
             items = items[:limit]
-        return Response({"items": items, "counts": counts, "total": len(items)})
+        return Response({"items": items, "counts": counts, "total": total})
 
 
 class PreventivoClientesListView(APIView):
@@ -2165,8 +2586,8 @@ class PreventivoClientesListView(APIView):
         require_roles(request, _VIEW_ROLES)
         estado = (request.GET.get("preventivo_estado") or "").strip().lower() or None
         q_text = (request.GET.get("q") or "").strip()
-        if estado and estado not in ("sin_plan", "al_dia", "proximo", "vencido"):
-            raise ValidationError({"preventivo_estado": "debe ser sin_plan|al_dia|próximo|vencido"})
+        if estado and estado not in ("sin_plan", "sin_fecha", "al_dia", "proximo", "vencido"):
+            raise ValidationError({"preventivo_estado": "debe ser sin_plan|sin_fecha|al_dia|próximo|vencido"})
 
         params = []
         wh = ["1=1"]
@@ -2484,7 +2905,7 @@ class CustomerPreventivoRevisionesView(APIView):
             )
 
         d = request.data or {}
-        fecha_programada = _parse_date(d.get("fecha_programada"), "fecha_programada") or plan.get("proxima_revision_fecha") or dt.date.today()
+        fecha_programada = _parse_date(d.get("fecha_programada"), "fecha_programada") or plan.get("proxima_revision_fecha") or timezone.localdate()
         uid = _uid(request)
         revision_id = exec_returning(
             """
@@ -2778,6 +3199,9 @@ class PreventivoRevisionItemDetailView(APIView):
             ],
         )
         item = _fetch_revision_item(item_id)
+        if row.get("revision_estado") == "cerrada" and row.get("scope_type") == "customer":
+            rev = _fetch_revision(revision_id)
+            _sync_customer_revision_item_outcome(rev or {}, item or {}, _uid(request))
         return Response({"ok": True, "item": item})
 
 
@@ -2795,9 +3219,24 @@ class PreventivoRevisionCerrarView(APIView):
             return Response({"detail": "La revisión ya está cerrada."}, status=409)
 
         d = request.data or {}
-        fecha_realizada = _parse_date(d.get("fecha_realizada"), "fecha_realizada") or dt.date.today()
+        fecha_realizada = _parse_date(d.get("fecha_realizada"), "fecha_realizada") or timezone.localdate()
+        if fecha_realizada > timezone.localdate():
+            raise ValidationError({"fecha_realizada": "No puede ser una fecha futura."})
         resumen = (d.get("resumen") or rev.get("resumen") or "").strip() or None
         uid = _uid(request)
+        revision_items = q(
+            """
+            SELECT id, device_id, estado_item::text AS estado_item,
+                   COALESCE(motivo_no_control,'') AS motivo_no_control,
+                   COALESCE(accesorios_detalle,'') AS accesorios_detalle,
+                   COALESCE(notas,'') AS notas
+              FROM preventivo_revision_items
+             WHERE revision_id=%s
+             ORDER BY orden, id
+             FOR UPDATE
+            """,
+            [revision_id],
+        ) or []
         exec_void(
             """
             UPDATE preventivo_revisiones
@@ -2810,6 +3249,9 @@ class PreventivoRevisionCerrarView(APIView):
             """,
             [fecha_realizada, uid, resumen, uid, revision_id],
         )
+        out_rev = _fetch_revision(revision_id)
+        for item in revision_items:
+            _sync_customer_revision_item_outcome(out_rev or {}, item, uid)
         # Cargar tarde una visita más vieja que la última cerrada (o que la "última revisión"
         # cargada a mano al crear el plan) no tiene que hacer retroceder el vencimiento.
         latest = _latest_closed_revision(rev.get("plan_id"))
@@ -2833,6 +3275,169 @@ class PreventivoRevisionCerrarView(APIView):
         )
 
 
+def _preventivo_seguimiento_select(where=""):
+    return f"""
+        SELECT s.id, s.revision_item_id, s.plan_id, s.customer_id, s.device_id,
+               s.estado, s.fecha_programada, s.asignado_a,
+               COALESCE(u.nombre,'') AS asignado_a_nombre,
+               s.resultado, COALESCE(s.detalle,'') AS detalle,
+               s.resuelto_en, s.resuelto_por, COALESCE(ur.nombre,'') AS resuelto_por_nombre,
+               s.created_at, s.updated_at,
+               COALESCE(c.razon_social,'') AS customer_nombre,
+               COALESCE(i.equipo_snapshot,'') AS equipo_snapshot,
+               COALESCE(i.serie_snapshot,'') AS serie_snapshot,
+               COALESCE(i.interno_snapshot,'') AS interno_snapshot,
+               COALESCE(i.motivo_no_control,'') AS motivo_no_control,
+               COALESCE(i.ubicacion_detalle,'') AS ubicacion_detalle,
+               r.id AS revision_id, r.fecha_programada AS revision_fecha_programada,
+               r.fecha_realizada AS revision_fecha_realizada
+          FROM preventivo_seguimientos s
+          JOIN preventivo_revision_items i ON i.id=s.revision_item_id
+          JOIN preventivo_revisiones r ON r.id=i.revision_id
+          JOIN customers c ON c.id=s.customer_id
+          LEFT JOIN users u ON u.id=s.asignado_a
+          LEFT JOIN users ur ON ur.id=s.resuelto_por
+          {where}
+    """
+
+
+class PreventivoSeguimientosView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        require_permission(request, "page.devices_preventivos")
+        customer_id_raw = request.GET.get("customer_id")
+        customer_id = (
+            _parse_int(customer_id_raw, "customer_id", required=True, min_value=1)
+            if customer_id_raw not in (None, "")
+            else None
+        )
+        estado = (request.GET.get("estado") or "abiertos").strip().lower()
+        params = []
+        wh = []
+        if customer_id is not None:
+            wh.append("s.customer_id=%s")
+            params.append(customer_id)
+        if estado == "abiertos":
+            wh.append("s.estado IN ('pendiente','programado')")
+        elif estado in ("pendiente", "programado", "resuelto", "cerrado"):
+            wh.append("s.estado=%s")
+            params.append(estado)
+        else:
+            raise ValidationError({"estado": "debe ser abiertos|pendiente|programado|resuelto|cerrado"})
+        where = "WHERE " + " AND ".join(wh) if wh else ""
+        rows = q(
+            _preventivo_seguimiento_select(where)
+            + " ORDER BY CASE WHEN s.estado='pendiente' THEN 0 ELSE 1 END, s.fecha_programada NULLS FIRST, s.id",
+            params,
+        ) or []
+        asignables = q(
+            """
+            SELECT id, nombre
+              FROM users
+             WHERE activo=TRUE AND rol IN ('tecnico','jefe','jefe_veedor','jefe_suplente')
+             ORDER BY nombre
+            """
+        ) or []
+        return Response({"items": rows, "total": len(rows), "asignables": asignables})
+
+
+class PreventivoSeguimientoDetailView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    @transaction.atomic
+    def patch(self, request, seguimiento_id: int):
+        require_permission(request, "action.devices_preventivos.manage")
+        _set_audit_user(request)
+        seguimiento = q(
+            _preventivo_seguimiento_select("WHERE s.id=%s") + " FOR UPDATE OF s",
+            [seguimiento_id],
+            one=True,
+        )
+        if not seguimiento:
+            return Response({"detail": "Seguimiento preventivo inexistente"}, status=404)
+        if seguimiento.get("estado") in ("resuelto", "cerrado"):
+            return Response({"detail": "El seguimiento ya está cerrado."}, status=409)
+
+        data = request.data or {}
+        estado = (data.get("estado") or seguimiento.get("estado") or "pendiente").strip().lower()
+        if estado not in ("pendiente", "programado", "resuelto", "cerrado"):
+            raise ValidationError({"estado": "debe ser pendiente|programado|resuelto|cerrado"})
+
+        fecha_programada = seguimiento.get("fecha_programada")
+        if "fecha_programada" in data:
+            fecha_programada = _parse_date(data.get("fecha_programada"), "fecha_programada")
+        if estado == "programado" and fecha_programada is None:
+            raise ValidationError({"fecha_programada": "Es obligatoria para programar el seguimiento."})
+
+        asignado_a = seguimiento.get("asignado_a")
+        if "asignado_a" in data:
+            raw_assignee = data.get("asignado_a")
+            asignado_a = (
+                _parse_int(raw_assignee, "asignado_a", required=True, min_value=1)
+                if raw_assignee not in (None, "")
+                else None
+            )
+            if asignado_a and not q("SELECT 1 FROM users WHERE id=%s AND activo=TRUE", [asignado_a], one=True):
+                raise ValidationError({"asignado_a": "El usuario no existe o está inactivo."})
+
+        resultado = data.get("resultado", seguimiento.get("resultado"))
+        if resultado is not None:
+            resultado = str(resultado).strip().lower() or None
+        if resultado not in (None, "ok", "no_controlado", "retirado", "otro"):
+            raise ValidationError({"resultado": "debe ser ok|no_controlado|retirado|otro"})
+        if estado in ("pendiente", "programado") and resultado in ("ok", "retirado", "otro"):
+            raise ValidationError({"resultado": "Un resultado final requiere resolver el seguimiento."})
+        detalle = (data.get("detalle") if "detalle" in data else seguimiento.get("detalle")) or ""
+        detalle = str(detalle).strip() or None
+        if estado == "resuelto" and resultado not in ("ok", "retirado", "otro"):
+            raise ValidationError({"resultado": "Para resolver indique ok, retirado u otro."})
+        if estado == "resuelto" and resultado == "otro" and not detalle:
+            raise ValidationError({"detalle": "Describa el resultado para resolver con 'otro'."})
+        if resultado == "no_controlado" and not detalle:
+            raise ValidationError({"detalle": "Indique por qué no se pudo controlar."})
+        if estado == "cerrado" and not detalle:
+            raise ValidationError({"detalle": "Indique el motivo de cierre sin revisión."})
+
+        cumplida_fecha = _parse_date(data.get("cumplida_fecha"), "cumplida_fecha") or timezone.localdate()
+        if cumplida_fecha > timezone.localdate():
+            raise ValidationError({"cumplida_fecha": "No puede ser una fecha futura."})
+        uid = _uid(request)
+        terminado = estado in ("resuelto", "cerrado")
+        exec_void(
+            """
+            UPDATE preventivo_seguimientos
+               SET estado=%s, fecha_programada=%s, asignado_a=%s, resultado=%s, detalle=%s,
+                   resuelto_en=CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END,
+                   resuelto_por=CASE WHEN %s THEN %s ELSE NULL END,
+                   updated_at=CURRENT_TIMESTAMP
+             WHERE id=%s
+            """,
+            [estado, fecha_programada, asignado_a, resultado, detalle, terminado, terminado, uid, seguimiento_id],
+        )
+        if estado == "resuelto" and resultado == "ok":
+            evidencia = (detalle or "Seguimiento institucional resuelto con resultado OK.")[:5000]
+            exec_void(
+                """
+                INSERT INTO preventivo_cumplimientos(
+                  plan_id, revision_item_id, cumplida_fecha, origen,
+                  obligacion_key, evidencia, created_by, vigente
+                ) VALUES (%s, %s, %s, 'institucion', 'control_general', %s, %s, TRUE)
+                ON CONFLICT (revision_item_id, obligacion_key) WHERE revision_item_id IS NOT NULL
+                DO UPDATE SET cumplida_fecha=EXCLUDED.cumplida_fecha,
+                              evidencia=EXCLUDED.evidencia,
+                              created_by=EXCLUDED.created_by,
+                              vigente=TRUE,
+                              anulado_en=NULL,
+                              anulado_por=NULL,
+                              anulacion_motivo=NULL
+                """,
+                [seguimiento.get("plan_id"), seguimiento.get("revision_item_id"), cumplida_fecha, evidencia, uid],
+            )
+        result = q(_preventivo_seguimiento_select("WHERE s.id=%s"), [seguimiento_id], one=True)
+        return Response({"ok": True, "item": result})
+
+
 __all__ = [
     "DevicePreventivoPlanView",
     "DevicePreventivoRevisionCreateView",
@@ -2846,4 +3451,7 @@ __all__ = [
     "PreventivoRevisionItemsView",
     "PreventivoRevisionItemDetailView",
     "PreventivoRevisionCerrarView",
+    "IngresoPreventivoCumplimientosView",
+    "PreventivoSeguimientosView",
+    "PreventivoSeguimientoDetailView",
 ]

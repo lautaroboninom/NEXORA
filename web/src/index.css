@@ -29,6 +29,11 @@
   transition: none;
 }
 
+.queue-new-row-persistent {
+  animation: none;
+  background-color: rgb(59 130 246 / 16%);
+}
+
 /* El fondo de las celdas al pasar el cursor no tapa la novedad de la fila. */
 .desktop-data-table tbody tr.queue-new-row:hover td {
   background-color: transparent;

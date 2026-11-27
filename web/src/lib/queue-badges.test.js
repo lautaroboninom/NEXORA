@@ -15,6 +15,7 @@ import {
   reconcileSeenIds,
   seenStorageKey,
   writeSeenIds,
+  updatePendingHighlights,
 } from "./queue-badges.js";
 
 // localStorage de mentira: node no tiene uno y el módulo lo recibe por parámetro.
@@ -26,6 +27,16 @@ const fakeStore = (inicial = {}) => {
     datos,
   };
 };
+
+test("las marcas pendientes sobreviven a las visitas y se quitan por OS y usuario", () => {
+  const store = fakeStore();
+  const key = QUEUE_KEYS.PENDIENTES_PRESUPUESTO;
+  assert.deepEqual([...updatePendingHighlights(3, key, [1, 2, 3], [2, 3], null, store)], [2, 3]);
+  assert.deepEqual([...updatePendingHighlights(3, key, [1, 2, 3], [], 2, store)], [3]);
+  assert.deepEqual([...updatePendingHighlights(3, key, [1, 2, 3], [], null, store)], [3]);
+  assert.deepEqual([...updatePendingHighlights(4, key, [1, 2, 3], [], null, store)], []);
+  assert.deepEqual([...updatePendingHighlights(3, key, [1, 2], [2], null, store)], [2]);
+});
 
 test("las filas resaltadas coinciden con el contador antes de marcar como vista", () => {
   const store = fakeStore();
